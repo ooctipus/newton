@@ -14,6 +14,7 @@ from ..core.types import MAXVAL, Devicelike
 from ..geometry.collision_convex import ConvexQueryResult, create_write_convex_query_result
 from ..geometry.collision_core import (
     MINKOWSKI_CORE_RADIUS,
+    MeshQueryCache,
     check_infinite_plane_bsphere_overlap,
     compute_bounding_sphere_from_aabb,
     compute_tight_aabb_from_support,
@@ -1943,6 +1944,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
         heightfield_elevations: wp.array[wp.float32],
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
+        mesh_query_cache: MeshQueryCache,
         total_num_threads: int,
         # outputs
         triangle_pairs: wp.array[wp.vec3i],  # (shape_a, shape_b, triangle_idx)
@@ -2051,6 +2053,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 shape_source,
                 contact_threshold,
                 shape_interior_point[non_mesh_shape],
+                mesh_query_cache,
                 triangle_pairs,
                 triangle_pairs_count,
             )
@@ -2707,6 +2710,7 @@ class NarrowPhase:
         sparse_gjk_pairs: bool | None = None,
         split_gjk_mpr: bool = False,
         candidate_pair_work_estimate: int | None = None,
+        mesh_query_cache: MeshQueryCache | None = None,
         mesh_sdf_texture_only: bool = False,
         mesh_sdf_identity_scale_only: bool = False,
         sdf_texture_paired_samples: bool = True,
@@ -2758,6 +2762,7 @@ class NarrowPhase:
                 convex processing is unnecessary.
             candidate_pair_work_estimate: Static upper bound on pairs that the
                 broad phase can emit. Defaults to ``max_candidate_pairs``.
+            mesh_query_cache: Optional immutable-mesh candidate cache supplied by the collision pipeline.
             mesh_sdf_texture_only: Whether every participating mesh SDF has a texture representation,
                 allowing BVH branches to be removed from the mesh/SDF edge search.
             mesh_sdf_identity_scale_only: Whether every participating texture SDF is queried with
@@ -2811,6 +2816,9 @@ class NarrowPhase:
             contact_writer_supports_speculative: Whether a custom contact writer performs exact speculative-contact
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
         """
+        self.mesh_query_cache = mesh_query_cache or MeshQueryCache()
+        if mesh_query_cache is None:
+            self.mesh_query_cache.mesh_shape = -1
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
         if max_mesh_mesh_pairs is not None and max_mesh_mesh_pairs < 0:
@@ -3850,6 +3858,7 @@ class NarrowPhase:
                     heightfield_elevations,
                     self.shape_pairs_mesh,
                     self.shape_pairs_mesh_count,
+                    self.mesh_query_cache,
                     self.num_tile_blocks,
                 ]
             wp.launch(
