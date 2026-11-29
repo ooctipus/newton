@@ -587,7 +587,7 @@ def _colored_units(
     where the islands take the blocks (each body's units on one block), else the device's. The blocks meet at the
     sweep's end with their exit votes, which the world's block takes. Every warp still takes its places in order, so
     the earliest unit not yet run always runs: the group's blocks are resident together (the group is sized to the
-    device's resident blocks). The world's dense rows go first, by their runs (``dense_share``, :func:`dense_runs`):
+    device's resident blocks). The world's dense rows go first, by their runs (``dense_share``, :func:`dense_run_share`):
     posted to the group the same way where they take it, else on the world's block alone."""
     unit_rows = WorldRows(
         M_MF,
@@ -1925,49 +1925,15 @@ GROUP_BARRIER = """        {{
 """
 
 
-RUN_HEAD = 36
-"""Words of a world's head of :func:`dense_runs` (``dense_runs``) before its sides' latest runs: its runs' count,
-whether they take the world's group, their critical path in rows, and the build's scan (a warp's count each, then the
-total)."""
-
-RUN_WORDS = 5
-"""Words of a run's record in the row store (``dense_run_rows``, a row's slot a run): its first row, its latest
-earlier runs on its two sides (-1 for none, or one on its own warp, which ran before it there), its mark and its warp
-(during the build, its chain's end)."""
-
-
-def run_head_words(max_world_dofs: int) -> int:
-    """Words of a world's head of :func:`dense_runs`: :data:`RUN_HEAD`, then each side's latest run (by its first
-    coordinate). The runs' records are the row store's (:data:`RUN_WORDS` a row), so the head holds no capacity's."""
-    return RUN_HEAD + int(max_world_dofs)
-
-
-def dense_runs(visit: str, pad: str, *, ranks: bool = False, group: bool = False) -> tuple[str, str]:
-    """A colored block's dense rows by their runs over warps: the line's rows in order, a run the rows on the same
-    sides one after another (a contact's rows, a tree's limits), each run once the latest earlier run on each of its
-    sides ran. Rows on other sides share no coordinate, so every coordinate takes the same updates in the same order
-    as one warp walking the line: the same arithmetic, bit for bit. A run's sides are its first row's (their first
-    world coordinates, -1 for none, from the rows' sides, which a record packs and a stage may hold); its warp is its
-    first side's (a Fibonacci hash of the side's first coordinate over the warps), so a tree's runs follow one another
-    on one warp and wait for no other.
-
-    Returns the build (once a launch, before the sweeps: the block's threads find the runs' first rows by a block scan,
-    then its first warp takes the runs in order, 32 at a time, and finds each one's latest earlier run on each side,
-    within the 32 by shuffles, before them by each side's latest run, and the end of each run's longest chain of runs
-    in rows: the critical path) and a run's share (each warp takes its runs in order; its first lane waits for the
+def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
+    """A colored world's sweep of its dense rows' runs (:func:`.sweep_units.dense_run_build`, read from the head and
+    records of :func:`.sweep_units.dense_run_line`): each warp takes its runs in order; its first lane waits for the
     latest earlier runs on the run's sides that ran on another warp (one on its own warp ran before it there), the
     warp visits its rows (``visit``: the rows ``[run_begin, run_end)``), its first lane marks it with the sweep's
-    stamp; ``sweep_at`` the sweep). Every run waits only for earlier runs and every warp takes its runs in order, so
-    the earliest run not yet run always runs.
-
-    A world's block takes its runs over its warps. Over a world's ``group`` of blocks (whose dense operands live in
-    global memory) the world's block builds and the runs' data choose: a sweep of the runs takes about the larger of
-    their rows over the warps and their critical path (the list schedule's bound), so where the rows exceed the
-    critical path times the block's warps the runs spread over every warp of the group (the share posted to it,
-    :func:`_colored_units`), marks and waits behind the device's fences; else the world's block's warps take them. A
-    world's block among ``ranks`` (a group of blocks whose dense operands it alone holds) builds and takes them
-    alone."""
-    alone = "rank == 0 && " if ranks or group else ""
+    stamp; ``sweep_at`` the sweep. Every run waits only for earlier runs and every warp takes its runs in order, so the
+    earliest run not yet run always runs. Over a world's ``group`` of blocks (whose dense operands live in global
+    memory) the runs' warps are the group's where the build spread them (the share posted to it,
+    :func:`_colored_units`) and their marks the device's; in a block, its fences."""
     warps = "(int)(blockDim.x >> 5)"
     # A run's marks: over the group acquire loads and release stores at the device's scope, in a block its fences.
     if group:
@@ -1978,140 +1944,6 @@ def dense_runs(visit: str, pad: str, *, ranks: bool = False, group: bool = False
         release = (
             f"__threadfence_block();\n{pad}            *reinterpret_cast<volatile int*>(&RUN(run, 3)) = run_stamp;"
         )
-    spread = f"(run_line[1] != 0 ? group * {warps} : {warps})" if group else warps
-    build = f"""    int* const run_line = dense_runs.data + (size_t)world * dense_runs.shape[1];
-    int* const run_scan = run_line + 3;
-    int* const run_last = run_line + {RUN_HEAD};
-    // The runs' records, a row's slot a run of the world's line in the row store (its run of the arena where its rows
-    // pass its home line): the store maps the lines the rows take, not the capacity's.
-    int* const run_rec = dense_run_rows.data + (size_t)line * {line_size("dense_run_rows")};
-    const auto RUN = [&](const int run, const int word) -> int& {{ return run_rec[run * {RUN_WORDS} + word]; }};
-    if ({alone}m_dense > 0) {{
-        // The rows that open a run (their sides differ from the row's before), a chunk of rows a thread, then their
-        // places by a block scan (each warp's count in the line's scan words).
-        const auto SIDES = [&](const int row) -> int2 {{
-            const wp::vec2i two = row_sides.data[off_dense + row];
-            const int a = two[0] >= 0 ? articulation_world_dof_offset.data[two[0]] : -1;
-            const int b = two[1] >= 0 ? articulation_world_dof_offset.data[two[1]] : -1;
-            return make_int2(a, b == a ? -1 : b);
-        }};
-        const int chunk = (m_dense + (int)blockDim.x - 1) / (int)blockDim.x;
-        const int lo = min(tid * chunk, m_dense), hi = min(lo + chunk, m_dense);
-        int opens = 0;
-        int2 before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
-        for (int row = lo; row < hi; ++row) {{
-            const int2 here = SIDES(row);
-            opens += here.x != before.x || here.y != before.y;
-            before = here;
-        }}
-        int scan = opens;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {{
-            const int y = __shfl_up_sync(0xffffffffu, scan, o);
-            if (lane >= o) scan += y;
-        }}
-        if (lane == 31) run_scan[warp] = scan;
-        __syncthreads();
-        if (tid == 0) {{
-            int total = 0;
-            for (int w = 0; w < {warps}; ++w) {{
-                const int t = run_scan[w];
-                run_scan[w] = total;
-                total += t;
-            }}
-            run_scan[32] = total;
-            run_line[0] = total;
-        }}
-        __syncthreads();
-        int at = run_scan[warp] + scan - opens;
-        before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
-        for (int row = lo; row < hi; ++row) {{
-            const int2 here = SIDES(row);
-            if (here.x != before.x || here.y != before.y) RUN(at++, 0) = row;
-            before = here;
-        }}
-        const int runs = run_scan[32];
-        __syncthreads();
-        // No run yet on any of their sides, and none marked.
-        for (int k = tid; k < runs; k += (int)blockDim.x) {{
-            const int2 two = SIDES(RUN(k, 0));
-            if (two.x >= 0) run_last[two.x] = -1;
-            if (two.y >= 0) run_last[two.y] = -1;
-            RUN(k, 3) = 0;
-        }}
-        __syncthreads();
-        // Each run's latest earlier run on each side and its chain's end (in its warp's word until its warp is known),
-        // the runs in order 32 at a time; the longest chain is the critical path.
-        if (warp == 0) {{
-            int path = 0;
-            for (int base = 0; base < runs; base += 32) {{
-                const int k = base + lane;
-                const int2 two = k < runs ? SIDES(RUN(k, 0)) : make_int2(-1, -1);
-                int prev_a = -1, prev_b = -1;
-                bool last_a = two.x >= 0, last_b = two.y >= 0;
-                for (int j = 0; j < 32; ++j) {{
-                    const int aj = __shfl_sync(0xffffffffu, two.x, j), bj = __shfl_sync(0xffffffffu, two.y, j);
-                    const bool on_a = two.x >= 0 && (aj == two.x || bj == two.x);
-                    const bool on_b = two.y >= 0 && (aj == two.y || bj == two.y);
-                    if (j < lane) {{
-                        if (on_a) prev_a = base + j;
-                        if (on_b) prev_b = base + j;
-                    }} else if (j > lane) {{
-                        if (on_a) last_a = false;
-                        if (on_b) last_b = false;
-                    }}
-                }}
-                if (k < runs) {{
-                    if (two.x >= 0 && prev_a < 0) prev_a = run_last[two.x];
-                    if (two.y >= 0 && prev_b < 0) prev_b = run_last[two.y];
-                    RUN(k, 1) = prev_a;
-                    RUN(k, 2) = prev_b;
-                }}
-                // The chain's end: the latest earlier runs' ends (from before the 32, or from the lanes before, each
-                // final at its own turn), plus the run's rows.
-                const int own = k < runs ? (k + 1 < runs ? RUN(k + 1, 0) : m_dense) - RUN(k, 0) : 0;
-                const int in_a = prev_a >= base ? prev_a - base : lane, in_b = prev_b >= base ? prev_b - base : lane;
-                const int out = max(prev_a >= 0 && prev_a < base ? RUN(prev_a, 4) : 0,
-                                    prev_b >= 0 && prev_b < base ? RUN(prev_b, 4) : 0);
-                int chain = 0;
-                for (int j = 0; j < 32; ++j) {{
-                    const int from_a = __shfl_sync(0xffffffffu, chain, in_a), from_b = __shfl_sync(0xffffffffu, chain, in_b);
-                    if (lane == j) chain = max(out, max(prev_a >= base ? from_a : 0, prev_b >= base ? from_b : 0)) + own;
-                }}
-                if (k < runs) RUN(k, 4) = chain;
-                path = max(path, chain);
-                __syncwarp();
-                if (last_a) run_last[two.x] = k;
-                if (last_b) run_last[two.y] = k;
-                __syncwarp();
-            }}
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) path = max(path, __shfl_xor_sync(0xffffffffu, path, o));
-            if (lane == 0) {{
-                run_line[2] = path;
-                // The runs take the group where the block's warps bound them: their rows over the block's warps pass
-                // their critical path (a sweep takes about the larger of the two).
-                run_line[1] = {"(m_dense > path * " + warps + ") ? 1 : 0" if group else "0"};
-            }}
-        }}
-        __syncthreads();
-        // Each run's warp: its first side's (a Fibonacci hash of the side's first coordinate over the warps it spreads
-        // over), so a tree's runs follow one another on one warp.
-        for (int k = tid; k < runs; k += (int)blockDim.x) {{
-            const int2 two = SIDES(RUN(k, 0));
-            const unsigned side = (unsigned)(two.x >= 0 ? two.x : max(two.y, 0));
-            RUN(k, 4) = (int)(((unsigned long long)(side * 0x9E3779B1u) * (unsigned){spread}) >> 32);
-        }}
-        __syncthreads();
-        // A latest earlier run on the run's own warp ran before it there, in order: the run waits only for the others.
-        for (int k = tid; k < runs; k += (int)blockDim.x) {{
-            const int own = RUN(k, 4), prev_a = RUN(k, 1), prev_b = RUN(k, 2);
-            if (prev_a >= 0 && RUN(prev_a, 4) == own) RUN(k, 1) = -1;
-            if (prev_b >= 0 && RUN(prev_b, 4) == own) RUN(k, 2) = -1;
-        }}
-        __syncthreads();
-    }}
-"""
     me = f"rank * {warps} + warp" if group else "warp"
     share = f"""{pad}{{
 {pad}    const int runs = run_line[0];
@@ -2140,7 +1972,7 @@ def dense_runs(visit: str, pad: str, *, ranks: bool = False, group: bool = False
 {pad}    }}
 {pad}    }}
 {pad}}}"""
-    return build, share
+    return share
 
 
 def group_rows(
@@ -2456,6 +2288,10 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             "\n    float* const unit_record_line = friction_metric.data + static_cast<size_t>(line) * "
             f"{line_size('friction_metric')};"
         )
+        if sweep.world_blocks or sweep.group_beside:
+            # The units' block and their group form share the colored worlds: a world runs in its form at the pass
+            # (sweep_units.takes_group, the builder's), returning from the other.
+            offsets += f"\n    if ({sweep_units.group_word()} {'==' if sweep.world_blocks else '!='} 0) return;"
         if sweep.world_blocks:
             # Over a group of blocks: its bodies' counts (_colored_units).
             offsets += "\n    int* const body_run = tree_runs.data + (size_t)world * tree_runs.shape[1];"
@@ -2672,8 +2508,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         metric_build += "\n" + active_selection(dense, count="m_dense", linked=True, pad="    ")
     runs_build = ""
     if colored:
-        # The colored block's dense rows by their runs over its warps (dense_runs), each run a loop of the rows in
-        # order.
+        # The colored block's dense rows by their runs over its warps (sweep_units.dense_run_build), each run a loop of
+        # the rows in order.
         run_visit = rows_block(
             dense,
             dense_op,
@@ -2685,10 +2521,14 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             end="run_end",
             pad=" " * 16,
         )
-        # Over a group of blocks with its units (whose dense operands live in global memory) the runs are a part of
-        # the group's sweep (_colored_units); elsewhere the world's block takes them.
+        # The unit builder builds a world's runs with its units and its form (the block or its group); the regions'
+        # block builds its own. Over a group of blocks with its units (whose dense operands live in global memory)
+        # the runs are a part of the group's sweep (_colored_units); elsewhere the world's block takes them.
         spread = sweep.world_blocks and not sweep.regions
-        runs_build, share = dense_runs(run_visit, " " * 12, ranks=sweep.world_blocks, group=spread)
+        runs_build = sweep_units.dense_run_line()
+        if sweep.regions:
+            runs_build += sweep_units.dense_run_build(alone="rank == 0 && " if sweep.world_blocks else "")
+        share = dense_run_share(run_visit, " " * 12, group=spread)
         if spread:
             dense_sweep = ""
             free_phase = colored_phase(dense_share=share)
@@ -2873,6 +2713,9 @@ class GeneralSweep(SweepConfig):
     regions: bool = False
     formed: str = "inline"
     world_blocks: bool = False
+    group_beside: bool = False
+    """The colored units' block beside their group form (``world_blocks``): each takes the colored worlds
+    :func:`.sweep_units.takes_group` gives it at the pass, the other returns."""
     grouped: bool = False
     line_stage: int = 0
     """The stage bytes its launch bound (the register line) is shaped at: a dense head's launch keeps its mapping's,
@@ -2907,6 +2750,8 @@ class GeneralSweep(SweepConfig):
                 "a world's blocks serve its region levels, its colored units or its colors of groups past a block, "
                 "every operand they write or read in global memory"
             )
+        if self.group_beside and not (self.colored and not self.regions and not self.world_blocks):
+            raise ValueError("the colored units' block takes its worlds beside their group form, not its own group")
         if self.places.metadata is Place.STREAMED and self.record_rows:
             raise ValueError("a sweep that streams its dense rows' records reads them from the line's first row")
         if self.levels.law not in (SEQUENTIAL, EXACT):
@@ -3018,6 +2863,7 @@ class GeneralSweep(SweepConfig):
             + ("_grouped" if self.grouped else "")
             + ("_split" if self.split else "")
             + ("_group" if self.world_blocks else "")
+            + ("_beside" if self.group_beside else "")
             + "_walk"
             + self.solve_policy.suffix
         )
@@ -3147,7 +2993,8 @@ class GeneralSweep(SweepConfig):
                 if self.colored and not self.regions and self.world_blocks
                 else ()
             ),
-            # A colored block's dense rows' runs: a head a world and the runs' records in the row store (dense_runs).
+            # A colored block's dense rows' runs: a head a world and the runs' records in the row store
+            # (sweep_units.dense_run_line).
             *(
                 (
                     RowArgument("dense_runs", wp.array2d[int], after="omega"),

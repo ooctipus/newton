@@ -263,6 +263,7 @@ class StepPlan:
                     "sparse_diagonal": kernel_key(sweep.sparse_diagonal_kernel),
                     "mf_gs": kernel_key(sweep.mf_gs_kernel),
                     "mf_colored": kernel_key(sweep.mf_colored_kernel),
+                    "mf_colored_group": kernel_key(sweep.mf_colored_group_kernel),
                     "mf_grouped": kernel_key(sweep.mf_grouped_kernel),
                 }
             ),
@@ -508,7 +509,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     seeds = (factor, "seed_blocks", placement.dense_first, placement.rhs, placement.impulses) if preelimination else ()
     built = (
         "mf_constraint_count dense_first mf_contact_rows_end row_record dense_record_words packed_Z row_mu row_w body_base "
-        "world_acts pass_words"
+        "world_acts pass_words constraint_count row_sides"
     )
     build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement))
 

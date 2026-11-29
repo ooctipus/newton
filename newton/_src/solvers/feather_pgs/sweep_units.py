@@ -46,6 +46,7 @@ from __future__ import annotations
 import dataclasses
 import re
 from functools import cache
+from textwrap import indent
 from typing import NamedTuple
 
 import numpy as np
@@ -60,6 +61,7 @@ from .field_group import Field, FieldGroup
 from .kernel_template import KernelTemplate
 from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION
 from .row_metadata import record_parent, record_words, split_word
+from .row_records import line_size
 from .sweep_levels import COST_CLASSES
 
 BUILD_WARPS = 8
@@ -105,6 +107,212 @@ class ColoredRule:
     def name(self) -> str:
         """The rule's kernel-name suffix."""
         return f"u{int(self.min_units)}_p" + repr(self.units_per_color).replace(".", "p")
+
+
+RUN_HEAD = 36
+"""Words of a world's head of :func:`dense_run_build` (``dense_runs``) before its sides' latest runs: its runs' count,
+whether they take the world's group, their critical path in rows, and the build's scan (a warp's count each, then the
+total)."""
+
+RUN_WORDS = 5
+"""Words of a run's record in the row store (``dense_run_rows``, a row's slot a run): its first row, its latest
+earlier runs on its two sides (-1 for none, or one on its own warp, which ran before it there), its mark and its warp
+(during the build, its chain's end)."""
+
+SWEEP_WARPS = GROUP_WARPS
+"""Warps of the colored sweep's block (:data:`.sweep_routes.COLORED_THREADS`), each of which takes a dense run."""
+
+
+def run_head_words(max_world_dofs: int) -> int:
+    """Words of a world's head of :func:`dense_run_build`: :data:`RUN_HEAD`, then each side's latest run (by its first
+    coordinate). The runs' records are the row store's (:data:`RUN_WORDS` a row), so the head holds no capacity's."""
+    return RUN_HEAD + int(max_world_dofs)
+
+
+def dense_run_line(line: str = "line") -> str:
+    """Native text: a world's head of its dense rows' runs (``run_line``, its scan and its sides' latest runs) and its
+    runs' records (``RUN(run, word)``) in its row store's ``line``, which :func:`dense_run_build` writes and the colored
+    sweep's runs read (:func:`.sweep_routes.dense_run_share`)."""
+    return f"""    int* const run_line = dense_runs.data + (size_t)world * dense_runs.shape[1];
+    int* const run_scan = run_line + 3;
+    int* const run_last = run_line + {RUN_HEAD};
+    // The runs' records, a row's slot a run of the world's line in the row store (its run of the arena where its rows
+    // pass its home line): the store maps the lines the rows take, not the capacity's.
+    int* const run_rec = dense_run_rows.data + (size_t){line} * {line_size("dense_run_rows")};
+    const auto RUN = [&](const int run, const int word) -> int& {{ return run_rec[run * {RUN_WORDS} + word]; }};
+"""
+
+
+def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1") -> str:
+    """Native text: a colored world's dense rows by their runs over a sweep block's warps, from its head and records
+    (:func:`dense_run_line`), its ``m_dense`` rows' sides (``row_sides`` from ``off_dense``, their articulations' first
+    world coordinates). The line's rows in order, a run the rows on the same sides one after another (a contact's
+    rows, a tree's limits), each run once the latest earlier run on each of its sides ran. Rows on other sides share
+    no coordinate, so every coordinate takes the same updates in the same order as one warp walking the line: the
+    same arithmetic, bit for bit. A run's sides are its first row's (their first world coordinates, -1 for none); its
+    warp is its first side's (a Fibonacci hash of the side's first coordinate over the warps), so a tree's runs follow
+    one another on one warp and wait for no other.
+
+    The block's threads find the runs' first rows by a block scan, then its first warp takes the runs in order, 32 at
+    a time, and finds each one's latest earlier run on each side, within the 32 by shuffles, before them by each
+    side's latest run, and the end of each run's longest chain of runs in rows: the critical path. Where the world
+    takes its ``group`` of blocks (``spreads``, native) and the runs' rows pass the critical path times the sweep
+    block's warps (a sweep of the runs takes about the larger of their rows over the warps and their critical path,
+    the list schedule's bound), the runs spread over every warp of the group (the head's second word); else over the
+    block's. ``alone``: the condition of the block that builds (a native prefix, ``"rank == 0 && "``)."""
+    return f"""    if ({alone}m_dense > 0) {{
+        // The rows that open a run (their sides differ from the row's before), a chunk of rows a thread, then their
+        // places by a block scan (each warp's count in the line's scan words).
+        const auto SIDES = [&](const int row) -> int2 {{
+            const wp::vec2i two = row_sides.data[off_dense + row];
+            const int a = two[0] >= 0 ? articulation_world_dof_offset.data[two[0]] : -1;
+            const int b = two[1] >= 0 ? articulation_world_dof_offset.data[two[1]] : -1;
+            return make_int2(a, b == a ? -1 : b);
+        }};
+        const int chunk = (m_dense + (int)blockDim.x - 1) / (int)blockDim.x;
+        const int lo = min(tid * chunk, m_dense), hi = min(lo + chunk, m_dense);
+        int opens = 0;
+        int2 before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
+        for (int row = lo; row < hi; ++row) {{
+            const int2 here = SIDES(row);
+            opens += here.x != before.x || here.y != before.y;
+            before = here;
+        }}
+        int scan = opens;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {{
+            const int y = __shfl_up_sync(0xffffffffu, scan, o);
+            if (lane >= o) scan += y;
+        }}
+        if (lane == 31) run_scan[warp] = scan;
+        __syncthreads();
+        if (tid == 0) {{
+            int total = 0;
+            for (int w = 0; w < (int)(blockDim.x >> 5); ++w) {{
+                const int t = run_scan[w];
+                run_scan[w] = total;
+                total += t;
+            }}
+            run_scan[32] = total;
+            run_line[0] = total;
+        }}
+        __syncthreads();
+        int at = run_scan[warp] + scan - opens;
+        before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
+        for (int row = lo; row < hi; ++row) {{
+            const int2 here = SIDES(row);
+            if (here.x != before.x || here.y != before.y) RUN(at++, 0) = row;
+            before = here;
+        }}
+        const int runs = run_scan[32];
+        __syncthreads();
+        // No run yet on any of their sides, and none marked.
+        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+            const int2 two = SIDES(RUN(k, 0));
+            if (two.x >= 0) run_last[two.x] = -1;
+            if (two.y >= 0) run_last[two.y] = -1;
+            RUN(k, 3) = 0;
+        }}
+        __syncthreads();
+        // Each run's latest earlier run on each side and its chain's end (in its warp's word until its warp is known),
+        // the runs in order 32 at a time; the longest chain is the critical path.
+        if (warp == 0) {{
+            int path = 0;
+            for (int base = 0; base < runs; base += 32) {{
+                const int k = base + lane;
+                const int2 two = k < runs ? SIDES(RUN(k, 0)) : make_int2(-1, -1);
+                int prev_a = -1, prev_b = -1;
+                bool last_a = two.x >= 0, last_b = two.y >= 0;
+                for (int j = 0; j < 32; ++j) {{
+                    const int aj = __shfl_sync(0xffffffffu, two.x, j), bj = __shfl_sync(0xffffffffu, two.y, j);
+                    const bool on_a = two.x >= 0 && (aj == two.x || bj == two.x);
+                    const bool on_b = two.y >= 0 && (aj == two.y || bj == two.y);
+                    if (j < lane) {{
+                        if (on_a) prev_a = base + j;
+                        if (on_b) prev_b = base + j;
+                    }} else if (j > lane) {{
+                        if (on_a) last_a = false;
+                        if (on_b) last_b = false;
+                    }}
+                }}
+                if (k < runs) {{
+                    if (two.x >= 0 && prev_a < 0) prev_a = run_last[two.x];
+                    if (two.y >= 0 && prev_b < 0) prev_b = run_last[two.y];
+                    RUN(k, 1) = prev_a;
+                    RUN(k, 2) = prev_b;
+                }}
+                // The chain's end: the latest earlier runs' ends (from before the 32, or from the lanes before, each
+                // final at its own turn), plus the run's rows.
+                const int own = k < runs ? (k + 1 < runs ? RUN(k + 1, 0) : m_dense) - RUN(k, 0) : 0;
+                const int in_a = prev_a >= base ? prev_a - base : lane, in_b = prev_b >= base ? prev_b - base : lane;
+                const int out = max(prev_a >= 0 && prev_a < base ? RUN(prev_a, 4) : 0,
+                                    prev_b >= 0 && prev_b < base ? RUN(prev_b, 4) : 0);
+                int chain = 0;
+                for (int j = 0; j < 32; ++j) {{
+                    const int from_a = __shfl_sync(0xffffffffu, chain, in_a), from_b = __shfl_sync(0xffffffffu, chain, in_b);
+                    if (lane == j) chain = max(out, max(prev_a >= base ? from_a : 0, prev_b >= base ? from_b : 0)) + own;
+                }}
+                if (k < runs) RUN(k, 4) = chain;
+                path = max(path, chain);
+                __syncwarp();
+                if (last_a) run_last[two.x] = k;
+                if (last_b) run_last[two.y] = k;
+                __syncwarp();
+            }}
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) path = max(path, __shfl_xor_sync(0xffffffffu, path, o));
+            if (lane == 0) {{
+                run_line[2] = path;
+                // The runs take the group where the world takes it and the sweep block's warps bound them: their
+                // rows over its warps pass their critical path (a sweep takes about the larger of the two).
+                run_line[1] = ({spreads}) && m_dense > path * {SWEEP_WARPS} ? 1 : 0;
+            }}
+        }}
+        __syncthreads();
+        // Each run's warp: its first side's (a Fibonacci hash of the side's first coordinate over the warps it spreads
+        // over), so a tree's runs follow one another on one warp.
+        const int spread = run_line[1] != 0 ? {group} * {SWEEP_WARPS} : {SWEEP_WARPS};
+        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+            const int2 two = SIDES(RUN(k, 0));
+            const unsigned side = (unsigned)(two.x >= 0 ? two.x : max(two.y, 0));
+            RUN(k, 4) = (int)(((unsigned long long)(side * 0x9E3779B1u) * (unsigned)spread) >> 32);
+        }}
+        __syncthreads();
+        // A latest earlier run on the run's own warp ran before it there, in order: the run waits only for the others.
+        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+            const int own = RUN(k, 4), prev_a = RUN(k, 1), prev_b = RUN(k, 2);
+            if (prev_a >= 0 && RUN(prev_a, 4) == own) RUN(k, 1) = -1;
+            if (prev_b >= 0 && RUN(prev_b, 4) == own) RUN(k, 2) = -1;
+        }}
+        __syncthreads();
+    }}
+"""
+
+
+def takes_group(units: str, colors: str, runs: str) -> str:
+    """Whether a colored world takes its group of blocks at a pass, as a native boolean of its ``units`` and ``colors``
+    (the builder's counts) and of whether its dense rows' runs take the group (``runs``, :func:`dense_run_build`'s
+    second word, built where the world may take it): where its units pass its block's threads (:data:`GROUP_WARPS`
+    warps, the colored block's :data:`.sweep_routes.COLORED_THREADS`) times its colors, or its runs' rows pass its
+    warps times their critical path. Both forms read it (:func:`group_word`).
+
+    A color's units share no body, so they run at once over the threads that take the world's places, a block's
+    threads a round. Units past the threads times the colors are colors that on average take more than one round on
+    one block: the group's blocks take them at once. Units within them fit a round a color on the block, where the
+    group would only add its device-wide waits to every turn (measured: the 4k cube piles 16-19% faster on the group,
+    37,498 units past 256 x 82 colors; the 1k pile, 8,204 units within 256 x 49, and the chain fan, 14,360 within
+    256 x 708, 18-19% slower on it). The runs the same: a warp takes a run, so runs past the warps times their path
+    take more than their path on one block (the warehouse's 2,733 dense rows of 4,107 robots, past 8 x their path of
+    42 rows, with its 3,460 units within 256 x 44 colors: 2.3x slower on one block). The widths are the data's; the
+    threads and warps are the block's."""
+    return f"(({units}) > {32 * GROUP_WARPS} * ({colors}) || ({runs}))"
+
+
+def group_word(world: str = "world") -> str:
+    """Native text: the word of ``world`` that holds its form at the pass (whether it takes its group of blocks,
+    :func:`takes_group`): the last of its ``island_first`` line (each block's first place, then whether its islands
+    take them, then the form), which the builder writes at a pass's first step and both forms read."""
+    return f"island_first.data[(size_t)({world}) * island_first.shape[1] + island_first.shape[1] - 1]"
 
 
 COLORED_RULE = ColoredRule(min_units=32, parallelism=1.75)
@@ -471,12 +679,24 @@ SHARED_DECLARATIONS
     const int off_color = off_mf;
     // The pool's entries from the world's first: its units and its colors' offsets, one more.
     const int room = unit_row.shape[0] - off_mf - 1;
+    // The world's dense rows' runs, the step's (dense_run_build): its first block builds them where the world takes the
+    // colored mapping, over its group's warps where it takes the group at the pass (``spreads``) and they are wide.
+    const int m_dense = min(world_constraint_count.data[world], DENSE_ROWS);
+    const int line = mf_line;
+    const int off_dense = line * ROW_SIDES_LINE;
+DENSE_RUN_LINE
+    const auto DENSE_RUNS = [&](const bool spreads) {
+DENSE_RUN_BUILD
+    };
     if (pass_words.data[0] != 0) {
-        // A later step of the collision pass: the world's units and colors are the pass's (its rows' slots are), and
-        // only its claim is the step's, as the build below claims it.
-        if (rank == 0 && tid == 0) {
-            const int units = unit_count.data[world];
-            APPEND_CLAIM(end >= MIN_UNITS && units <= room && COLORED(units, color_count.data[world]) ? colored_bucket : GENERAL_CLAIM)
+        // A later step of the collision pass: the world's units, colors and form are the pass's (its rows' slots are),
+        // and only its claim and its dense rows' runs are the step's, as the build below claims it.
+        if (rank > 0) return;
+        const int units = unit_count.data[world];
+        const bool colored = end >= MIN_UNITS && units <= room && COLORED(units, color_count.data[world]);
+        if (colored) DENSE_RUNS(sweep_blocks > 1 && GROUP_WORD != 0);
+        if (tid == 0) {
+            APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
         }
         return;
     }
@@ -841,7 +1061,19 @@ LEVEL_PASS
     // Color offsets: an exclusive scan of the counts, in place; offset ``colors`` is the unit count.
     GROUP_SCAN(color_offset.data + off_color, colors + 1, UNPLACED);
     const int world_colors = colors;
-    // Islands to blocks, where the sweep takes a group of ``sweep_blocks`` blocks a world: where every island's units
+    // The world's form at the pass where it takes the colored mapping, after its first block built its dense rows'
+    // runs (the step's): its group of blocks where its units' colors or its runs are wider than its block
+    // (TAKES_GROUP), in its form's word (GROUP_WORD), which both forms read.
+    const bool colored = COLORED(units, colors);
+    if (colored && rank == 0) DENSE_RUNS(sweep_blocks > 1);
+    bool takes = false;
+    if (sweep_blocks > 1) {
+        GROUP_MEET();
+        takes = colored && TAKES_GROUP(units, world_colors, m_dense > 0 && *reinterpret_cast<volatile int*>(&run_line[1]) != 0);
+        if (rank == 0 && tid == 0) GROUP_WORD = takes;
+    }
+    // Islands to blocks, where the world takes its sweep's group of ``sweep_blocks`` blocks (``takes``; the block form
+    // reads no islands) and every island's units
     // fit a block's threads at each of the world's colors, each island a block by its first place (whole islands,
     // balanced by units) and the units placed by (block, color), each block's first place in ``island_first`` (its
     // last word: whether the world's islands take blocks). The islands take as many of the group's blocks as their
@@ -850,7 +1082,7 @@ LEVEL_PASS
     if (sweep_blocks > 1) {
         const int island_blocks = min(sweep_blocks, units / max(world_colors, 1));
         const int keys = island_blocks * world_colors;
-        by_island = largest <= THREADS * world_colors && island_blocks > 0;
+        by_island = takes && largest <= THREADS * world_colors && island_blocks > 0;
         if (by_island) {
             // The keys are zero (the build's start, each run's row cleared after its ranks).
             for (int unit = first; unit < units; unit += stride) {
@@ -906,7 +1138,7 @@ LEVEL_PASS
     }
     if (tid == 0) {
         unit_count.data[world] = units;
-        APPEND_CLAIM(COLORED(units, colors) ? colored_bucket : GENERAL_CLAIM)
+        APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
     }
 #endif
 """
@@ -979,8 +1211,9 @@ def build_units_kernel(
     device_arch=REFERENCE_ARCH,
     torsion: bool = False,
     split: bool = False,
+    dense_rows: int = 0,
 ) -> wp.Kernel:
-    """The unit builder of worlds with ``mf_rows`` free-body rows and ``dofs`` coordinates, each world's units in the
+    """The unit builder of worlds with ``mf_rows`` free-body rows, ``dense_rows`` dense rows and ``dofs`` coordinates, each world's units in the
     pool from its slot's first entry (:data:`SLOT_PLACES`); under contact ``torsion`` a unit's spin row follows its pair;
     the free rows' records packed or ``split`` (:func:`.row_metadata.split_records`).
 
@@ -1018,6 +1251,9 @@ def build_units_kernel(
     source = (
         f"#define MF_ROWS {mf_rows}\n#define FREE_WORDS {free_words}\n#define MIN_UNITS {int(rule.min_units)}\n"
         f"#define WARPS {BUILD_WARPS}\n#define COLORED(N_UNITS, N_COLORS) {rule.condition('(N_UNITS)', '(N_COLORS)')}\n"
+        f"#define TAKES_GROUP(N_UNITS, N_COLORS, RUNS) {takes_group('N_UNITS', 'N_COLORS', 'RUNS')}\n"
+        f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n"
+        f"#define ROW_SIDES_LINE {line_size('row_sides')}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
         f"#define CONTACT {int(ROW_CONTACT)}\n#define FRICTION {int(ROW_FRICTION)}\n"
         f"#define ROW_PARENT(ROW, PACKED_WORD) {row_parent}\n#define ROW_DOFS(ROW) {row_dofs}\n"
@@ -1025,9 +1261,11 @@ def build_units_kernel(
         f"#define GENERAL_CLAIM (general_bucket + {COST_CLASSES - 1} - min(max(world_cost.data[world], 0), {COST_CLASSES - 1}))\n"
         + body.replace("SHARED_DECLARATIONS", staging.declarations())
         .replace("LEVEL_PASS", _LEVEL_PASS)
+        .replace("DENSE_RUN_LINE", dense_run_line())
+        .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef GROUP_WORD\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )
@@ -1060,9 +1298,16 @@ def build_units_kernel(
         # The sweep's blocks a world and, where its islands take them, each block's first place (island_first).
         ("sweep_blocks", int),
         ("island_first", wp.array2d[wp.int32]),
+        # The dense rows' runs (dense_run_build): the rows' counts and sides, the articulations' first coordinates,
+        # the runs' heads and records.
+        ("world_constraint_count", wp.array[int]),
+        ("row_sides", wp.array2d[wp.vec2i]),
+        ("articulation_world_dof_offset", wp.array[int]),
+        ("dense_runs", wp.array2d[int]),
+        ("dense_run_rows", wp.array3d[int]),
     )
     return KernelTemplate(
-        f"sweep_units_{mf_rows}_{dofs}_{rule.name}_w{BUILD_WARPS}"
+        f"sweep_units_{mf_rows}_{dense_rows}_{dofs}_{rule.name}_w{BUILD_WARPS}"
         + ("_torsion" if torsion else "")
         + ("_split" if split else ""),
         params,
@@ -1203,6 +1448,9 @@ class ColoredUnits:
             world holds two free bodies (:func:`capable_worlds`); :func:`stage_slots` reads twelve unguarded.
         group: The sweep's blocks a world.
         split: The free rows' records are split (:func:`.row_metadata.split_records`).
+        dense_runs: The colored sweep's dense rows' runs (their heads and records, :func:`dense_run_line`), which the
+            builder builds every step (:func:`dense_run_build`), and its dense rows' bound.
+        world_offset: Each articulation's first world coordinate (the runs' sides).
     """
 
     def __init__(
@@ -1223,6 +1471,8 @@ class ColoredUnits:
         support: int = 12,
         group: int = 1,
         split: bool = False,
+        dense_runs: tuple[wp.array, wp.array, int],
+        world_offset: wp.array,
     ):
         if int(support) < 12:
             raise ValueError(f"a colored world's line holds two free bodies' twelve entries, not {support}")
@@ -1273,9 +1523,11 @@ class ColoredUnits:
             (self.slot_count, (3 + self.blocks) * (int(dofs) // 6 + 1)), dtype=wp.int32, device=device
         )
         # The sweep's blocks a world (its group) and, where a world's islands take them, each block's first place and
-        # whether they do (the builder's, the sweep reads it).
+        # whether they do, then whether the world takes the group (group_word; the builder's, the sweep reads them).
         self.group = int(group)
-        self.island_first = wp.zeros((self.world_count, self.group + 2), dtype=wp.int32, device=device)
+        self.island_first = wp.zeros((self.world_count, self.group + 3), dtype=wp.int32, device=device)
+        self.dense_runs, self.dense_run_rows, dense_rows = dense_runs
+        self.world_offset = world_offset
         self.rule = rule
         # The free rows' records, packed or split (row_metadata.split_records): the builder, the count and the stage
         # read either.
@@ -1288,6 +1540,7 @@ class ColoredUnits:
             device_arch=device.arch,
             torsion=torsion,
             split=bool(split),
+            dense_rows=int(dense_rows),
         )
         self.device = device
 
@@ -1304,12 +1557,16 @@ class ColoredUnits:
         body_base,
         world_acts,
         pass_words,
+        constraint_count,
+        row_sides,
     ) -> None:
         """Build each candidate world's units and colors, claim it for the colored mapping or the general one where a
         row of it can act (``world_acts``), and stage the colored worlds' rows by color slot (the row weights
         ``mf_row_w`` only where the laws are weighted: :func:`stage_slots`). Both launches walk their bucket on a grid
         of its capacity, the slots. The units and colors are a function of the contact set, a collision pass's: a later
-        step of the pass (``pass_words[0]``, :data:`.placement.CONTACT_PASS`) keeps them and only claims and stages."""
+        step of the pass (``pass_words[0]``, :data:`.placement.CONTACT_PASS`) keeps them and their form and only claims,
+        stages and builds the colored worlds' dense rows' runs (``constraint_count`` rows a world, their ``row_sides``),
+        which follow the step's rows."""
         units, claims = self.units, self.claims
         candidates, candidate_worlds = claims.bucket(self.candidate)
         colored, colored_worlds = claims.bucket(self.colored)
@@ -1380,6 +1637,11 @@ class ColoredUnits:
                 self.nodes,
                 self.group,
                 self.island_first,
+                constraint_count,
+                row_sides,
+                self.world_offset,
+                self.dense_runs,
+                self.dense_run_rows,
             ],
             block_dim=32 * BUILD_WARPS,
             device=self.device,
