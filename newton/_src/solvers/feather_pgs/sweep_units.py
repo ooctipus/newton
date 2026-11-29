@@ -289,6 +289,18 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
 """
 
 
+RUN_LATER = -2
+"""The turn mark (``color_after``'s first word) of a unit that continues its body pair's run: the run's units are
+consecutive in color order and in row order, at one level, and its first unit's turn is theirs (a world levelled by
+its body pairs, :func:`build_units_kernel`)."""
+
+
+LAST_LEVEL = "unit_nodes.data[(size_t)unit_slot * unit_nodes.shape[1] + ({})]"
+"""A body's last level in its world's colors (its latest unit's, by the body's first coordinate's slot, ``dof / 6``): the
+builder's ``node_level`` after its level pass, the first of its slot's line of ``unit_nodes``, which the group form's
+runs read (:func:`.sweep_routes._colored_units`: a body's last run of a sweep stores its velocity line)."""
+
+
 def takes_group(units: str, colors: str, runs: str) -> str:
     """Whether a colored world takes its group of blocks at a pass, as a native boolean of its ``units`` and ``colors``
     (the builder's counts) and of whether its dense rows' runs take the group (``runs``, :func:`dense_run_build`'s
@@ -311,7 +323,7 @@ def takes_group(units: str, colors: str, runs: str) -> str:
 def group_word(world: str = "world") -> str:
     """Native text: the word of ``world`` that holds its form at the pass (whether it takes its group of blocks,
     :func:`takes_group`): the last of its ``island_first`` line (each block's first place, then whether its islands
-    take them, then the form), which the builder writes at a pass's first step and both forms read."""
+    take them, whether a patch ring leaves its run, then the form), which the builder writes at a pass's first step and both forms read."""
     return f"island_first.data[(size_t)({world}) * island_first.shape[1] + island_first.shape[1] - 1]"
 
 
@@ -796,15 +808,15 @@ DENSE_RUN_BUILD
         __syncthreads();
     }
     }
-    // The world's bodies by their first coordinate's slot (dof / 6): their island parents and sizes, then the islands'
-    // first places; their latest levels; and each block's count of each island's units in its run (zero between
-    // builds). The pool's colors' offsets and, where a group ranks or places by them, its keys (a row of the colors a
+    // The world's bodies by their first coordinate's slot (dof / 6): their latest levels (after the level pass their
+    // last, LAST_LEVEL); their island parents and sizes, then the islands' first places; and each block's count of
+    // each island's units in its run (zero between builds). The pool's colors' offsets and, where a group ranks or places by them, its keys (a row of the colors a
     // run, then a block's) start from zero. Every block of the group writes its share before the units' meet, which
     // orders them before any later pass.
-    int* const parent = unit_nodes.data + (size_t)slot * unit_nodes.shape[1];
+    int* const node_level = unit_nodes.data + (size_t)slot * unit_nodes.shape[1];
+    int* const parent = node_level + NODES;
     int* const sizes = parent + NODES;
-    int* const node_level = sizes + NODES;
-    int* const shares = node_level + NODES;
+    int* const shares = sizes + NODES;
     int* const keys_at = unit_keys.data + off_mf;
     {
         const int held = spread > 1 ? all : units;
@@ -943,8 +955,16 @@ DENSE_RUN_BUILD
             x = g;
         }
     };
+    // Beside them, where the world can take its group of blocks, its longest body pair run in row order (its units on
+    // one pair, one after another) into the meets' third word (zero between builds), which the level pass reads.
+    int longest = 0;
     for (int unit = first; unit < units; unit += stride) {
         const int dofs = unit_dofs.data[off_mf + unit];
+        if (sweep_blocks > 1 && (unit == 0 || unit_dofs.data[off_mf + unit - 1] != dofs)) {
+            int length = 1;
+            while (length <= 32 && unit + length < units && unit_dofs.data[off_mf + unit + length] == dofs) ++length;
+            longest = max(longest, length);
+        }
         const int dof_a = dofs >> 16, dof_b = (dofs << 16) >> 16;
         if (dof_a < 0 || dof_b < 0 || dof_a == dof_b) continue;
         int a = dof_a / 6, b = dof_b / 6;
@@ -956,6 +976,8 @@ DENSE_RUN_BUILD
             if (atomicCAS(&parent[b], b, a) == b) break;
         }
     }
+    MAXIMUM(longest);
+    if (lane == 0 && longest > 0) atomicMax(&meets[2], longest);
     GROUP_MEET();
     for (int unit = first; unit < units; unit += stride) {
         const int dofs = unit_dofs.data[off_mf + unit];
@@ -1019,6 +1041,15 @@ DENSE_RUN_BUILD
     // levels are the world's.
     const int span = span_hi - span_lo;
     int colors = 0;
+    // Where the world can take its group of blocks and its body pairs' runs fit a warp, whose lanes chain a run
+    // (sweep_routes._colored_units), it is levelled by its pairs: a pair's units, consecutive in row order, take one
+    // level, a run its first unit's turn on both bodies (a move: each body's units keep their order). It keeps them
+    // where they are wider than its block (TAKES_GROUP's units); then it takes the group, whose form alone reads runs,
+    // and the colored rule's verdict is its contacts' (their levels are at most the pairs' times the longest run, 32:
+    // past 256 units a pair level, they hold 8 a color, past one wave's 1.75). Any other world is levelled by its
+    // units.
+    bool pairs = sweep_blocks > 1 && reinterpret_cast<volatile int*>(meets)[2] <= 32;
+    for (;;) {
     {
 LEVEL_PASS
         if (tid == 0) meets[4 + passes + rank] = levels;
@@ -1029,6 +1060,14 @@ LEVEL_PASS
         int most = 0;
         for (int r = lane; r < passes; r += 32) most = max(most, reinterpret_cast<volatile int*>(meets)[4 + passes + r]);
         colors = __reduce_max_sync(0xffffffffu, most);
+    }
+    if (!pairs || (COLORED(units, colors) && TAKES_GROUP(units, colors, false))) break;
+    // A world within its block's width by its pairs is levelled again by its units, which the block form reads (the
+    // group's alone reads runs): the bodies' latest levels and the levels' counts from zero.
+    for (int n = first; n < NODES; n += stride) node_level[n] = -1;
+    for (int k = first; k <= units; k += stride) color_offset.data[off_color + k] = 0;
+    GROUP_MEET();
+    pairs = false;
     }
     if (rank == 0 && tid == 0) color_count.data[world] = colors;
     // Over more blocks, each unit's rank among its color's units in row order, as the islands' (``keys_at``, a row of
@@ -1099,24 +1138,54 @@ LEVEL_PASS
                 if (k % world_colors == 0) firsts[k / world_colors] = place;
             });
         }
+        // Whether a patch ring leaves its run (a unit's ring successor, its patch's next normal row, heads a unit of
+        // another run): the group form then orders the rings' impulses by its turns (sweep_routes._colored_units).
+        bool crossing = false;
+        if (takes) {
+            for (int unit = first; unit < units; unit += stride) {
+                const int row = unit_row.data[off_mf + unit];
+                const int next = ROW_PARENT(row, row_record.data[off_meta + row * FREE_WORDS + 3]);
+                if (next < 0 || next == row) continue;
+                // The run's units toward the successor's, by their first rows (a run's later units are RUN_LATER).
+                int v = unit;
+                bool inside;
+                if (next > row) {
+                    ++v;
+                    while (v < units && unit_after.data[(off_mf + v) * 2] == RUN_LATER && unit_row.data[off_mf + v] < next) ++v;
+                    inside = v < units && unit_after.data[(off_mf + v) * 2] == RUN_LATER && unit_row.data[off_mf + v] == next;
+                } else {
+                    while (unit_after.data[(off_mf + v) * 2] == RUN_LATER && unit_row.data[off_mf + v - 1] > next) --v;
+                    inside = unit_after.data[(off_mf + v) * 2] == RUN_LATER && unit_row.data[off_mf + v - 1] == next;
+                }
+                crossing |= !inside;
+            }
+            // Into the meets' fourth word (zero between builds), which the world's block reads at the build's end.
+            if (__any_sync(0xffffffffu, crossing) && lane == 0) atomicOr(&meets[3], 1);
+        }
         if (rank == 0 && tid == 0) island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 1] = by_island;
     }
-    // Each color's units in row order: a unit's position is its color's offset plus its rank; where the world's islands
-    // take blocks, its (block, color)'s first place and a ticket (units of one color share no body: their order is
-    // free).
-    for (int unit = first; unit < units; unit += stride) {
-        const int color = unit_color.data[off_mf + unit];
-        const int position = by_island
-            ? atomicAdd(&keys_at[unit_block.data[off_mf + unit] * world_colors + color], 1)
-            : color_offset.data[off_color + color] + unit_rank.data[off_mf + unit];
-        const int dofs = unit_dofs.data[off_mf + unit];
-        const int at = (off_mf + position) * 4;
-        color_slot.data[at] = unit_row.data[off_mf + unit];
-        color_slot.data[at + 1] = unit_rows.data[off_mf + unit];
-        color_slot.data[at + 2] = dofs >> 16;
-        color_slot.data[at + 3] = (dofs << 16) >> 16;
-        color_after.data[(off_mf + position) * 2] = unit_after.data[(off_mf + unit) * 2];
-        color_after.data[(off_mf + position) * 2 + 1] = unit_after.data[(off_mf + unit) * 2 + 1];
+    // Each color's units in row order, a run's together from its first unit's: a unit's position is its color's offset
+    // plus its rank (a run's ranks follow one another); where the world's islands take blocks, its (block, color)'s
+    // first place and its run's tickets at once (the runs of one color share no body: their order is free).
+    for (int head = first; head < units; head += stride) {
+        if (unit_after.data[(off_mf + head) * 2] == RUN_LATER) continue;
+        int length = 1;
+        while (head + length < units && unit_after.data[(off_mf + head + length) * 2] == RUN_LATER) ++length;
+        const int color = unit_color.data[off_mf + head];
+        const int start = by_island
+            ? atomicAdd(&keys_at[unit_block.data[off_mf + head] * world_colors + color], length)
+            : color_offset.data[off_color + color] + unit_rank.data[off_mf + head];
+        for (int k = 0; k < length; ++k) {
+            const int unit = head + k, position = start + k;
+            const int dofs = unit_dofs.data[off_mf + unit];
+            const int at = (off_mf + position) * 4;
+            color_slot.data[at] = unit_row.data[off_mf + unit];
+            color_slot.data[at + 1] = unit_rows.data[off_mf + unit];
+            color_slot.data[at + 2] = dofs >> 16;
+            color_slot.data[at + 3] = (dofs << 16) >> 16;
+            color_after.data[(off_mf + position) * 2] = unit_after.data[(off_mf + unit) * 2];
+            color_after.data[(off_mf + position) * 2 + 1] = unit_after.data[(off_mf + unit) * 2 + 1];
+        }
     }
     if (spread > 1) {
         // The others count in and return; the world's block waits for them and clears the meets.
@@ -1133,10 +1202,15 @@ LEVEL_PASS
             const volatile int* const met = &meets[1];
             while (*met < 2 * spread - 1) { }
             __threadfence();
-            for (int w = 0; w < 4 + spread; ++w) meets[w] = 0;
         }
+    } else {
+        __syncthreads();
     }
     if (tid == 0) {
+        // The rings' word, then the meets from zero for the next build.
+        if (sweep_blocks > 1)
+            island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 2] = reinterpret_cast<volatile int*>(meets)[3] != 0;
+        for (int w = 0; w < 4 + spread; ++w) meets[w] = 0;
         unit_count.data[world] = units;
         APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
     }
@@ -1150,9 +1224,11 @@ _UNIT_RESOURCES = """            const int id = !valid ? 0 : row_order ? unit : 
             int dof_b = valid ? (dofs << 16) >> 16 : -1;
             if (dof_b == dof_a) dof_b = -1;
             const int node_a = dof_a >= 0 ? dof_a / 6 : -1;
-            const int node_b = dof_b >= 0 ? dof_b / 6 : -1;"""
+            const int node_b = dof_b >= 0 ? dof_b / 6 : -1;
+            // Levelled by body pairs, a unit on its predecessor's pair in row order continues its run at its level.
+            const int unit_step = pairs && valid && id > 0 && unit_dofs.data[off_mf + id - 1] == dofs ? 0 : 1;"""
 """A unit's resources: the unit at its place among the block's island-ordered places, its bodies by their first
-coordinates' slots."""
+coordinates' slots; its step past its predecessors (``pairs``: 0 where it continues its body pair's run)."""
 
 _LEVEL_PASS = sweep_levels.level_pass(
     units="span",
@@ -1160,10 +1236,13 @@ _LEVEL_PASS = sweep_levels.level_pass(
     counts="color_offset.data[off_color + {}]",
     store="unit_color.data[off_mf + id] = level;"
     "\n                if (row_order) unit_rank.data[off_mf + id] = rank;"
-    "\n                unit_after.data[(off_mf + id) * 2] = after_a;\n                unit_after.data[(off_mf + id) * 2 + 1] = after_b;",
+    # A run's later units carry the turn mark RUN_LATER: their run's first unit takes their turn.
+    "\n                unit_after.data[(off_mf + id) * 2] = unit_step ? after_a : RUN_LATER;"
+    "\n                unit_after.data[(off_mf + id) * 2 + 1] = after_b;",
     after=True,
     turns="colors_s[0]",
     counted="row_order",
+    step="unit_step",
 )
 
 
@@ -1252,7 +1331,7 @@ def build_units_kernel(
         f"#define MF_ROWS {mf_rows}\n#define FREE_WORDS {free_words}\n#define MIN_UNITS {int(rule.min_units)}\n"
         f"#define WARPS {BUILD_WARPS}\n#define COLORED(N_UNITS, N_COLORS) {rule.condition('(N_UNITS)', '(N_COLORS)')}\n"
         f"#define TAKES_GROUP(N_UNITS, N_COLORS, RUNS) {takes_group('N_UNITS', 'N_COLORS', 'RUNS')}\n"
-        f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n"
+        f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n#define RUN_LATER ({RUN_LATER})\n"
         f"#define ROW_SIDES_LINE {line_size('row_sides')}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
         f"#define CONTACT {int(ROW_CONTACT)}\n#define FRICTION {int(ROW_FRICTION)}\n"
@@ -1265,7 +1344,7 @@ def build_units_kernel(
         .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef GROUP_WORD\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )
@@ -1292,7 +1371,8 @@ def build_units_kernel(
         ("acts", wp.array[wp.int32]),
         ("pass_words", wp.array[wp.int32]),
         # A world's group of blocks (``unit_blocks`` a world): their meets, and by its bodies' first coordinates' slots
-        # (``dof // 6``) their island parents, sizes and latest levels, then each block's count of each island's units.
+        # (``dof // 6``) their latest levels (LAST_LEVEL), island parents and sizes, then each block's count of each
+        # island's units.
         ("unit_meets", wp.array2d[wp.int32]),
         ("unit_nodes", wp.array2d[wp.int32]),
         # The sweep's blocks a world and, where its islands take them, each block's first place (island_first).
@@ -1523,9 +1603,10 @@ class ColoredUnits:
             (self.slot_count, (3 + self.blocks) * (int(dofs) // 6 + 1)), dtype=wp.int32, device=device
         )
         # The sweep's blocks a world (its group) and, where a world's islands take them, each block's first place and
-        # whether they do, then whether the world takes the group (group_word; the builder's, the sweep reads them).
+        # whether they do, whether a patch ring leaves its run, then whether the world takes the group (group_word; the
+        # builder's, the sweep reads them).
         self.group = int(group)
-        self.island_first = wp.zeros((self.world_count, self.group + 3), dtype=wp.int32, device=device)
+        self.island_first = wp.zeros((self.world_count, self.group + 4), dtype=wp.int32, device=device)
         self.dense_runs, self.dense_run_rows, dense_rows = dense_runs
         self.world_offset = world_offset
         self.rule = rule
@@ -1713,7 +1794,12 @@ class ColoredUnits:
     def operands(self) -> dict:
         """The colored sweep's operands by name (:data:`.sweep_routes.COLORED_ABI`, after the matrix-free sweep's)."""
         names = ("world_slot", "slot_first", "slot_need", "color_count", "color_offset", "color_slot", "color_after")
-        return {**{name: self.units[name] for name in names}, **self.slots, "island_first": self.island_first}
+        return {
+            **{name: self.units[name] for name in names},
+            **self.slots,
+            "island_first": self.island_first,
+            "unit_nodes": self.nodes,
+        }
 
     def stats(self) -> list[dict]:
         """The last build's units, colors, largest color and mapping of each candidate world that took units, in world

@@ -617,9 +617,8 @@ class TestColoredSweep(unittest.TestCase):
     def test_dense_runs_take_the_world_group(self):
         """A world whose dense rows' runs can run more at once than the block holds warps (their rows past the
         critical path times the warps: 150 hinged pairs on the ground) takes the device's blocks for its runs and its
-        units, though its units fit its block's threads at each of its colors (:func:`.sweep_units.takes_group`; the
-        warehouse's robots among its few boxes). Each tree's and each body's rows keep their order, so the published
-        motion is the world's block alone's, bit for bit."""
+        units (:func:`.sweep_units.takes_group`; the warehouse's robots among its few boxes). Each tree's and each
+        body's rows keep their order, so the published motion is the world's block alone's, bit for bit."""
         model = _hinged_pairs(self.device, pairs=150)
         runs = []
         for world_group in (True, False):
@@ -642,12 +641,55 @@ class TestColoredSweep(unittest.TestCase):
             self.assertEqual(int(words[1]), int(world_group), "the runs take the group only beside it")
             stats = solver.sweep.colored_units.stats()
             self.assertTrue(stats[0]["colored"], stats)
-            self.assertLessEqual(stats[0]["units"], sweep_routes.COLORED_THREADS * stats[0]["colors"], "narrow units")
             form = int(solver.sweep.colored_units.island_first.numpy()[0, -1])
             self.assertEqual(form, int(world_group), "the world takes the group where it is built")
             runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
         for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
             np.testing.assert_array_equal(grouped, alone, err_msg=name)
+
+    def test_body_pairs_take_the_world_group(self):
+        """A world of more free bodies than the colored block's threads whose bodies touch the ground at several
+        contacts each (a box's four corners: a body pair's run of four units, consecutive in row order) is levelled by
+        its body pairs where it can take the device's blocks (:data:`.sweep_units.RUN_LATER`): one level for the boxes
+        on the ground, against four by contacts. Its units are wider than the block at the pairs' level, so it takes
+        the group, whose lanes chain each run's units in their row order; without the group form it keeps its units'
+        levels on its block. Each body's units keep their row order, so the two step bit for bit, the warm start's
+        seed by runs too: the group's turns carried by the bodies' velocity words, each body's line stored by its last
+        run of a sweep."""
+        model = _box_floor(self.device, side=18)
+        for warm in (False, True):
+            runs = []
+            for world_group in (True, False):
+                pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
+                solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=warm)
+                self.assertEqual(solver.sweep.world_blocks > 1, world_group)
+                pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))
+                contacts = pipeline.contacts()
+                states = [model.state(), model.state()]
+                newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+                control = model.control()
+                for i in range(30):
+                    src, dst = states[i % 2], states[(i + 1) % 2]
+                    pipeline.collide(src, contacts)
+                    src.clear_forces()
+                    solver.step(src, dst, control, contacts, 1.0 / 240.0)
+                stats = solver.sweep.colored_units.stats()
+                self.assertTrue(stats[0]["colored"], stats)
+                after = solver.sweep.colored_units.operands()["color_after"][: stats[0]["units"]].numpy()[:, 0]
+                later = int((after == sweep_units.RUN_LATER).sum())
+                if world_group:
+                    self.assertGreater(later, 0, "the boxes' pairs run their units together")
+                    line = solver.sweep.colored_units.island_first.numpy()[0]
+                    self.assertEqual(int(line[-1]), 1)
+                    # A box's patch is its run: its rings' impulses need no order past its lanes'.
+                    self.assertEqual(int(line[-2]), 0, "the patches' rings lie in their runs")
+                else:
+                    self.assertEqual(later, 0, "a world of one block keeps its units' levels")
+                runs.append((stats[0]["colors"], states[0].body_q.numpy(), states[0].body_qd.numpy()))
+            self.assertLess(runs[0][0], runs[1][0], "the pairs take fewer levels than the units")
+            for name, grouped, alone in zip(("body_q", "body_qd"), runs[0][1:], runs[1][1:], strict=True):
+                np.testing.assert_array_equal(grouped, alone, err_msg=f"{name} warm={warm}")
+            self.assertGreater(float(runs[0][1][:, 2].min()), 0.05 - 2.0e-3)
 
 
 def _hinged_pairs(device, pairs: int, spheres: int = 0):
@@ -682,6 +724,18 @@ def _hinged_pairs(device, pairs: int, spheres: int = 0):
         for k_sphere in range(spheres):
             body = builder.add_body(xform=wp.transform((x + 0.25, 0.5 * (k_sphere + 1), half), wp.quat_identity()))
             builder.add_shape_sphere(body, radius=half)
+    return builder.finalize(device=device)
+
+
+def _box_floor(device, side: int):
+    """One world of ``side`` x ``side`` free 0.1 m boxes resting on the ground, far apart: a body pair of four contacts
+    a box."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i in range(side):
+        for j in range(side):
+            body = builder.add_body(xform=wp.transform((0.5 * i, 0.5 * j, 0.0505), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
     return builder.finalize(device=device)
 
 

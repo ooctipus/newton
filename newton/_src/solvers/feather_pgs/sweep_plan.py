@@ -420,9 +420,9 @@ class Sweep:
         # Blocks a world of the colored launch (sweep_routes.worlds' ranks) and their job words (region_phase,
         # _colored_units), where a world's region levels or colored units may outgrow its block.
         self.world_blocks = 1
-        # Blocks a world of the grouped launch, where a world's colors of groups may outgrow its block, and the trees'
-        # counts of either launch's group (_tree_runs: a line a world, a tree's at its first coordinate, a free body's
-        # at its slot).
+        # Blocks a world of the grouped launch, where a world's colors of groups may outgrow its block, and the turns of
+        # either launch's group (_tree_runs: a line a world, a tree's count at its first coordinate, a free body's
+        # velocity words at its coordinates).
         self.grouped_blocks = 1
         self.tree_runs = None
         self.wide_jobs = None
@@ -592,7 +592,7 @@ class Sweep:
                     if regions:
                         colored_declared = grouped
                     else:
-                        # The units' bodies' counts (one-node trees: the grouped form's tree counts).
+                        # The units' bodies' velocity words (the grouped form's tree counts' array).
                         self.tree_runs = self._tree_runs()
                         colored_declared = dataclasses.replace(colored_declared, group_beside=True)
                         group_sweep = self._staged(grouped, capable.size)
@@ -1075,11 +1075,12 @@ class Sweep:
         return dataclasses.replace(config, places=config.places.placed(layout.staging))
 
     def _tree_runs(self) -> wp.array:
-        """A group of blocks' counts a world (``tree_runs``): each tree's at its first coordinate, a free body's at its
-        slot (:data:`.sweep_routes.RAN_SLOT`); one array for both block forms, whose worlds differ."""
+        """A group of blocks' turns a world (``tree_runs``): the grouped form's counts, each tree's at its first
+        coordinate; the colored group's velocity words, a 64-bit word a coordinate (its two entries); one array for both
+        block forms, whose worlds differ."""
         if self.tree_runs is None:
             self.tree_runs = wp.zeros(
-                (self.forest.world_count, max(self.forest.max_world_dofs, 1)), dtype=int, device=self.model.device
+                (self.forest.world_count, 2 * max(self.forest.max_world_dofs, 1)), dtype=int, device=self.model.device
             )
         return self.tree_runs
 

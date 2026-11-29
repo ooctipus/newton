@@ -50,6 +50,7 @@ def level_pass(
     ahead: tuple[str, str] = ("", ""),
     turns: str = "",
     counted: str = "",
+    step: str = "1",
 ) -> str:
     """Return CUDA source that levels a world's ``units`` units in row order (Cartier-Foata), by one warp, a batch of
     32 at a time.
@@ -86,7 +87,12 @@ def level_pass(
     waiting warp issues nothing (a polled word would take the shuffle pipe from the turn). The batches level in row
     order, so the levels and ranks are the one warp's. ``units`` and ``node_level`` are the block's, ``levels`` its
     count on every thread (``turns``; a block barrier at each end).
+
+    ``step`` is a native expression of the lane's unit (``resources`` may declare its names): the levels it lies past
+    its predecessors, 1, or 0 for a unit that continues its predecessor's run on the same resources and takes its
+    level (:mod:`.sweep_units`' body pairs).
     """
+    inc = "1" if step == "1" else f"({step})"
     if lanes == 32:
         same, below, count = (
             "__match_any_sync(0xffffffffu, level)",
@@ -220,14 +226,14 @@ def level_pass(
                 if (j > lane && on_b) last_b = false;
             }}
 {late}            // One past the held levels and the predecessors' levels, by rounds until no level moves.
-            const int first = valid ? max(held_a, held_b) + 1 : -1;
+            const int first = valid ? max(held_a, held_b) + {inc} : -1;
             int level = first, via_a = -1, via_b = -1;
             for (bool moved = true; {moved};) {{
                 via_a = {read("level", "prev_a >= 0 ? prev_a : lane")};
                 via_b = {read("level", "prev_b >= 0 ? prev_b : lane")};
                 int next = first;
-                if (prev_a >= 0) next = max(next, via_a + 1);
-                if (prev_b >= 0) next = max(next, via_b + 1);
+                if (prev_a >= 0) next = max(next, via_a + {inc});
+                if (prev_b >= 0) next = max(next, via_b + {inc});
                 moved = next != level;
                 level = next;
             }}{held}

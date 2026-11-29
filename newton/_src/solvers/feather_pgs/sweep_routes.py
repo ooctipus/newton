@@ -582,9 +582,10 @@ def _colored_units(
     the others (its job words, :data:`WIDE_JOB`: the sweep's index, which sets the turns), the world's end last; the
     places run in rounds of the group's threads, a block's share its run of ``blockDim.x`` places (the units' fields
     load together), or where the world's islands take its blocks (the unit builder's ``island_first``) each block its
-    islands' places in color order; the colors a unit publishes and waits for are its bodies' counts in global memory
-    (``body_run``, from -1 each launch), polled by acquire loads and published by release stores: at the block's scope
-    where the islands take the blocks (each body's units on one block), else the device's. The blocks meet at the
+    islands' places in color order; a run (a body pair's units, or a unit) publishes its color with its bodies'
+    velocity in global memory, a word a coordinate (``body_words``, color -1 each launch), and the next run on a body
+    polls them: at the block's scope where the islands take the blocks (each body's units on one block), else the
+    device's. The blocks meet at the
     sweep's end with their exit votes, which the world's block takes. Every warp still takes its places in order, so
     the earliest unit not yet run always runs: the group's blocks are resident together (the group is sized to the
     device's resident blocks). The world's dense rows go first, by their runs (``dense_share``, :func:`dense_run_share`):
@@ -710,47 +711,25 @@ const float mf_diag = __int_as_float(meta.y);"""
                     const float* const unit_record = {record("place")};
                     const float4 {", ".join(f"{name} = make_float4({', '.join('0.0f' if 4 * k + c == 3 else f'unit_record[{4 * k + c} * {record_stride}]' for c in range(4))})" for k, name in enumerate(FORMED_RECORD))};
 {indent(laws_text, " " * 20)}"""
-    # The bodies' counts: the block's stage, polled, then its fences; or over a group of blocks global memory, each
-    # count polled by acquire loads and released by a store, at the block's scope where the world's islands take its
-    # blocks (``by_island``: every unit of a body runs on one block), else the device's (the velocity and impulses a
-    # unit reads were written on other multiprocessors). The poll reads what its acquire loads: ptxas predicated a
-    # branch between two acquires that nothing read on the enclosing branch's predicate, so the device's acquire
-    # (its invalidation of the multiprocessor's cache) never ran.
-    ran = "body_run" if group else "s_ran"
-    pad = " " * 32
-    sides = (("dof_a", "after.x"), ("dof_b", "after.y"))
-    color = "const int color = turn + max(after.x, after.y) + 1;"
-    if group:
-
-        def scoped(text: Callable[[str], str]) -> str:
-            return f"if (by_island) {{ {text('cta')} }} else {{ {text('gpu')} }}"
-
-        poll = f"""const auto RAN = [&](const int body) -> int {{
-    int seen;
-    {scoped(lambda scope: acquire_count("&body_run[body]", scope, "seen"))}
-    return seen;
-}};"""
-        acquire = ""
-        stores = [
-            f"if ({dof} >= 0) {{ {scoped(lambda scope, d=dof: release_count(f'&body_run[{d} / {RAN_SLOT}]', 'color', scope))} }}"
-            for dof, _ in sides
-        ]
-        release = f"\n{pad}".join([color, *stores])
-    else:
-        poll = f"volatile const int* const ran = {ran};"
-        acquire = "__threadfence_block();"
-        stores = [f"if ({dof} >= 0) done[{dof} / {RAN_SLOT}] = color;" for dof, _ in sides]
-        release = f"\n{pad}".join(["__threadfence_block();", "volatile int* const done = s_ran;", color, *stores])
-    count = (lambda body: f"RAN({body})") if group else (lambda body: f"ran[{body}]")
-    turn_text = f"""                    // Its warp's rounds: each round its units whose turn came run (the latest earlier unit on each
-                    // of their bodies ran: their colors in {ran}), together.
+    if not group:
+        # The bodies' counts in the block's stage, polled, then its fences.
+        release = "\n                                ".join(
+            [
+                "__threadfence_block();",
+                "volatile int* const done = s_ran;",
+                "const int color = turn + max(after.x, after.y) + 1;",
+                *(f"if ({dof} >= 0) done[{dof} / {RAN_SLOT}] = color;" for dof in ("dof_a", "dof_b")),
+            ]
+        )
+        turn_text = f"""                    // Its warp's rounds: each round its units whose turn came run (the latest earlier unit on each
+                    // of their bodies ran: their colors in s_ran), together.
                     while (__any_sync(0xffffffffu, pending)) {{
                         if (pending) {{
-{indent(poll, " " * 28)}
-                            const bool ready = (after.x < 0 || {count(f"dof_a / {RAN_SLOT}")} == turn + after.x)
-                                && (after.y < 0 || {count(f"dof_b / {RAN_SLOT}")} == turn + after.y);
+                            volatile const int* const ran = s_ran;
+                            const bool ready = (after.x < 0 || ran[dof_a / {RAN_SLOT}] == turn + after.x)
+                                && (after.y < 0 || ran[dof_b / {RAN_SLOT}] == turn + after.y);
                             if (ready) {{
-                                {acquire}
+                                __threadfence_block();
 {indent(_unit_terms("", torsion=torsion), " " * 32)}
 {indent(dedent(unit), " " * 32)}
 {indent(_unit_apply("", torsion=torsion), " " * 32)}
@@ -760,11 +739,220 @@ const float mf_diag = __int_as_float(meta.y);"""
                             }}
                         }}
                     }}"""
+    else:
+        # Over the group a world may be levelled by its body pairs (sweep_units.RUN_LATER): a run of a pair's units at
+        # one level on consecutive places, whose first unit's turn is theirs. Each lane loads its unit's fields before
+        # the turn, as above; once the run's first unit's turn comes the run's lanes in the warp take their units one
+        # after another, the bodies' velocity read once by the first and passed lane to lane in registers, published
+        # once by the run's last lane in the warp, which also takes the run's units past the warp (their fields loaded
+        # after the turn; their own lanes skip them). Each body takes its units' updates in their row order, as unit by
+        # unit: a move. A run of one unit is a unit's visit.
+        #
+        # The velocity carries the turn: a run publishes each of its bodies' six values with its color in one 64-bit
+        # word (``body_words``, at the body's coordinates; the value in the low half, the color in the high), and the
+        # next run on a body polls its sixth word until it carries its predecessor's color, then reads the other five,
+        # each checked (a word whose store has not landed still carries an older color), as its velocity. A word is
+        # single-copy atomic, so no fence orders them. A body with no earlier run in the sweep reads its velocity line,
+        # which only its last run of the sweep stores (the builder's last level of the body, sweep_units.LAST_LEVEL):
+        # one writer a sweep, ordered for the next sweep by the blocks' meet. The words are relaxed, at the block's
+        # scope where the world's islands take its blocks (``by_island``: every run of a body on one block), else the
+        # device's, the scope chosen by one branch around a run's poll and one around its publish; inside them each
+        # access is one predicated instruction, so a poll's loads are all in flight at once (a load under a branch
+        # waits for its word at the branch's end: ten trips a run, which cost the piles 10-15%). Where a patch ring
+        # leaves its run (the builder's ``rings_cross``: the ring's other normals are another run's impulses) a fence
+        # after the sixth words' poll and one before their store order those impulses too.
+        terms = _unit_terms("", torsion=torsion).split("\n")
+        want = "    velocities[2 * k] = dof_a >= 0 ? s_v[dof_a + k] : 0.0f;\n    velocities[2 * k + 1] = dof_b >= 0 ? s_v[dof_b + k] : 0.0f;"
+        if terms[0] != "float velocities[12];" or "\n".join(terms[3:5]) != want:
+            raise ValueError("a run's velocity is the unit's twelve staged entries")
+        # The sides without an earlier run in the sweep from the line (the others' came with their turn).
+        read_line = "\n".join(
+            [
+                *terms[1:3],
+                "    if (after.x < 0) velocities[2 * k] = dof_a >= 0 ? s_v[dof_a + k] : 0.0f;",
+                "    if (after.y < 0) velocities[2 * k + 1] = dof_b >= 0 ? s_v[dof_b + k] : 0.0f;",
+                terms[5],
+            ]
+        )
+        unit_terms = "\n".join(terms[6:])
+        apply = _unit_apply("", torsion=torsion)
+        written = "if (index >= 0) s_v[index] = velocities[q] + ("
+        if apply.count(written) != 1:
+            raise ValueError("a run's unit adds its changes to the run's velocity")
+        apply = apply.replace(written, "if (index >= 0) velocities[q] = velocities[q] + (")
+        records = ", ".join(
+            f"{name} = make_float4({', '.join('0.0f' if 4 * k + c == 3 else f'unit_record[{4 * k + c} * {record_stride}]' for c in range(4))})"
+            for k, name in enumerate(FORMED_RECORD)
+        )
+
+        def unit_load(place: str) -> str:
+            # A place's fields into the run's lane's registers (declared by the visit).
+            return f"""{{
+    const int4 slot = {COLOR_SLOT.format(place)};
+    unit_row = slot.x;
+    rows = slot.y;
+}}
+#pragma unroll
+for (int f = 0; f < {fields}; ++f) E[f] = slot_data.data[{fields} * off_unit + f * {units} + ({place})];
+#pragma unroll
+for (int f = 0; f < {words}; ++f) W[f] = slot_words.data[{words} * off_unit + f * {units} + ({place})];
+{_unit_impulses(unit_rows).replace("float unit_h0 = ", "unit_h0 = ", 1)}
+unit_record = {record(place)};
+{records};"""
+
+        def velocity_words(access: str, ks: range, scope: str) -> str:
+            # Words ``ks`` of the run's bodies, relaxed at ``scope``: loaded where a body has an earlier run, stored where
+            # the run has the body. Each access is one instruction under its side's predicate: a load under a branch
+            # would wait for its word at the branch's end, so a poll's loads are all in flight at once.
+            lines = []
+            for k in ks:
+                for side, earlier, entry in (("a", "after.x", f"2 * {k}"), ("b", "after.y", f"2 * {k} + 1")):
+                    at = f"body_words + dof_{side} + {k}"
+                    if access == "st":
+                        word = f"((unsigned long long)(unsigned)color << 32) | (unsigned)__float_as_int(velocities[{entry}])"
+                        lines.append(
+                            f'if (dof_{side} >= 0) asm volatile("st.relaxed.{scope}.global.b64 [%0], %1;" :: "l"({at}), '
+                            f'"l"({word}) : "memory");'
+                        )
+                    else:
+                        lines.append(f"words_{side}[{k}] = {earlier} >= 0 ? WORD_{scope.upper()}({at}) : 0ull;")
+            return "\n".join(lines)
+
+        def scoped(text: Callable[[str], str]) -> str:
+            # A block of word accesses at the block's scope where the islands take the blocks (every run of a body on
+            # one block), else at the device's: one branch around the block, none inside it.
+            return f"if (by_island) {{\n{indent(text('cta'), '    ')}\n}} else {{\n{indent(text('gpu'), '    ')}\n}}"
+
+        word_load = "\n".join(
+            f"""const auto WORD_{scope.upper()} = [&](const unsigned long long* const at) {{
+    unsigned long long word;
+    asm volatile("ld.relaxed.{scope}.global.b64 %0, [%1];" : "=l"(word) : "l"(at) : "memory");
+    return word;
+}};"""
+            for scope in ("cta", "gpu")
+        )
+
+        def fence(scope: str) -> str:
+            # Where the rings cross the runs, a fence after the sixth words' poll (an acquire) and before their store (a
+            # release): the ring's impulses another run wrote are ordered by its turn.
+            return f'if (rings_cross) asm volatile("fence.acq_rel.{scope};" ::: "memory");'
+
+        visit = f"""                    const int4 run_slot = {COLOR_SLOT.format("place")};
+                    const int dof_a = run_slot.z, dof_b = run_slot.w;
+                    const int2 after = {COLOR_AFTER.format("place")};
+                    int unit_row, rows;
+                    float E[{fields}];
+                    int W[{words}];
+                    float unit_h0, unit_h1, unit_h2, unit_h3;
+                    const float* unit_record;
+                    float4 {", ".join(FORMED_RECORD)};
+{indent(unit_load("place"), " " * 20)}
+{indent(laws_text, " " * 20)}
+                    // The warp's runs: a lane past the end or heading a run bounds one.
+                    const bool heads = !pending || after.x != {sweep_units.RUN_LATER};
+                    const unsigned bounds = __ballot_sync(0xffffffffu, heads);
+                    const int run_lane = tid & 31;
+                    const unsigned at_or_below = bounds & (0xffffffffu >> (31 - run_lane));
+                    const int head_lane = at_or_below ? 31 - __clz(at_or_below) : -1;
+                    const unsigned above = bounds & ~(0xffffffffu >> (31 - run_lane));
+                    const int end_lane = above ? __ffs(above) - 1 : 32;
+                    // A lane whose run began before its warp is that warp's to finish.
+                    if (head_lane < 0) pending = false;
+                    const int from = head_lane < 0 ? run_lane : head_lane;
+                    const int offset = run_lane - from;
+                    const int run_after_x = __shfl_sync(0xffffffffu, after.x, from);
+                    const int run_after_y = __shfl_sync(0xffffffffu, after.y, from);
+                    // The run's last lane in the warp publishes it: its bodies' last levels in the sweep, and the run's
+                    // units past the warp, which it takes.
+                    const bool publishes = pending && (run_lane == end_lane - 1 || run_lane == 31);
+                    const int last_a = publishes && dof_a >= 0 ? {sweep_units.LAST_LEVEL.format("dof_a / 6")} : -1;
+                    const int last_b = publishes && dof_b >= 0 ? {sweep_units.LAST_LEVEL.format("dof_b / 6")} : -1;
+                    int more = 0;
+                    if (pending && end_lane == 32 && run_lane == 31)
+                        while (place + 1 + more < places_end && {COLOR_AFTER.format("place + 1 + more")}.x == {sweep_units.RUN_LATER})
+                            ++more;"""
+
+        def poll_at(scope: str) -> str:
+            return f"""{velocity_words("ld", range(5, 6), scope)}
+ready = (after.x < 0 || (int)(words_a[5] >> 32) == turn + after.x) && (after.y < 0 || (int)(words_b[5] >> 32) == turn + after.y);
+if (ready) {{
+    {fence(scope)}
+{indent(velocity_words("ld", range(5), scope), "    ")}
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {{
+        if (after.x >= 0) {{
+            ready = ready && (int)(words_a[k] >> 32) == turn + after.x;
+            velocities[2 * k] = __int_as_float((int)(unsigned)words_a[k]);
+        }}
+        if (after.y >= 0) {{
+            ready = ready && (int)(words_b[k] >> 32) == turn + after.y;
+            velocities[2 * k + 1] = __int_as_float((int)(unsigned)words_b[k]);
+        }}
+    }}
+}}"""
+
+        poll = f"""// Its bodies' sixth words, then (each carrying its predecessor's color) the other five, all in flight at once,
+// then each checked.
+{word_load}
+unsigned long long words_a[6], words_b[6];
+{scoped(poll_at)}"""
+
+        def publish_at(scope: str) -> str:
+            return "\n".join(
+                (velocity_words("st", range(5), scope), fence(scope), velocity_words("st", range(5, 6), scope))
+            )
+
+        publish = f"""// The run's color on its bodies' words, after its changes, the sixth last: the next run on each may run. Then a
+// body's line, where this is its last run of the sweep.
+const int run_level = max(run_after_x, run_after_y) + 1, color = turn + run_level;
+{scoped(publish_at)}
+#pragma unroll
+for (int k = 0; k < 6; ++k) {{
+    if (last_a == run_level) s_v[dof_a + k] = velocities[2 * k];
+    if (last_b == run_level) s_v[dof_b + k] = velocities[2 * k + 1];
+}}"""
+        law = f"{unit_terms}\n{dedent(unit)}\n{apply}"
+        turn_text = f"""                    float velocities[12];
+                    while (__any_sync(0xffffffffu, pending)) {{
+                        // The runs whose first unit's turn came (the latest earlier run on each of its bodies ran: its
+                        // color in their words), together.
+                        bool ready = false;
+                        if (pending && offset == 0) {{
+{indent(poll, " " * 28)}
+                        }}
+                        // Every lane shuffles (a lane that skipped would leave the warp's collective half done).
+                        const bool run_ready = __shfl_sync(0xffffffffu, (int)ready, from) != 0 && pending;
+                        if (__any_sync(0xffffffffu, run_ready)) {{
+                            const int steps = __reduce_max_sync(0xffffffffu, run_ready ? offset + 1 : 0);
+                            for (int k = 0; k < steps; ++k) {{
+                                if (run_ready && offset == k) {{
+                                    if (k == 0) {{
+{indent(read_line, " " * 40)}
+                                    }}
+{indent(law, " " * 36)}
+                                    if (publishes) {{
+                                        for (int j = 1; j <= more; ++j) {{
+{indent(unit_load("place + j"), " " * 44)}
+{indent(law, " " * 44)}
+                                        }}
+{indent(publish, " " * 40)}
+                                    }}
+                                }}
+                                __syncwarp();
+#pragma unroll
+                                for (int q = 0; q < 12; ++q) {{
+                                    const float passed = __shfl_up_sync(0xffffffffu, velocities[q], 1);
+                                    if (run_ready && offset == k + 1) velocities[q] = passed;
+                                }}
+                            }}
+                            if (run_ready) pending = false;
+                        }}
+                    }}"""
     # Over a group: its places in runs of the block's threads, every group-th run, or where the world's islands take its
     # blocks (the unit builder's island_first) the block's own places, its islands' units in color order.
     if group:
         rounds = """            const int* const island_line = island_first.data + (size_t)world * island_first.shape[1];
-            const bool by_island = island_line[group + 1] != 0;
+            const bool by_island = island_line[group + 1] != 0, rings_cross = island_line[group + 2] != 0;
             const int places_end = by_island ? island_line[rank + 1] : units_end;
             for (int base = by_island ? island_line[rank] : rank * (int)blockDim.x; base < places_end;
                  base += by_island ? (int)blockDim.x : (int)blockDim.x * group) {
@@ -859,16 +1047,19 @@ const float mf_diag = __int_as_float(meta.y);"""
 
 def _colored_seed(free: WorldRows, support: int, pad: str) -> str:
     """The warm start's seed of a colored world's units (:func:`.sweep.impulse_seed`'s ``du += Z_i lambda_i``) color
-    by color: every unit of a color at once, a thread a unit, each adding its rows' responses in row order, and one
-    barrier a color. A color's units share no body and a body's units keep their row order in the colors
-    (:mod:`.sweep_units`), so every coordinate takes its rows' responses in row order, as the row-by-row seed adds them:
-    the same arithmetic. The units are the world's free rows up to ``mf_contact_end``; the rows after them follow
+    by color: every run of a color at once (a unit, or a body pair's units, :data:`.sweep_units.RUN_LATER`), a thread a
+    run, each adding its units' rows' responses in row order, and one barrier a color. A color's runs share no body and
+    a body's units keep their row order in the colors (:mod:`.sweep_units`), so every coordinate takes its rows'
+    responses in row order, as the row-by-row seed adds them: the same arithmetic. The units are the world's free rows up to ``mf_contact_end``; the rows after them follow
     (:func:`mf_gs_source`)."""
     apply = free_body_rows(Lanes(1), support).axpy((("row", "seed"),), "", row="i")
     return indent(
         f"""for (int c = 0, colors = color_count.data[world]; c < colors; ++c) {{
     const int color_end = color_offset.data[off_color + c + 1];
-    for (int place = color_offset.data[off_color + c] + tid; place < color_end; place += blockDim.x) {{
+    for (int head = color_offset.data[off_color + c] + tid; head < color_end; head += blockDim.x) {{
+        // A run's first unit seeds its run's units in their order (sweep_units.RUN_LATER: they share its bodies).
+        if ({COLOR_AFTER.format("head")}.x == {sweep_units.RUN_LATER}) continue;
+        for (int place = head; place < color_end && (place == head || {COLOR_AFTER.format("place")}.x == {sweep_units.RUN_LATER}); ++place) {{
         const int4 slot = {COLOR_SLOT.format("place")};
         const int dof_a = slot.z, dof_b = slot.w;
         for (int i = slot.x; i < slot.x + slot.y; ++i) {{
@@ -876,6 +1067,7 @@ def _colored_seed(free: WorldRows, support: int, pad: str) -> str:
             if (seed != 0.0f) {{
 {indent(apply, " " * 16)}
             }}
+        }}
         }}
     }}
     __syncthreads();
@@ -2252,10 +2444,10 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         # The units' records at the line's stride, with the normal's couplings a unit moves its rows' terms by.
         listed = ("color_offset.data[off_color + color_count.data[world]]", COLOR_SLOT, "record_stride")
         # No unit ran yet (turns are at least zero), before the records' barrier: in the block's stage, or over a group
-        # of blocks in the world's counts, which its block clears before it opens a sweep.
+        # of blocks in the world's velocity words (color -1), which its block clears before it opens a sweep.
         ran = f"    for (int d = tid; d < {ran_slots(D)}; d += blockDim.x) s_ran[d] = -1;\n"
         if sweep.world_blocks:
-            ran = f"    if (rank == 0) for (int d = tid; d < {ran_slots(D)}; d += blockDim.x) body_run[d] = -1;\n"
+            ran = f"    if (rank == 0) for (int d = tid; d < {int(D)}; d += blockDim.x) body_words[d] = 0xFFFFFFFF00000000ull;\n"
         unit_records = friction_record_stage(
             free,
             free_op,
@@ -2293,8 +2485,11 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             # (sweep_units.takes_group, the builder's), returning from the other.
             offsets += f"\n    if ({sweep_units.group_word()} {'==' if sweep.world_blocks else '!='} 0) return;"
         if sweep.world_blocks:
-            # Over a group of blocks: its bodies' counts (_colored_units).
-            offsets += "\n    int* const body_run = tree_runs.data + (size_t)world * tree_runs.shape[1];"
+            # Over a group of blocks: its bodies' velocity words, a word a coordinate (_colored_units).
+            offsets += (
+                "\n    unsigned long long* const body_words ="
+                " reinterpret_cast<unsigned long long*>(tree_runs.data + (size_t)world * tree_runs.shape[1]);"
+            )
     elif grouped:
         # The world's groups (sweep_routes.group_rows): its colors' first groups and its groups' first rows.
         free_phase = ""
@@ -2321,7 +2516,9 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         # The world's own cycles (its cost class, sweep_levels.COST_CLASSES): read at each sweep's end inside the
         # loop, where the world's lanes have not yet waited for a warp-mate at the loop's exit.
         owns = lanes > 1
-        sweep_end = (_OWN_CYCLES_END if owns else "") + end_sweep(solve_policy, iteration=ITERATION, violation=violation)
+        sweep_end = (_OWN_CYCLES_END if owns else "") + end_sweep(
+            solve_policy, iteration=ITERATION, violation=violation
+        )
         head = "    const int lane = LANE;" + ("\n" + _OWN_CYCLES_START if owns else "")
         first_warp = end_first_warp = ""
         barrier = "SYNC();"
@@ -2979,7 +3176,7 @@ class GeneralSweep(SweepConfig):
                 else ()
             ),
             # Over a world's group of blocks, its groups' places on their trees and its trees' counts (group_rows); a
-            # colored world's units, its bodies' counts (one-node trees, _colored_units).
+            # colored world's units, its bodies' velocity words and last levels (_colored_units).
             *(
                 (
                     RowArgument("row_group_follows", wp.array2d[int], after="omega"),
@@ -2989,7 +3186,10 @@ class GeneralSweep(SweepConfig):
                 else ()
             ),
             *(
-                (RowArgument("tree_runs", wp.array2d[int], after="omega"),)
+                (
+                    RowArgument("tree_runs", wp.array2d[int], after="omega"),
+                    RowArgument("unit_nodes", wp.array2d[int], after="omega"),
+                )
                 if self.colored and not self.regions and self.world_blocks
                 else ()
             ),
