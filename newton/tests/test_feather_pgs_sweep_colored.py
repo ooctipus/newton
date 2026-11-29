@@ -507,29 +507,32 @@ class TestColoredSweep(unittest.TestCase):
 
     def test_wide_colors_take_the_world_group(self):
         """A world of more free bodies than the colored block's threads holds colors wider than the block (the
-        ground's color: a unit a box). Where the block holds the world's velocity change it takes such a color in
-        rounds of its threads; where it cannot (here pinned to global memory) the device's other blocks join its block
-        on its units, which wait for their bodies' earlier units across the blocks. Each body's units keep their row
-        order, so the published motion is the one block's bit for bit."""
+        ground's color: a unit a sphere). Where its units pass the block's threads times its colors
+        (:func:`.sweep_units.takes_group`) the device's other blocks join its block on its units, which wait for their
+        bodies' earlier units across the blocks; without the group form its block takes each color in rounds of its
+        threads. Each body's units keep their row order, so the published motion is the one block's bit for bit."""
         self._wide_colors(warm=False)
 
     def test_a_warm_start_seeds_wide_colors(self):
         """The warm start's seed by colors (:func:`.sweep_routes._colored_seed`) on colors wider than the block: the
         world's block seeds a color's units in rounds of its threads, alone or beside the device's other blocks, each
-        body's rows in row order, so both forms step bit for bit and the boxes rest."""
+        body's rows in row order, so both forms step bit for bit and the spheres rest."""
         self._wide_colors(warm=True)
 
     def _wide_colors(self, warm: bool):
-        model = _box_floor(self.device, side=18)
+        model = _sphere_floor(self.device, side=18)
         runs = []
         for world_group in (True, False):
             pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
             solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=warm)
             self.assertEqual(solver.sweep.world_blocks > 1, world_group)
             self.assertEqual("_seeded" in solver.sweep.colored_sweep.name, warm)
+            self.assertEqual(solver.sweep.colored_group_sweep is not None, world_group)
             if world_group:
-                self.assertIn("_glambda", solver.sweep.colored_sweep.name)
-                self.assertIn("_group", solver.sweep.colored_sweep.name)
+                self.assertIn("_beside", solver.sweep.colored_sweep.name)
+                self.assertEqual("_seeded" in solver.sweep.colored_group_sweep.name, warm)
+                self.assertIn("_glambda", solver.sweep.colored_group_sweep.name)
+                self.assertIn("_group", solver.sweep.colored_group_sweep.name)
             pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))
             contacts = pipeline.contacts()
             states = [model.state(), model.state()]
@@ -543,10 +546,13 @@ class TestColoredSweep(unittest.TestCase):
             stats = solver.sweep.colored_units.stats()
             self.assertTrue(stats[0]["colored"], stats)
             self.assertGreater(stats[0]["largest_color"], sweep_routes.COLORED_THREADS, "a color wider than the block")
+            self.assertGreater(
+                stats[0]["units"], sweep_routes.COLORED_THREADS * stats[0]["colors"], "the world takes the group"
+            )
             runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
         for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
             np.testing.assert_array_equal(grouped, alone, err_msg=name)
-        # The boxes rest on the ground.
+        # The spheres rest on the ground.
         self.assertGreater(float(runs[0][0][:, 2].min()), 0.05 - 1.0e-3)
 
     def test_dense_runs_follow_their_sides(self):
@@ -609,11 +615,12 @@ class TestColoredSweep(unittest.TestCase):
         self.assertGreater(float(states[0].body_q.numpy()[:, 2].min()), 0.0)
 
     def test_dense_runs_take_the_world_group(self):
-        """A world past the block's reach (velocity pinned to global memory) with more free bodies than the block's
-        threads takes the device's blocks for its units, and where its dense rows' runs can run more at once than the
-        block holds warps (their rows past the critical path times the warps) for its runs too. Each tree's and each
-        body's rows keep their order, so the published motion is the world's block alone's, bit for bit."""
-        model = _hinged_pairs(self.device, pairs=150)
+        """A world whose units pass the block's threads times its colors (six spheres on the ground between the
+        pairs: a color as wide as the spheres) takes the device's blocks for its units, and where its dense rows' runs
+        can run more at once than the block holds warps (their rows past the critical path times the warps) for its
+        runs too. Each tree's and each body's rows keep their order, so the published motion is the world's block
+        alone's, bit for bit."""
+        model = _hinged_pairs(self.device, pairs=150, spheres=6)
         runs = []
         for world_group in (True, False):
             pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
@@ -638,9 +645,10 @@ class TestColoredSweep(unittest.TestCase):
             np.testing.assert_array_equal(grouped, alone, err_msg=name)
 
 
-def _hinged_pairs(device, pairs: int):
+def _hinged_pairs(device, pairs: int, spheres: int = 0):
     """One world of ``pairs`` hinged box pairs (an articulation: a free root and a hinged child) lying on the ground
-    apart, a free box on each pair's root and one between pairs."""
+    apart, a free box on each pair's root and, between pairs, a free box or ``spheres`` free spheres far from every
+    other body (a contact each)."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     half = 0.05
@@ -661,20 +669,25 @@ def _hinged_pairs(device, pairs: int):
             ),
         ]
         builder.add_articulation(joints)
-        for position in ((x, 0.0, 3.0 * half + 0.001), (x + 0.25, 0.0, half)):
-            body = builder.add_body(xform=wp.transform(position, wp.quat_identity()))
+        body = builder.add_body(xform=wp.transform((x, 0.0, 3.0 * half + 0.001), wp.quat_identity()))
+        builder.add_shape_box(body, hx=half, hy=half, hz=half)
+        if not spheres:
+            body = builder.add_body(xform=wp.transform((x + 0.25, 0.0, half), wp.quat_identity()))
             builder.add_shape_box(body, hx=half, hy=half, hz=half)
+        for k_sphere in range(spheres):
+            body = builder.add_body(xform=wp.transform((x + 0.25, 0.5 * (k_sphere + 1), half), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=half)
     return builder.finalize(device=device)
 
 
-def _box_floor(device, side: int):
-    """One world of ``side`` x ``side`` free 0.1 m boxes resting on the ground, apart."""
+def _sphere_floor(device, side: int):
+    """One world of ``side`` x ``side`` free 0.05 m spheres resting on the ground, far apart: a contact a sphere."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for i in range(side):
         for j in range(side):
-            body = builder.add_body(xform=wp.transform((0.15 * i, 0.15 * j, 0.0505), wp.quat_identity()))
-            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+            body = builder.add_body(xform=wp.transform((0.5 * i, 0.5 * j, 0.0505), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.05)
     return builder.finalize(device=device)
 
 

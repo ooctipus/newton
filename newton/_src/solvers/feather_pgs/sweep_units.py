@@ -107,6 +107,20 @@ class ColoredRule:
         return f"u{int(self.min_units)}_p" + repr(self.units_per_color).replace(".", "p")
 
 
+def takes_group(units: str, colors: str) -> str:
+    """Whether a colored world takes its group of blocks at a pack, as a native boolean of its ``units`` and ``colors``
+    (the builder's counts): where its units pass its block's threads (:data:`GROUP_WARPS` warps, the colored block's
+    :data:`.sweep_routes.COLORED_THREADS`) times its colors.
+
+    A color's units share no body, so they run at once over the threads that take the world's places, a block's
+    threads a round. Units past the threads times the colors are colors that on average take more than one round on
+    one block: the group's blocks take them at once. Units within them fit a round a color on the block, where the
+    group would only add its device-wide waits to every turn (measured: the 4k cube piles 16-19% faster on the group,
+    37,498 units past 256 x 82 colors; the 1k pile, 8,204 units within 256 x 49, and the chain fan, 14,360 within
+    256 x 708, 18-19% slower on it). The width is the data's; the threads are the block's."""
+    return f"(({units}) > {32 * GROUP_WARPS} * ({colors}))"
+
+
 COLORED_RULE = ColoredRule(min_units=32, parallelism=1.75)
 """The crossover of the two mappings: a world takes the colored one from 32 units at 1.75 units a color, scaled with
 the waves of worlds (:meth:`ColoredRule.at_scale`)."""
@@ -841,7 +855,8 @@ LEVEL_PASS
     // Color offsets: an exclusive scan of the counts, in place; offset ``colors`` is the unit count.
     GROUP_SCAN(color_offset.data + off_color, colors + 1, UNPLACED);
     const int world_colors = colors;
-    // Islands to blocks, where the sweep takes a group of ``sweep_blocks`` blocks a world: where every island's units
+    // Islands to blocks, where the world takes its sweep's group of ``sweep_blocks`` blocks (TAKES_GROUP, its colors
+    // wider than the block; the block form reads no islands) and every island's units
     // fit a block's threads at each of the world's colors, each island a block by its first place (whole islands,
     // balanced by units) and the units placed by (block, color), each block's first place in ``island_first`` (its
     // last word: whether the world's islands take blocks). The islands take as many of the group's blocks as their
@@ -850,7 +865,7 @@ LEVEL_PASS
     if (sweep_blocks > 1) {
         const int island_blocks = min(sweep_blocks, units / max(world_colors, 1));
         const int keys = island_blocks * world_colors;
-        by_island = largest <= THREADS * world_colors && island_blocks > 0;
+        by_island = TAKES_GROUP(units, world_colors) && largest <= THREADS * world_colors && island_blocks > 0;
         if (by_island) {
             // The keys are zero (the build's start, each run's row cleared after its ranks).
             for (int unit = first; unit < units; unit += stride) {
@@ -1018,6 +1033,7 @@ def build_units_kernel(
     source = (
         f"#define MF_ROWS {mf_rows}\n#define FREE_WORDS {free_words}\n#define MIN_UNITS {int(rule.min_units)}\n"
         f"#define WARPS {BUILD_WARPS}\n#define COLORED(N_UNITS, N_COLORS) {rule.condition('(N_UNITS)', '(N_COLORS)')}\n"
+        f"#define TAKES_GROUP(N_UNITS, N_COLORS) {takes_group('N_UNITS', 'N_COLORS')}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
         f"#define CONTACT {int(ROW_CONTACT)}\n#define FRICTION {int(ROW_FRICTION)}\n"
         f"#define ROW_PARENT(ROW, PACKED_WORD) {row_parent}\n#define ROW_DOFS(ROW) {row_dofs}\n"
@@ -1027,7 +1043,7 @@ def build_units_kernel(
         .replace("LEVEL_PASS", _LEVEL_PASS)
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )

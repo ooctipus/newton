@@ -2456,6 +2456,13 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             "\n    float* const unit_record_line = friction_metric.data + static_cast<size_t>(line) * "
             f"{line_size('friction_metric')};"
         )
+        if sweep.world_blocks or sweep.group_beside:
+            # The units' block and their group form share the colored worlds: a world runs in the form its colors'
+            # width takes at the pack (sweep_units.takes_group, the builder's counts), returning from the other.
+            group = sweep_units.takes_group(
+                "color_offset.data[off_color + color_count.data[world]]", "color_count.data[world]"
+            )
+            offsets += f"\n    if ({'!' if sweep.world_blocks else ''}{group}) return;"
         if sweep.world_blocks:
             # Over a group of blocks: its bodies' counts (_colored_units).
             offsets += "\n    int* const body_run = tree_runs.data + (size_t)world * tree_runs.shape[1];"
@@ -2873,6 +2880,9 @@ class GeneralSweep(SweepConfig):
     regions: bool = False
     formed: str = "inline"
     world_blocks: bool = False
+    group_beside: bool = False
+    """The colored units' block beside their group form (``world_blocks``): each takes the colored worlds
+    :func:`.sweep_units.takes_group` gives it at the pack, the other returns."""
     grouped: bool = False
     line_stage: int = 0
     """The stage bytes its launch bound (the register line) is shaped at: a dense head's launch keeps its mapping's,
@@ -2907,6 +2917,8 @@ class GeneralSweep(SweepConfig):
                 "a world's blocks serve its region levels, its colored units or its colors of groups past a block, "
                 "every operand they write or read in global memory"
             )
+        if self.group_beside and not (self.colored and not self.regions and not self.world_blocks):
+            raise ValueError("the colored units' block takes its worlds beside their group form, not its own group")
         if self.places.metadata is Place.STREAMED and self.record_rows:
             raise ValueError("a sweep that streams its dense rows' records reads them from the line's first row")
         if self.levels.law not in (SEQUENTIAL, EXACT):
@@ -3018,6 +3030,7 @@ class GeneralSweep(SweepConfig):
             + ("_grouped" if self.grouped else "")
             + ("_split" if self.split else "")
             + ("_group" if self.world_blocks else "")
+            + ("_beside" if self.group_beside else "")
             + "_walk"
             + self.solve_policy.suffix
         )
