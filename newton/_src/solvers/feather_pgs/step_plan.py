@@ -263,7 +263,6 @@ class StepPlan:
                     "sparse_diagonal": kernel_key(sweep.sparse_diagonal_kernel),
                     "mf_gs": kernel_key(sweep.mf_gs_kernel),
                     "mf_colored": kernel_key(sweep.mf_colored_kernel),
-                    "mf_colored_group": kernel_key(sweep.mf_colored_group_kernel),
                     "mf_grouped": kernel_key(sweep.mf_grouped_kernel),
                 }
             ),

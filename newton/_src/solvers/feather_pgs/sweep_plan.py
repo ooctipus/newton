@@ -397,9 +397,6 @@ class Sweep:
         # The colored mapping of the matrix-free sweep and its units, when a world can take it.
         self.mf_colored_kernel = None
         self.colored_units = None
-        # The colored units' group form beside the block (a world takes it where its colors pass the block's threads).
-        self.colored_group_sweep = None
-        self.mf_colored_group_kernel = None
         # The dense line by colors of groups (sweep_routes.group_rows), when a world of many trees can take it.
         self.grouped_sweep = None
         self.mf_grouped_kernel = None
@@ -543,7 +540,7 @@ class Sweep:
                     slot = np.full(self.forest.world_count, -1, dtype=np.int32)
                     slot[capable] = np.arange(capable.size, dtype=np.int32)
                     self.region_slot = wp.array(slot, dtype=wp.int32, device=model.device)
-            colored_sweep = group_sweep = None
+            colored_sweep = None
             if colored:
                 colored_declared = dataclasses.replace(declared, regions=self.regions is not None, **_COLORED)
                 # A world past the block's reach keeps its velocity change in its line of global memory, read and
@@ -557,13 +554,11 @@ class Sweep:
                 # A world's block flows its regions (_region_flow) or runs its units (_colored_units) with its
                 # velocity change and its bodies' marks in its stage. Where its free bodies outnumber the block's
                 # threads (so a level of regions or a color of units can be wider than its block: neither shares a
-                # body) a world can take the device's blocks beside its own, as many each as the device holds over
-                # the worlds (their own form's stage, which holds no marks), every operand its blocks share in global
-                # memory (the units' impulses too, which any of them may visit, and the dense rows' records and
-                # impulses, whose runs they may take; the regions publish theirs). The units' group is a form of its
-                # own beside the block, which a world takes at a pack where its colors are wider than the block
-                # (sweep_units.takes_group, from the builder's counts); the regions' group replaces the block for a
-                # world past its reach.
+                # body) a world past the block's reach takes the device's blocks beside its own, as many each as the
+                # device holds over the worlds (their own form's stage, which holds no marks), every operand its
+                # blocks share in global memory (the units' impulses too, which any of them may visit, and the dense
+                # rows' records and impulses, whose runs they may take; the regions publish theirs); a world the
+                # block holds keeps it and takes a wide level or color in rounds of its threads.
                 found = device(model.device)
                 if self.region_slot is None:
                     places = dataclasses.replace(
@@ -578,29 +573,18 @@ class Sweep:
                 held = shape(grouped.work(), found).blocks_per_sm
                 group = held * found.sms // int(capable.size)
                 bodies = int(np.asarray(self.forest.free_rigid_per_world)[capable].max())
-                regions = self.region_slot is not None
-                if (
-                    group > 1
-                    and bodies > sweep_routes.COLORED_THREADS
-                    and self.pins.world_group
-                    and (reach or not regions)
-                ):
+                if group > 1 and bodies > sweep_routes.COLORED_THREADS and reach and self.pins.world_group:
                     self.world_blocks = group
+                    colored_declared = grouped
                     self.wide_jobs = wp.zeros(
                         self.forest.world_count * sweep_routes.WIDE_JOB, dtype=wp.int32, device=model.device
                     )
-                    if regions:
-                        colored_declared = grouped
-                    else:
+                    if self.region_slot is None:
                         # The units' bodies' counts (one-node trees: the grouped form's tree counts).
                         self.tree_runs = self._tree_runs()
-                        colored_declared = dataclasses.replace(colored_declared, group_beside=True)
-                        group_sweep = self._staged(grouped, capable.size)
-                # The general sweep's lines where it keeps its own there, else the colored forms'.
-                if (reach or group_sweep is not None) and (
-                    self.sweep_velocity.size < self.forest.world_count * self.forest.max_world_dofs
-                ):
-                    self.sweep_velocity = self._velocity_lines(group_sweep or colored_declared)
+                # The general sweep's lines where it keeps its own there, else the colored block's.
+                if reach and self.sweep_velocity.size < self.forest.world_count * self.forest.max_world_dofs:
+                    self.sweep_velocity = self._velocity_lines(colored_declared)
                 colored_sweep = self._staged(colored_declared, capable.size)
                 self.dense_runs, self.dense_run_rows = self._dense_runs(colored_sweep)
             # A world of many trees on the dense line: its contact rows by colors of groups (row_slots.RowGroups), a
@@ -650,7 +634,6 @@ class Sweep:
                     *general_heads,
                     self.general_sweep,
                     colored_sweep,
-                    group_sweep,
                     grouped_sweep,
                 )
                 if sweep is not None
@@ -680,18 +663,8 @@ class Sweep:
                 colored_sweep = self._block_records("colored", colored_sweep, capable.size, model)
                 self.colored_sweep = colored_sweep
                 self.mf_colored_kernel = self.sweep("mf_colored", self.colored_sweep)
-                group_kernel = self.mf_colored_kernel
-                if group_sweep is not None:
-                    # The units' group form: its own launch, the block's records and readout.
-                    self.colored_group_sweep = dataclasses.replace(
-                        group_sweep, records=self.placement.record_first, formed=self.colored_sweep.formed
-                    )
-                    self.mf_colored_group_kernel = self.sweep(
-                        "mf_colored", self.colored_group_sweep, shares=self.mf_colored_kernel
-                    )
-                    group_kernel = self.mf_colored_group_kernel
                 self.world_blocks = self._resident_group(
-                    self.colored_group_sweep or self.colored_sweep, group_kernel, int(capable.size), self.world_blocks
+                    self.colored_sweep, self.mf_colored_kernel, int(capable.size), self.world_blocks
                 )
             if grouped_sweep is not None:
                 grouped_sweep = dataclasses.replace(grouped_sweep, records=self.placement.record_first)
@@ -788,16 +761,9 @@ class Sweep:
                     # In line with the sweep, on its stream: the records it reads, then the sweep.
                     config, kernel, ranks = self.block_records["colored"]
                     mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
-                # Where the units have a group form, both forms over the colored worlds, each world returning from the
-                # one that is not its own.
-                forms = ((self.colored_sweep, self.mf_colored_kernel, self.world_blocks),)
-                if self.colored_group_sweep is not None:
-                    forms = (
-                        (self.colored_sweep, self.mf_colored_kernel, 1),
-                        (self.colored_group_sweep, self.mf_colored_group_kernel, self.world_blocks),
-                    )
-                for config, kernel, ranks in forms:
-                    mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
+                mapped += self._claim_launch(
+                    self.colored_sweep, self.mf_colored_kernel, slots, self.claim_colored, ranks=self.world_blocks
+                )
             if grouped_sweep is not None:
                 if "grouped" in self.block_records:
                     config, kernel, ranks = self.block_records["grouped"]
@@ -1107,9 +1073,7 @@ class Sweep:
         thread, within the blocks the device holds over the worlds (:attr:`block_records`). The sweep forms none."""
         if not (config.torsion or config.colored) or config.regions:
             return config
-        records = dataclasses.replace(
-            config, formed="stage", solve_policy=SolvePolicy(), world_blocks=False, group_beside=False
-        )
+        records = dataclasses.replace(config, formed="stage", solve_policy=SolvePolicy(), world_blocks=False)
         found = device(model.device)
         held = shape(self._launch_work(records, int(worlds)), found).blocks_per_sm
         rows = self.placement.mf_max_constraints if config.colored else self.placement.dense_max_constraints
