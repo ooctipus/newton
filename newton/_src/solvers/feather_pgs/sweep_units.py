@@ -322,8 +322,8 @@ def takes_group(units: str, colors: str, runs: str) -> str:
 
 def group_word(world: str = "world") -> str:
     """Native text: the word of ``world`` that holds its form at the pass (whether it takes its group of blocks,
-    :func:`takes_group`): the last of its ``island_first`` line (each block's first place, then whether its islands
-    take them, whether a patch ring leaves its run, then the form), which the builder writes at a pass's first step and both forms read."""
+    :func:`takes_group`): the last of its ``island_first`` line (where its islands take the blocks each block's first
+    run, then the runs' count, whether its islands take them, whether a patch ring leaves its run, then the form), which the builder writes at a pass's first step and both forms read."""
     return f"island_first.data[(size_t)({world}) * island_first.shape[1] + island_first.shape[1] - 1]"
 
 
@@ -373,6 +373,9 @@ UNIT_FIELDS = FieldGroup(
     # (-1 for none). The sweep runs a unit once its bodies' units of those colors ran, so one past the larger is its
     # color.
     Field("color_after", wp.int32, ("pool", 2)),
+    # A group world's runs in place order (a body pair's units at one level, or a unit): each run's first place, then
+    # the units' end; the group form's warps take them a run a round (:func:`.sweep_routes._colored_units`).
+    Field("color_runs", wp.int32, ("pool",)),
 )
 """The units and colors of every slot's world, in one pool: a world's units and its colors' offsets from its slot's
 first entry (:data:`SLOT_PLACES`; ``pool``: the contact pool's rows, :class:`ColoredUnits`)."""
@@ -1187,6 +1190,22 @@ LEVEL_PASS
             color_after.data[(off_mf + position) * 2 + 1] = unit_after.data[(off_mf + unit) * 2 + 1];
         }
     }
+    // A group world's runs in place order, for its warps (a run a round): each run's first place, then the units' end
+    // (color_runs), from a scan of the runs' first places; the runs' count after each block's first place in its
+    // island_first line, and where the islands take the blocks each block's first run in place of its first place.
+    if (takes) {
+        GROUP_MEET();
+        for (int p = first; p <= units; p += stride)
+            keys_at[p] = p < units && color_after.data[(off_mf + p) * 2] != RUN_LATER;
+        GROUP_MEET();
+        GROUP_SCAN(keys_at, units + 1, [&](const int p, const int run) {
+            if (p == units || color_after.data[(off_mf + p) * 2] != RUN_LATER) color_runs.data[off_mf + run] = p;
+        });
+        int* const firsts = island_first.data + (size_t)world * island_first.shape[1];
+        if (rank == 0)
+            for (int b = tid; b <= sweep_blocks; b += THREADS)
+                firsts[b] = by_island ? keys_at[min(firsts[b], units)] : b == sweep_blocks ? keys_at[units] : 0;
+    }
     if (spread > 1) {
         // The others count in and return; the world's block waits for them and clears the meets.
         if (rank > 0) {
@@ -1375,7 +1394,7 @@ def build_units_kernel(
         # island's units.
         ("unit_meets", wp.array2d[wp.int32]),
         ("unit_nodes", wp.array2d[wp.int32]),
-        # The sweep's blocks a world and, where its islands take them, each block's first place (island_first).
+        # The sweep's blocks a world and, where its islands take them, each block's first run (island_first).
         ("sweep_blocks", int),
         ("island_first", wp.array2d[wp.int32]),
         # The dense rows' runs (dense_run_build): the rows' counts and sides, the articulations' first coordinates,
@@ -1602,9 +1621,9 @@ class ColoredUnits:
         self.nodes = wp.zeros(
             (self.slot_count, (3 + self.blocks) * (int(dofs) // 6 + 1)), dtype=wp.int32, device=device
         )
-        # The sweep's blocks a world (its group) and, where a world's islands take them, each block's first place and
-        # whether they do, whether a patch ring leaves its run, then whether the world takes the group (group_word; the
-        # builder's, the sweep reads them).
+        # The sweep's blocks a world (its group) and, where a world's islands take them, each block's first run; the
+        # runs' count, whether the islands take the blocks, whether a patch ring leaves its run, then whether the world
+        # takes the group (group_word; the builder's, the sweep reads them).
         self.group = int(group)
         self.island_first = wp.zeros((self.world_count, self.group + 4), dtype=wp.int32, device=device)
         self.dense_runs, self.dense_run_rows, dense_rows = dense_runs
@@ -1793,7 +1812,16 @@ class ColoredUnits:
 
     def operands(self) -> dict:
         """The colored sweep's operands by name (:data:`.sweep_routes.COLORED_ABI`, after the matrix-free sweep's)."""
-        names = ("world_slot", "slot_first", "slot_need", "color_count", "color_offset", "color_slot", "color_after")
+        names = (
+            "world_slot",
+            "slot_first",
+            "slot_need",
+            "color_count",
+            "color_offset",
+            "color_slot",
+            "color_after",
+            "color_runs",
+        )
         return {
             **{name: self.units[name] for name in names},
             **self.slots,

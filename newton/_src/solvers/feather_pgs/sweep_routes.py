@@ -579,10 +579,9 @@ def _colored_units(
     times the colors), so ``s_ran`` needs no clearing between sweeps.
 
     Over a world's ``group`` of blocks (:func:`worlds`' ranks) the world's block (rank 0) opens each sweep's units to
-    the others (its job words, :data:`WIDE_JOB`: the sweep's index, which sets the turns), the world's end last; the
-    places run in rounds of the group's threads, a block's share its run of ``blockDim.x`` places (the units' fields
-    load together), or where the world's islands take its blocks (the unit builder's ``island_first``) each block its
-    islands' places in color order; a run (a body pair's units, or a unit) publishes its color with its bodies'
+    the others (its job words, :data:`WIDE_JOB`: the sweep's index, which sets the turns), the world's end last; its
+    runs (``color_runs``) go to the group's warps a run a warp a round, or where the world's islands take its blocks
+    (the unit builder's ``island_first``) to each block's warps its islands' runs in color order; a run (a body pair's units, or a unit) publishes its color with its bodies'
     velocity in global memory, a word a coordinate (``body_words``, color -1 each launch), and the next run on a body
     polls them: at the block's scope where the islands take the blocks (each body's units on one block), else the
     device's. The blocks meet at the
@@ -744,9 +743,9 @@ const float mf_diag = __int_as_float(meta.y);"""
         # one level on consecutive places, whose first unit's turn is theirs. Each lane loads its unit's fields before
         # the turn, as above; once the run's first unit's turn comes the run's lanes in the warp take their units one
         # after another, the bodies' velocity read once by the first and passed lane to lane in registers, published
-        # once by the run's last lane in the warp, which also takes the run's units past the warp (their fields loaded
-        # after the turn; their own lanes skip them). Each body takes its units' updates in their row order, as unit by
-        # unit: a move. A run of one unit is a unit's visit.
+        # once by the run's last lane. A warp takes whole runs a round (a run fits a warp: the builder levels by pairs
+        # only where they do). Each body takes its units' updates in their row order, as unit by unit: a move. A run of
+        # one unit is a unit's visit.
         #
         # The velocity carries the turn: a run publishes each of its bodies' six values with its color in one 64-bit
         # word (``body_words``, at the body's coordinates; the value in the low half, the color in the high), and the
@@ -848,29 +847,15 @@ unit_record = {record(place)};
                     float4 {", ".join(FORMED_RECORD)};
 {indent(unit_load("place"), " " * 20)}
 {indent(laws_text, " " * 20)}
-                    // The warp's runs: a lane past the end or heading a run bounds one.
-                    const bool heads = !pending || after.x != {sweep_units.RUN_LATER};
-                    const unsigned bounds = __ballot_sync(0xffffffffu, heads);
-                    const int run_lane = tid & 31;
-                    const unsigned at_or_below = bounds & (0xffffffffu >> (31 - run_lane));
-                    const int head_lane = at_or_below ? 31 - __clz(at_or_below) : -1;
-                    const unsigned above = bounds & ~(0xffffffffu >> (31 - run_lane));
-                    const int end_lane = above ? __ffs(above) - 1 : 32;
-                    // A lane whose run began before its warp is that warp's to finish.
-                    if (head_lane < 0) pending = false;
-                    const int from = head_lane < 0 ? run_lane : head_lane;
-                    const int offset = run_lane - from;
+                    // The lane's run: its units on the warp's lanes in their order, the first its head, whose turn is
+                    // theirs.
+                    const int from = run_first - span_first, offset = (tid & 31) - from;
                     const int run_after_x = __shfl_sync(0xffffffffu, after.x, from);
                     const int run_after_y = __shfl_sync(0xffffffffu, after.y, from);
-                    // The run's last lane in the warp publishes it: its bodies' last levels in the sweep, and the run's
-                    // units past the warp, which it takes.
-                    const bool publishes = pending && (run_lane == end_lane - 1 || run_lane == 31);
+                    // The run's last lane publishes it: its bodies' last levels in the sweep.
+                    const bool publishes = pending && offset == run_end - run_first - 1;
                     const int last_a = publishes && dof_a >= 0 ? {sweep_units.LAST_LEVEL.format("dof_a / 6")} : -1;
-                    const int last_b = publishes && dof_b >= 0 ? {sweep_units.LAST_LEVEL.format("dof_b / 6")} : -1;
-                    int more = 0;
-                    if (pending && end_lane == 32 && run_lane == 31)
-                        while (place + 1 + more < places_end && {COLOR_AFTER.format("place + 1 + more")}.x == {sweep_units.RUN_LATER})
-                            ++more;"""
+                    const int last_b = publishes && dof_b >= 0 ? {sweep_units.LAST_LEVEL.format("dof_b / 6")} : -1;"""
 
         def poll_at(scope: str) -> str:
             return f"""{velocity_words("ld", range(5, 6), scope)}
@@ -931,10 +916,6 @@ for (int k = 0; k < 6; ++k) {{
                                     }}
 {indent(law, " " * 36)}
                                     if (publishes) {{
-                                        for (int j = 1; j <= more; ++j) {{
-{indent(unit_load("place + j"), " " * 44)}
-{indent(law, " " * 44)}
-                                        }}
 {indent(publish, " " * 40)}
                                     }}
                                 }}
@@ -948,17 +929,37 @@ for (int k = 0; k < 6; ++k) {{
                             if (run_ready) pending = false;
                         }}
                     }}"""
-    # Over a group: its places in runs of the block's threads, every group-th run, or where the world's islands take its
-    # blocks (the unit builder's island_first) the block's own places, its islands' units in color order.
+    # Over a group: its runs a warp a round, or where the world's islands take its blocks (the unit builder's
+    # island_first) the block's own runs, its islands' in color order.
     if group:
         rounds = """            const int* const island_line = island_first.data + (size_t)world * island_first.shape[1];
             const bool by_island = island_line[group + 1] != 0, rings_cross = island_line[group + 2] != 0;
-            const int places_end = by_island ? island_line[rank + 1] : units_end;
-            for (int base = by_island ? island_line[rank] : rank * (int)blockDim.x; base < places_end;
-                 base += by_island ? (int)blockDim.x : (int)blockDim.x * group) {
-                // A warp's lanes take their places together (a lane past the end loads the last unit and skips it).
-                const int place = min(base + tid, places_end - 1);
-                bool pending = base + tid < places_end;
+            // The warps take the runs in place order (color_runs: each run's first place, then the units' end): where the
+            // islands take the blocks a block's warps its block's runs (from its first, island_first), else the group's
+            // warps the world's, its blocks' warps one after another. A warp takes the runs a round that cover an average
+            // level of them in one round (their runs over their levels times their warps, at least one: one on the
+            // group's piles, more in an island block that holds more of a level's runs than it has warps), its lanes
+            // their units, a run never cut (as many as fit the lanes a pass).
+            const int* const runs_at = color_runs.data + off_unit;
+            const int warps = (int)blockDim.x >> 5;
+            const int runs_lo = by_island ? island_line[rank] : 0, runs_end = by_island ? island_line[rank + 1] : island_line[group];
+            const int range_warps = by_island ? warps : group * warps;
+            const int run_share = max(1, (runs_end - runs_lo + colors * range_warps - 1) / max(colors * range_warps, 1));
+            const int warp_at = by_island ? tid >> 5 : rank * warps + (tid >> 5);
+            for (int first_run = runs_lo + warp_at * run_share; first_run < runs_end; first_run += range_warps * run_share) {
+            const int round_end = min(first_run + run_share, runs_end);
+            for (int run = first_run; run < round_end;) {
+                // The round's runs from ``run`` that fit the lanes, then the lane's own.
+                int run_stop = run + 1;
+                while (run_stop < round_end && runs_at[run_stop + 1] - runs_at[run] <= 32) ++run_stop;
+                const int span_first = runs_at[run], span_end = runs_at[run_stop];
+                const int lane_place = span_first + (tid & 31);
+                int own = run;
+                while (own + 1 < run_stop && runs_at[own + 1] <= lane_place) ++own;
+                const int run_first = runs_at[own], run_end = runs_at[own + 1];
+                // A lane past the span loads its last unit and skips it.
+                const int place = min(lane_place, span_end - 1);
+                bool pending = lane_place < span_end;
 """
     else:
         rounds = """            for (int base = 0; base < units_end; base += blockDim.x) {
@@ -968,6 +969,7 @@ for (int k = 0; k < 6; ++k) {{
 """
     rounds += f"""{visit}
 {turn_text}
+{"                run = run_stop;" + chr(10) + "            }" if group else ""}
             }}"""
     if not group:
         return f"""{ring_sum}
@@ -3176,7 +3178,7 @@ class GeneralSweep(SweepConfig):
                 else ()
             ),
             # Over a world's group of blocks, its groups' places on their trees and its trees' counts (group_rows); a
-            # colored world's units, its bodies' velocity words and last levels (_colored_units).
+            # colored world's units, its bodies' velocity words and last levels and its runs (_colored_units).
             *(
                 (
                     RowArgument("row_group_follows", wp.array2d[int], after="omega"),
@@ -3189,6 +3191,7 @@ class GeneralSweep(SweepConfig):
                 (
                     RowArgument("tree_runs", wp.array2d[int], after="omega"),
                     RowArgument("unit_nodes", wp.array2d[int], after="omega"),
+                    RowArgument("color_runs", wp.array[int], after="omega"),
                 )
                 if self.colored and not self.regions and self.world_blocks
                 else ()
