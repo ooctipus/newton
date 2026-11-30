@@ -657,6 +657,52 @@ class TestColoredSweep(unittest.TestCase):
                 np.testing.assert_array_equal(grouped, alone, err_msg=f"{name} warm={warm}")
             self.assertGreater(float(runs[0][1][:, 2].min()), 0.05 - 2.0e-3)
 
+    def test_cut_runs_take_the_world_group(self):
+        """A body pair of more contacts than a warp's lanes (a plate of 81 vertices on the ground beside the boxes of
+        :meth:`test_body_pairs_take_the_world_group`) is levelled a warp of its units a level: its runs are cut at 32
+        units, each after the one before it, so the world is levelled by its pairs and takes the group. The plate's
+        patch rings cross its cut runs, so the group orders their impulses by its turns. Each body's units keep their
+        row order, so the group and the world's block alone step bit for bit."""
+        model = _box_floor(self.device, side=18, plate=8)
+        runs = []
+        for world_group in (True, False):
+            pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
+            solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            for i in range(30):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+            stats = solver.sweep.colored_units.stats()
+            self.assertTrue(stats[0]["colored"], stats)
+            operands = solver.sweep.colored_units.operands()
+            units = stats[0]["units"]
+            slots = operands["color_slot"][:units].numpy()
+            heads = operands["color_after"][:units].numpy()[:, 0] != sweep_units.RUN_LATER
+            pairs = {}
+            for a, b in slots[:, 2:]:
+                pairs[(int(a), int(b))] = pairs.get((int(a), int(b)), 0) + 1
+            self.assertGreater(max(pairs.values()), 32, "a body pair holds more contacts than a warp")
+            line = solver.sweep.colored_units.island_first.numpy()[0]
+            if world_group:
+                starts = np.flatnonzero(heads)
+                lengths = np.diff(np.append(starts, units))
+                self.assertEqual(int(lengths.max()), 32, "the plate's runs are cut at a warp")
+                self.assertEqual(int(line[-1]), 1, "the world takes the group")
+                self.assertEqual(int(line[-2]), 1, "the plate's rings cross its cut runs")
+            else:
+                self.assertTrue(heads.all(), "a world of one block keeps its units' levels")
+            runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
+        for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
+            np.testing.assert_array_equal(grouped, alone, err_msg=name)
+        # The plate (its origin on its mesh) and the boxes rest on the ground.
+        self.assertGreater(float(runs[0][0][:, 2].min()), -1.0e-3)
+
 
 def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
     """The dense rows' runs world ``world``'s colored block last built (:func:`.sweep_units.dense_run_build`, by the
@@ -741,15 +787,29 @@ def _hinged_pairs(device, pairs: int, spheres: int = 0):
     return builder.finalize(device=device)
 
 
-def _box_floor(device, side: int):
+def _box_floor(device, side: int, plate: int = 0):
     """One world of ``side`` x ``side`` free 0.1 m boxes resting on the ground, far apart: a body pair of four contacts
-    a box."""
+    a box; with ``plate`` a free 0.4 m square plate beside them, a triangle mesh of ``plate`` x ``plate`` cells resting
+    on the ground at each of its vertices: a body pair of ``(plate + 1) ** 2`` contacts."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for i in range(side):
         for j in range(side):
             body = builder.add_body(xform=wp.transform((0.5 * i, 0.5 * j, 0.0505), wp.quat_identity()))
             builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    if plate:
+        xs = np.linspace(-0.2, 0.2, plate + 1)
+        vertices = np.array([(x, y, 0.0) for y in xs for x in xs], dtype=np.float32)
+        cells = [(j * (plate + 1) + i, j * (plate + 1) + i + 1) for j in range(plate) for i in range(plate)]
+        indices = [k for a, b in cells for k in (a, b, b + plate + 1, a, b + plate + 1, a + plate + 1)]
+        body = builder.add_body(
+            xform=wp.transform((0.5 * side, 0.0, 0.0005), wp.quat_identity()),
+            mass=1.0,
+            inertia=scenes._box_inertia(1.0, 0.2, 0.2, 0.005),
+        )
+        builder.add_shape_mesh(
+            body, mesh=newton.Mesh(vertices, np.array(indices, dtype=np.int32)), cfg=scenes._cfg(density=0.0)
+        )
     return builder.finalize(device=device)
 
 

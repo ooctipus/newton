@@ -268,9 +268,9 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
 
 
 RUN_LATER = -2
-"""The turn mark (``color_after``'s first word) of a unit that continues its body pair's run: the run's units are
-consecutive in color order and in row order, at one level, and its first unit's turn is theirs (a world levelled by
-its body pairs, :func:`build_units_kernel`)."""
+"""The turn mark (``color_after``'s first word) of a unit that continues its body pair's run: the run's units, at most a
+warp of them (32), are consecutive in color order and in row order, at one level, and its first unit's turn is theirs (a
+world levelled by its body pairs, :func:`build_units_kernel`)."""
 
 
 LAST_LEVEL = "unit_nodes.data[(size_t)unit_slot * unit_nodes.shape[1] + ({})]"
@@ -333,8 +333,9 @@ UNIT_FIELDS = FieldGroup(
     # Packed first coordinates of the unit's bodies (``dof_a << 16 | dof_b``, as the rows' packed word).
     Field("unit_dofs", wp.int32, ("pool",)),
     Field("unit_color", wp.int32, ("pool",)),
-    # The unit's place among its color's units in row order (first its place among its ranking block's), and the colors
-    # of its latest earlier unit on each of its bodies (-1 for none) (the builder's scratch).
+    # The unit's place among its color's units in row order (first its place among its ranking block's; before a
+    # one-block world's level pass, its place among its body pair's units), and the colors of its latest earlier unit on
+    # each of its bodies (-1 for none) (the builder's scratch).
     Field("unit_rank", wp.int32, ("pool",)),
     Field("unit_after", wp.int32, ("pool", 2)),
     # Each unit's island (its root body), then where a world's islands take the sweep's group of blocks its block; the
@@ -351,8 +352,9 @@ UNIT_FIELDS = FieldGroup(
     # (-1 for none). The sweep runs a unit once its bodies' units of those colors ran, so one past the larger is its
     # color.
     Field("color_after", wp.int32, ("pool", 2)),
-    # A group world's runs in place order (a body pair's units at one level, or a unit): each run's first place, then
-    # the units' end; the group form's warps take them a run a round (:func:`.sweep_routes._colored_units`).
+    # A group world's runs in place order (a body pair's units at one level, at most a warp of them, or a unit): each
+    # run's first place, then the units' end; the group form's warps take them a run a round
+    # (:func:`.sweep_routes._colored_units`).
     Field("color_runs", wp.int32, ("pool",)),
 )
 """The units and colors of every slot's world, in one pool: a world's units and its colors' offsets from its slot's
@@ -781,12 +783,12 @@ DENSE_RUN_BUILD
         if (tid == 0) {
             int total = 0;
             for (int w = 0; w < WARPS; ++w) total += warp_count[w];
-            meets[4 + rank] = total;
+            meets[3 + rank] = total;
         }
         MEET(0, spread);
         int before = 0, total = 0;
         for (int r = lane; r < spread; r += 32) {
-            const int count = reinterpret_cast<volatile int*>(meets)[4 + r];
+            const int count = reinterpret_cast<volatile int*>(meets)[3 + r];
             total += count;
             if (r < rank) before += count;
         }
@@ -876,7 +878,7 @@ DENSE_RUN_BUILD
             if (atomicOr(&unit_status.data[0], 1) == 0)
                 printf("Warning: FeatherPGS colored sweep: world %d has %d contact units, past the unit pool's %d "
                        "entries from its first; the one-warp mapping keeps it.\n", world, units, max(room, 0));
-            for (int w = 0; w < 4 + spread; ++w) meets[w] = 0;
+            for (int w = 0; w < 3 + spread; ++w) meets[w] = 0;
         }
         return;
     }
@@ -924,16 +926,16 @@ DENSE_RUN_BUILD
         }
         if (passes > 1) {
             if (tid == 0) {
-                meets[4 + rank] = total;
-                meets[4 + passes + rank] = most;
+                meets[3 + rank] = total;
+                meets[3 + passes + rank] = most;
             }
             GROUP_MEET();
             int before = 0;
             most = 0;
             for (int r = lane; r < passes; r += 32) {
                 const volatile int* const shares = meets;
-                if (r < rank) before += shares[4 + r];
-                most = max(most, shares[4 + passes + r]);
+                if (r < rank) before += shares[3 + r];
+                most = max(most, shares[3 + passes + r]);
             }
             carry += __reduce_add_sync(0xffffffffu, before);
             most = __reduce_max_sync(0xffffffffu, most);
@@ -978,33 +980,28 @@ DENSE_RUN_BUILD
             if (atomicCAS(&parent[b], b, a) == b) return;
         }
     };
-    // Where the world can take its group of blocks and its body pairs' runs fit a warp, whose lanes chain a run
-    // (sweep_routes._colored_units), it is levelled by its pairs. It keeps them where they are wider than its block
-    // (TAKES_GROUP's units); then it takes the group, whose form alone reads runs, and the colored rule's verdict is its
-    // contacts' (their levels are at most the pairs' times the longest run, 32: past 256 units a pair level, they hold
-    // 8 a color, past one wave's 1.75). A world within its block's width by its pairs is levelled again by its units,
+    // Where the world can take its group of blocks it is levelled by its body pairs, a pair's units a level a warp of
+    // them (32), whose lanes chain them (sweep_routes._colored_units): its runs. It keeps them where they are wider
+    // than its block (TAKES_GROUP's units); then it takes the group, whose form alone reads runs, and the colored rule's
+    // verdict is its contacts' (their levels are at most the runs' times a warp: past 256 units a run level, they hold
+    // 8 a color, past one wave's 1.75). A world within its block's width by its runs is levelled again by its units,
     // which the block form reads (the group's alone reads runs); any other world is levelled by its units.
     //
     // A world on one block levels its units in row order on it (the level pass, its warps in turn), counting each
     // level's units and ranking each unit among them as it goes: on one block its batches in turn take less time than a
     // walk's hops (the coins' worlds: 4,691 units, 297 levels). Where it can take its group of blocks, its islands are
-    // its bodies' union-find over its units, its longest body pair run beside. A world over several blocks levels its
-    // runs by the walk.
+    // its bodies' union-find over its units, each unit's place in its body pair's units beside (in its rank, which the
+    // level pass stores after reading it). A world over several blocks levels its runs by the walk.
     int colors = 0;
     if (passes == 1) {
         if (sweep_blocks > 1) {
-            int longest = 0;
             for (int unit = tid; unit < units; unit += THREADS) {
                 if (!HEADS(unit)) continue;
                 const int dofs = unit_dofs.data[off_mf + unit];
-                int length = 1;
-                while (length <= 32 && unit + length < units && unit_dofs.data[off_mf + unit + length] == dofs) ++length;
-                longest = max(longest, length);
+                for (int k = 0; unit + k < units && unit_dofs.data[off_mf + unit + k] == dofs; ++k) unit_rank.data[off_mf + unit + k] = k;
                 const int2 two = BODIES(dofs);
                 if (two.x >= 0 && two.y >= 0) JOIN(two.x, two.y);
             }
-            MAXIMUM(longest);
-            if (lane == 0 && longest > 0) atomicMax(&meets[2], longest);
             __syncthreads();
             for (int unit = tid; unit < units; unit += THREADS) {
                 const int2 two = BODIES(unit_dofs.data[off_mf + unit]);
@@ -1014,7 +1011,7 @@ DENSE_RUN_BUILD
             }
         }
         __syncthreads();
-        bool pairs = sweep_blocks > 1 && reinterpret_cast<volatile int*>(meets)[2] <= 32;
+        bool pairs = sweep_blocks > 1;
         for (;;) {
             {
 LEVEL_PASS
@@ -1029,39 +1026,29 @@ LEVEL_PASS
         }
     } else {
         // Levels by runs: a run is a body pair's units, consecutive in row order (a unit, at the least). A run's head is one
-        // past the tails of its predecessors, the latest earlier runs on its bodies; its tail is its head where the world is
-        // levelled by its pairs (its units take one level), else its head plus its units less one (its units chain on both
-        // bodies). A unit's level is its run's head (plus its place in the run, by units), its turn its predecessors'
-        // tails, so each body's units keep their row order: the levels of row order, bit for bit, whatever order the runs
-        // are walked in.
+        // past the tails of its predecessors, the latest earlier runs on its bodies; its tail is its head plus its warps
+        // of units less one where the world is levelled by its pairs (each warp of its units takes one level), else its
+        // head plus its units less one (its units chain on both bodies). A unit's level is its run's head plus its warp
+        // in the run (by units: its place), its turn its predecessors' tails or its warp's before it, so each body's
+        // units keep their row order: the levels of row order, bit for bit, whatever order the runs are walked in.
         //
         // The predecessors first: each block takes a run of the units in row order (LATEST over its heads, its row of
         // ``latest`` by body, zero between builds), a head whose body none of its block's earlier heads holds marking it for
-        // the blocks before. Beside them, where the world can take its group of blocks, its longest body pair run (into the
-        // meets' third word, zero between builds), which chooses the levelling. A head's words (``WALK``, in its place's color slot, which the places write
-        // last): its predecessors, then its tail and its island (one 64-bit word, -1 until it ran).
+        // the blocks before. A head's words (``WALK``, in its place's color slot, which the places write last): its
+        // predecessors, then its tail and its island (one 64-bit word, -1 until it ran).
         int* const latest = shares;
         int* const walk_words = color_slot.data + (size_t)off_mf * 4;
         const auto WALK = [&](const int head, const int word) -> int& { return walk_words[head * 4 + word]; };
         {
             const int lo = (int)((long long)rank * units / passes), hi = (int)((long long)(rank + 1) * units / passes);
-            int longest = 0;
             // A head marks a body none of its block's earlier heads holds: -2 less its block.
             LATEST(lo, hi, [&](const int unit) { return HEADS(unit) ? BODIES(unit_dofs.data[off_mf + unit]) : make_int2(-1, -1); },
                    latest + (size_t)rank * NODES, -2 - rank, [&](const int unit, const int2, const int prev_a, const int prev_b) {
                        if (!HEADS(unit)) return;
-                       if (sweep_blocks > 1) {
-                           const int dofs = unit_dofs.data[off_mf + unit];
-                           int length = 1;
-                           while (length <= 32 && unit + length < units && unit_dofs.data[off_mf + unit + length] == dofs) ++length;
-                           longest = max(longest, length);
-                       }
                        WALK(unit, 0) = prev_a;
                        WALK(unit, 1) = prev_b;
                        *reinterpret_cast<long long*>(&WALK(unit, 2)) = -1;
                    });
-            MAXIMUM(longest);
-            if (lane == 0 && longest > 0) atomicMax(&meets[2], longest);
         }
         GROUP_MEET();
         // Each body's latest head before each block (the latest table's exclusive maximum over the blocks, in place) and its
@@ -1109,7 +1096,7 @@ LEVEL_PASS
                 }
                 const int after_a = prev_a >= 0 ? (int)word_a : -1, after_b = prev_b >= 0 ? (int)word_b : -1;
                 const int level = max(after_a, after_b) + 1;
-                const int tail = pairs ? level : level + length - 1;
+                const int tail = pairs ? level + (length - 1) / 32 : level + length - 1;
                 const int island_a = prev_a >= 0 ? (int)(word_a >> 32) : -1, island_b = prev_b >= 0 ? (int)(word_b >> 32) : -1;
                 const int island = island_a >= 0 && island_b >= 0 ? min(island_a, island_b)
                     : island_a >= 0 ? island_a : island_b >= 0 ? island_b : two.x >= 0 ? two.x : two.y;
@@ -1118,11 +1105,14 @@ LEVEL_PASS
                 if (passes > 1) asm volatile("st.relaxed.gpu.s64 [%0], %1;" ::"l"(own), "l"(word) : "memory");
                 else asm volatile("st.relaxed.cta.s64 [%0], %1;" ::"l"(own), "l"(word) : "memory");
                 if (join && island_a >= 0 && island_b >= 0 && island_a != island_b) JOIN(island_a, island_b);
-                // A run's later units carry the turn mark RUN_LATER where it takes one level: its first unit takes their turn.
+                // Where a warp of a run's units takes one level, its later units carry the turn mark RUN_LATER (its first
+                // unit takes their turn), and its first unit follows the warp before it on both bodies.
                 for (int k = 0; k < length; ++k) {
-                    const int id = unit + k, held = pairs ? level : level + k - 1;
-                    unit_color.data[off_mf + id] = pairs ? level : level + k;
-                    unit_after.data[(off_mf + id) * 2] = k == 0 ? after_a : pairs ? RUN_LATER : two.x >= 0 ? held : -1;
+                    const int id = unit + k, color = pairs ? level + k / 32 : level + k;
+                    const bool later = pairs && k % 32 != 0;
+                    const int held = later ? color : color - 1;
+                    unit_color.data[off_mf + id] = color;
+                    unit_after.data[(off_mf + id) * 2] = k == 0 ? after_a : later ? RUN_LATER : two.x >= 0 ? held : -1;
                     unit_after.data[(off_mf + id) * 2 + 1] = k == 0 ? after_b : two.y >= 0 ? held : -1;
                 }
                 levels = max(levels, tail + 1);
@@ -1133,15 +1123,15 @@ LEVEL_PASS
             if (tid == 0) {
                 int most = 0;
                 for (int w = 0; w < WARPS; ++w) most = max(most, warp_count[w]);
-                meets[4 + passes + rank] = most;
+                meets[3 + passes + rank] = most;
             }
             GROUP_MEET();
             int most = 0;
-            for (int r = lane; r < passes; r += 32) most = max(most, reinterpret_cast<volatile int*>(meets)[4 + passes + r]);
+            for (int r = lane; r < passes; r += 32) most = max(most, reinterpret_cast<volatile int*>(meets)[3 + passes + r]);
             MAXIMUM(most);
             return most;
         };
-        bool pairs = sweep_blocks > 1 && reinterpret_cast<volatile int*>(meets)[2] <= 32;
+        bool pairs = sweep_blocks > 1;
         colors = WALK_RUNS(pairs, sweep_blocks > 1);
         if (pairs && !(COLORED(units, colors) && TAKES_GROUP(units, colors, false))) {
             for (int unit = first; unit < units; unit += stride)
@@ -1287,8 +1277,8 @@ LEVEL_PASS
                 }
                 crossing |= !inside;
             }
-            // Into the meets' fourth word (zero between builds), which the world's block reads at the build's end.
-            if (__any_sync(0xffffffffu, crossing) && lane == 0) atomicOr(&meets[3], 1);
+            // Into the meets' third word (zero between builds), which the world's block reads at the build's end.
+            if (__any_sync(0xffffffffu, crossing) && lane == 0) atomicOr(&meets[2], 1);
         }
         if (rank == 0 && tid == 0) island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 1] = by_island;
     }
@@ -1353,8 +1343,8 @@ LEVEL_PASS
     if (tid == 0) {
         // The rings' word, then the meets from zero for the next build.
         if (sweep_blocks > 1)
-            island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 2] = reinterpret_cast<volatile int*>(meets)[3] != 0;
-        for (int w = 0; w < 4 + spread; ++w) meets[w] = 0;
+            island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 2] = reinterpret_cast<volatile int*>(meets)[2] != 0;
+        for (int w = 0; w < 3 + spread; ++w) meets[w] = 0;
         unit_count.data[world] = units;
         APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
     }
@@ -1366,10 +1356,11 @@ _UNIT_RESOURCES = """            const int id = unit;
             const int dofs = valid ? unit_dofs.data[off_mf + id] : 0;
             const int2 two = valid ? BODIES(dofs) : make_int2(-1, -1);
             const int node_a = two.x, node_b = two.y;
-            // Levelled by body pairs, a unit on its predecessor's pair in row order continues its run at its level.
-            const int unit_step = pairs && valid && id > 0 && unit_dofs.data[off_mf + id - 1] == dofs ? 0 : 1;"""
+            // Levelled by body pairs, a unit past a warp's first of its pair's units (its place, in its rank) continues its
+            // run at its level.
+            const int unit_step = pairs && valid && unit_rank.data[off_mf + id] % 32 != 0 ? 0 : 1;"""
 """A unit's resources in a one-block world's level pass: its bodies by their first coordinates' slots; its step past its
-predecessors (``pairs``: 0 where it continues its body pair's run)."""
+predecessors (``pairs``: 0 where it continues its body pair's run within a warp of its units)."""
 
 _LEVEL_PASS = sweep_levels.level_pass(
     units="units",
@@ -1736,11 +1727,11 @@ class ColoredUnits:
         )
         # Sticky: 1 once a world's units passed its slot's (the build's device status).
         self.status = wp.zeros(1, dtype=wp.int32, device=device)
-        # Each slot's group of blocks (unit_blocks): their meets (four counts, then each block's units or share of an
-        # ordered pass, then its largest value) and, by the world's bodies, their last levels, island parents and sizes,
-        # then each block's row of their latest heads (zero between builds).
+        # Each slot's group of blocks (unit_blocks): their meets (two counts and the rings' word, then each block's units
+        # or share of an ordered pass, then its largest value) and, by the world's bodies, their last levels, island
+        # parents and sizes, then each block's row of their latest heads (zero between builds).
         self.blocks = unit_blocks(self.slot_count, device)
-        self.meets = wp.zeros((self.slot_count, 4 + 2 * self.blocks), dtype=wp.int32, device=device)
+        self.meets = wp.zeros((self.slot_count, 3 + 2 * self.blocks), dtype=wp.int32, device=device)
         self.nodes = wp.zeros(
             (self.slot_count, (3 + self.blocks) * (int(dofs) // 6 + 1)), dtype=wp.int32, device=device
         )

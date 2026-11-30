@@ -743,9 +743,9 @@ const float mf_diag = __int_as_float(meta.y);"""
         # one level on consecutive places, whose first unit's turn is theirs. Each lane loads its unit's fields before
         # the turn, as above; once the run's first unit's turn comes the run's lanes in the warp take their units one
         # after another, the bodies' velocity read once by the first and passed lane to lane in registers, published
-        # once by the run's last lane. A warp takes whole runs a round (a run fits a warp: the builder levels by pairs
-        # only where they do). Each body takes its units' updates in their row order, as unit by unit: a move. A run of
-        # one unit is a unit's visit.
+        # once by the run's last lane. A warp takes whole runs a round (a run fits a warp: the builder cuts a pair's
+        # units into runs of a warp's). Each body takes its units' updates in their row order, as unit by unit: a move.
+        # A run of one unit is a unit's visit.
         #
         # The velocity carries the turn: a run publishes each of its bodies' six values with its color in one 64-bit
         # word (``body_words``, at the body's coordinates; the value in the low half, the color in the high), and the
