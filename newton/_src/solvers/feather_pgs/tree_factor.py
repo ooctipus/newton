@@ -1220,8 +1220,8 @@ class TreeFactor:
         """The walk's refresh (:func:`.factor.walk.walk_step_kernel`, a lane group per held tree), at the poses the held tree
         published in ``state.body_q``, on the trees the refresh just factored (``mass_update_mask``, which the device
         may set on any step): the step's geometry the finish published (:attr:`WalkTrees.now`) becomes the factor's
-        frames and the group runs the inward pass. A free rigid body is a one-body tree: its walk is its six
-        coordinates' factor. A tree that does not refresh takes nothing here. Its first thread advances the step's clock
+        frames and the group runs the inward pass. A free rigid body's walk is its root's six coordinates' factor (its
+        welds hold none). A tree that does not refresh takes nothing here. Its first thread advances the step's clock
         past this step (``dt``); a model where no tree walks advances it alone (:meth:`advance_clock`)."""
         model = self.model
         wp.launch(

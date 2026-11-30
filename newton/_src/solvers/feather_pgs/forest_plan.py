@@ -6,8 +6,8 @@
 :meth:`ForestPlan.build` derives, from the model's topology alone:
 
 - the joint forest (:func:`joint_forest`) and each articulation's tree, coordinates and world;
-- one root rule (a FREE or DISTANCE joint without a parent roots a free tree), from which the free rigid bodies, the
-  free-rooted articulations and the free-root joints follow;
+- one root rule (a FREE or DISTANCE joint without a parent roots a free tree), from which the free rigid bodies (a
+  FREE-rooted tree whose other joints are welds), the free-rooted articulations and the free-root joints follow;
 - the prescribed free bodies the matrix-free formulation elides, and so each articulation's response coordinates;
 - the size groups (articulations by response coordinate count) and the world mapping;
 - the body maps (each body's tree joint, articulation and response support);
@@ -106,6 +106,7 @@ class ClassShape:
 
     sizes: tuple[int, ...]
     free: tuple[bool, ...]
+    """Each block: whether its articulations are all free rigid bodies."""
     arts: np.ndarray | None
     """``(world, block)``: each world's articulation, ``-1`` for none; ``None`` where a world holds two of one size."""
     groups: np.ndarray | None
@@ -237,12 +238,14 @@ class ForestPlan:
     articulation_joint_end_host: np.ndarray
     """Each articulation's end of its tree joints (a joint outside every tree may follow it)."""
     is_free_rigid_host: np.ndarray
-    """Each articulation that is one free body (one FREE joint without a parent)."""
+    """Each articulation that is one free rigid body: a FREE joint without a parent that holds all of its tree's
+    coordinates, so its other joints are welds; the welded bodies ride on the root and the tree's pose pass places
+    them."""
     response_free_rigid_body_indices: np.ndarray
-    """The bodies of the free rigid bodies that respond (not prescribed)."""
+    """The root bodies of the free rigid bodies that respond (not prescribed)."""
     prescribed_articulation_host: np.ndarray
-    """Each free body the matrix-free formulation elides: all six coordinates kinematic, not its world's only
-    response."""
+    """Each free rigid body the matrix-free formulation elides: all six coordinates kinematic, not its world's only
+    response (its welded bodies follow its root)."""
     response_dof_count: np.ndarray
     """Each articulation's response coordinates: its tree coordinates, none where prescribed."""
 
@@ -256,7 +259,9 @@ class ForestPlan:
     articulation_joint_end: wp.array | None
     articulation_response_dof_count: wp.array
     is_free_rigid: wp.array | None
+    """:attr:`is_free_rigid_host` on the device (``None`` without joints)."""
     free_rigid_body_indices: wp.array | None
+    """The root body of each free rigid body that responds (:attr:`response_free_rigid_body_indices` on the device)."""
 
     # Roots.
     free_root_joint_count: int
@@ -326,7 +331,7 @@ class ForestPlan:
     into its group indices, one range for one topology."""
     """Each articulation's index in its size group (``-1`` without response)."""
     free_body_inertia_sizes: frozenset
-    """Size groups of free bodies only (the composite inertia is the body's)."""
+    """Size groups of free rigid bodies only (:attr:`ClassShape.free`)."""
     crba_dof_joint_offset_by_size: dict
     """Per topology-compatible size group, each coordinate's joint as an offset from the articulation's first."""
     diagonal_mass_sizes: frozenset
@@ -433,19 +438,21 @@ def _articulations(plan, model, kinematic_dof_mask, free_root, linked):
 
         articulation_dof_start[:] = joint_qd_start[first_joint]
         articulation_dof_count[:] = joint_qd_start[articulation_joint_end] - articulation_dof_start
-        single = np.flatnonzero(articulation_joint_end - first_joint == 1)
-        root = first_joint[single]
-        # A free rigid body: one tree joint, a FREE joint that roots a free tree.
-        free = single[free_root[root] & (joint_type[root] == int(JointType.FREE)) & ~linked[single]]
+        # A free rigid body: a FREE joint that roots a free tree and holds all of its coordinates, so the joints below
+        # it are welds and the tree moves as one body (a one-joint articulation is the case without welds).
+        whole = np.flatnonzero(articulation_dof_count == 6)
+        root = first_joint[whole]
+        free = whole[free_root[root] & (joint_type[root] == int(JointType.FREE)) & ~linked[whole]]
         is_free_rigid[free] = 1
         free_rigid_body_indices = joint_child[first_joint[free]]
 
     prescribed = np.zeros(articulation_count, dtype=np.int32)
     if articulation_count and model.joint_count:
         candidates = np.zeros(articulation_count, dtype=np.int32)
-        free_six = np.flatnonzero((is_free_rigid != 0) & (articulation_dof_count == 6))
-        free_dofs = articulation_dof_start[free_six, None] + np.arange(6)
-        candidates[free_six[np.all(kinematic_dof_mask[free_dofs] != 0, axis=1)]] = 1
+        # A free rigid body's six coordinates are its root's: all kinematic, it is prescribed and its welds follow.
+        free = np.flatnonzero(is_free_rigid != 0)
+        free_dofs = articulation_dof_start[free, None] + np.arange(6)
+        candidates[free[np.all(kinematic_dof_mask[free_dofs] != 0, axis=1)]] = 1
 
         # Never elide the only response articulation in a world. Such
         # worlds retain the exact large-armature kinematic fallback.
@@ -599,8 +606,7 @@ def _size_groups(plan, model):
     plan.group_to_art = {
         size: wp.array(group_to_art[size], dtype=wp.int32, device=model.device) for size in solve_sizes
     }
-    # A one-body free articulation has I_composite == I_body. Select the direct
-    # source only for whole size groups so the CRBA kernel remains branch-free.
+    # The size groups of free rigid bodies only, whole groups (:attr:`ClassShape.free`).
     plan.free_body_inertia_sizes = frozenset(
         size for size in solve_sizes if np.all(plan.is_free_rigid_host[group_to_art[size]] != 0)
     )

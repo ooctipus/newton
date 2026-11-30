@@ -9,6 +9,7 @@ fill-free factor pattern follow the trees; the host index kit the plan is built 
 references. Each section names the interface it reads.
 """
 
+import itertools
 import unittest
 from unittest import mock
 
@@ -335,6 +336,180 @@ class TestWorldClasses(unittest.TestCase):
     def test_a_link_is_a_law_of_its_world(self):
         plan = _plan(scenes.four_bar().build("cpu"))
         self.assertTrue(plan.world_laws[0] & RowLaw.LINK)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# free rigid bodies
+#
+# The root rule's free rigid body: a FREE joint without a parent that holds all of its tree's coordinates, so its other
+# joints are welds. The welded bodies ride on the root, and the tree's pose pass places them.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+_DEVICES = ("cpu", *(("cuda:0",) if wp.is_cuda_available() else ()))
+
+
+def _welded_box(builder, *, z, mu=0.0, kinematic=False):
+    """A tilted 1 kg box with two smaller boxes welded to its sides, one raised (the composite centre of mass is off the
+    root's), beside a ground plane; returns the root body."""
+    builder.add_ground_plane(cfg=scenes._cfg(mu=mu))
+    cfg = scenes._cfg(mu=mu, density=0.0)
+    tilt = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.15)
+    root = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, z), tilt),
+        mass=1.0,
+        inertia=scenes._box_inertia(1.0, 0.1, 0.1, 0.05),
+        is_kinematic=kinematic,
+    )
+    builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+    joints = [builder.add_joint_free(root)]
+    for mass, offset in ((0.4, (0.15, 0.0, 0.0)), (0.2, (-0.15, 0.0, 0.03))):
+        body = builder.add_link(mass=mass, inertia=scenes._box_inertia(mass, 0.05, 0.05, 0.05))
+        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        joints.append(
+            builder.add_joint_fixed(root, body, parent_xform=wp.transform(wp.vec3(offset), wp.quat_identity()))
+        )
+    builder.add_articulation(joints)
+    return root
+
+
+def _drop(model, steps=60, *, before=None, after=None):
+    """Step ``model`` with the solver's defaults, a collision pass a step (``before(state, solver)`` and
+    ``after(solver)`` around each); returns the solver, the body poses after every step and the last state's distance
+    from its own forward kinematics (a weld's error)."""
+    solver = SolverFeatherPGS(model)
+    pipeline = newton.CollisionPipeline(model, growable_contacts=True)
+    contacts = pipeline.contacts()
+    states = [model.state() for _ in range(3)]
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    poses = []
+    for _ in range(steps):
+        if before is not None:
+            before(states[0], solver)
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        states[:2] = states[1::-1]
+        if after is not None:
+            after(solver)
+        poses.append(states[0].body_q.numpy().copy())
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[2])
+    return solver, np.array(poses), np.abs(states[2].body_q.numpy() - poses[-1]).max()
+
+
+class TestWeldedFreeTree(unittest.TestCase):
+    """A FREE-rooted tree whose other joints are welds is one free rigid body; one with a coordinate below stays a
+    tree."""
+
+    def test_welds_below_a_free_root_make_one_free_body(self):
+        """Dropped on a plane, the welded box is a free rigid body and moves as the same box with its welds collapsed by
+        the builder (one body, the composite inertia) to float32 rounding, its welds exact. Frictionless, so both
+        builds solve one law: friction regions are per body pair, one for each welded body that touches."""
+        for device in _DEVICES:
+            with self.subTest(device=device):
+                builds = []
+                for collapse in (False, True):
+                    builder = scenes._builder()
+                    root = _welded_box(builder, z=0.12)
+                    if collapse:
+                        builder.collapse_fixed_joints()
+                    builds.append(builder.finalize(device=device))
+                solver, poses, weld = _drop(builds[0])
+                _, reference, _ = _drop(builds[1])
+                forest = solver.forest
+                self.assertEqual((forest.is_free_rigid_host.tolist(), builds[1].body_count), ([1], 1))
+                self.assertEqual(forest.response_free_rigid_body_indices.tolist(), [root])
+                self.assertEqual(forest.body_has_response_dofs.numpy().tolist(), [1, 1, 1])
+                # It fell, landed on all three boxes and came to rest flat.
+                np.testing.assert_allclose(poses[-1, root, 2], 0.05, atol=1.0e-4)
+                np.testing.assert_allclose(poses[:, root, :3], reference[:, 0, :3], atol=1.0e-4, rtol=0.0)
+                np.testing.assert_allclose(np.abs((poses[:, root, 3:] * reference[:, 0, 3:]).sum(-1)), 1.0, atol=1e-6)
+                self.assertLess(weld, 1.0e-6)
+
+    def test_a_coordinate_below_a_free_root_keeps_a_tree(self):
+        """A FREE root with a revolute child below a weld is a tree of seven coordinates, no free rigid body."""
+        builder = newton.ModelBuilder()
+        trunk, weld, leg, box = (_link(builder) for _ in range(4))
+        builder.add_articulation(
+            [
+                builder.add_joint_free(trunk),
+                builder.add_joint_fixed(trunk, weld),
+                builder.add_joint_revolute(weld, leg, axis=_AXIS),
+            ]
+        )
+        builder.add_articulation([builder.add_joint_free(box)])
+        plan = _plan(builder.finalize(device="cpu"))
+        self.assertEqual(plan.is_free_rigid_host.tolist(), [0, 1])
+        self.assertEqual(plan.response_free_rigid_body_indices.tolist(), [box])
+
+    def test_a_kinematic_welded_root_is_prescribed_and_carries_its_welds(self):
+        """A welded box on a kinematic FREE root, beside a free box, is a prescribed free body: it responds with
+        nothing, glides at its written speed and carries its welded bodies exactly."""
+        speed, dt = 0.25, 1.0 / 240.0
+        for device in _DEVICES:
+            with self.subTest(device=device):
+                builder = scenes._builder()
+                root = _welded_box(builder, z=0.3, kinematic=True)
+                scenes._free_box(builder, (0.6, 0.0, 0.05), half=0.05, mass=0.2)
+                model = builder.finalize(device=device)
+                tree = wp.array([0], dtype=wp.int32, device=device)
+
+                def prescribe(state, solver, model=model, tree=tree):
+                    q, qd = state.joint_q.numpy(), np.zeros(model.joint_dof_count, dtype=np.float32)
+                    q[0], qd[0] = q[0] + speed * dt, speed
+                    state.joint_q.assign(q)
+                    state.joint_qd.assign(qd)
+                    solver.notify_state_changed(tree)
+
+                solver, poses, weld = _drop(model, before=prescribe)
+                self.assertEqual(solver.forest.prescribed_articulation_host.tolist(), [1, 0])
+                self.assertEqual(solver.forest.response_dof_count.tolist(), [0, 6])
+                np.testing.assert_allclose(poses[-1, root] - poses[0, root], (speed * 59 * dt,) + (0.0,) * 6, atol=1e-5)
+                self.assertLess(weld, 1.0e-6)
+
+    def test_a_welded_tray_takes_the_colored_block(self):
+        """On CUDA a welded tray under two layers of nine boxes is a free rigid body, so its world's contacts are all
+        free-body units and its world takes the route of the same tray with its welds collapsed at every step: the
+        same units and colors, the colored mapping once its units allow (the carton's route), no tree row."""
+        if not wp.is_cuda_available():
+            self.skipTest("No CUDA device")
+        runs = []
+        for collapse in (False, True):
+            builder = scenes._builder()
+            builder.add_ground_plane(cfg=scenes._cfg(mu=0.6))
+            cfg = scenes._cfg(mu=0.6, density=0.0)
+            tray = builder.add_link(
+                xform=wp.transform(wp.vec3(0.0, 0.0, 0.0255), wp.quat_identity()),
+                mass=2.0,
+                inertia=scenes._box_inertia(2.0, 0.25, 0.25, 0.025),
+            )
+            builder.add_shape_box(tray, hx=0.25, hy=0.25, hz=0.025, cfg=cfg)
+            joints = [builder.add_joint_free(tray)]
+            # Two rims welded along its sides, as the carton's flaps are to the carton.
+            for side in (1.0, -1.0):
+                rim = builder.add_link(mass=0.2, inertia=scenes._box_inertia(0.2, 0.25, 0.01, 0.04))
+                builder.add_shape_box(rim, hx=0.25, hy=0.01, hz=0.04, cfg=cfg)
+                frame = wp.transform(wp.vec3(0.0, 0.26 * side, 0.015), wp.quat_identity())
+                joints.append(builder.add_joint_fixed(tray, rim, parent_xform=frame))
+            builder.add_articulation(joints)
+            for i, j, layer in itertools.product(range(3), range(3), range(2)):
+                scenes._free_box(builder, ((i - 1) * 0.15, (j - 1) * 0.15, 0.1015 + 0.101 * layer), half=0.05, mass=0.2)
+            if collapse:
+                builder.collapse_fixed_joints()
+            routes = []
+
+            def route(solver, routes=routes):
+                (world,) = solver.sweep.colored_units.stats()
+                dense = int(solver.placement.constraint_count.numpy()[0])
+                routes.append((world["units"], world["colors"], world["colored"], dense))
+
+            solver, poses, weld = _drop(builder.finalize(device="cuda:0"), 30, after=route)
+            self.assertEqual(solver.forest.free_rigid_per_world.tolist(), [19])
+            self.assertTrue(np.all(poses[-1, -18:, 2] > 0.05))
+            self.assertLess(weld, 1.0e-6)
+            runs.append(routes)
+        self.assertEqual(runs[0], runs[1])
+        self.assertTrue(runs[0][-1][2])
+        self.assertEqual({dense for *_, dense in runs[0]}, {0})
 
 
 # ---------------------------------------------------------------------------------------------------------------------
