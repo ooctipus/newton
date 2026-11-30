@@ -21,6 +21,7 @@ from newton._src.solvers.feather_pgs import region_sweep
 from newton._src.solvers.feather_pgs.solve_policy import QUIET
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton.tests.test_feather_pgs_mixed_tree_free_body import DT
+from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair, check_dense_runs
 
 GENERAL = {"storage": "dense", "tiers": 0}
 HALF = 0.05
@@ -182,9 +183,10 @@ def _falling_spheres(device, worlds: int, spheres_a_world: int, drop: float):
     return builder.finalize(device=device), np.array(spheres)
 
 
-def _columns(device, columns: int = 4, height: int = 3):
+def _columns(device, columns: int = 4, height: int = 3, pairs: int = 0):
     """One world of ``columns`` x ``columns`` columns of ``height`` boxes resting on the ground (more free bodies than a
-    pair block's table, :data:`.region_sweep.PAIR_SIDE`)."""
+    pair block's table, :data:`.region_sweep.PAIR_SIDE`) and ``pairs`` hinged box pairs beside them (trees: their
+    contacts are dense rows)."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for i in range(columns):
@@ -194,6 +196,8 @@ def _columns(device, columns: int = 4, height: int = 3):
                     xform=wp.transform((0.3 * i, 0.3 * j, HALF + 2.0 * HALF * k + 0.0005 * k), wp.quat_identity())
                 )
                 builder.add_shape_box(body, hx=HALF, hy=HALF, hz=HALF)
+    for k in range(pairs):
+        add_hinged_pair(builder, 0.5 * k, -1.0, half=HALF)
     return builder.finalize(device=device)
 
 
@@ -300,6 +304,41 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
             poses.append(states[0].body_q.numpy())
         np.testing.assert_allclose(poses[0], poses[1], rtol=0.0, atol=1.0e-5)
         # The columns stand: no box sank into the ground or into the box below.
+        self.assertGreater(float(poses[0][:, 2].min()), HALF - 1.0e-3)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
+    def test_regions_block_builds_the_dense_runs(self):
+        # A world past a unit's 16-bit coordinate halves with trees beside its free bodies (hinged pairs on the ground, a
+        # box on each root): its free bodies' contacts are regions, its trees' contacts dense rows, and the regions'
+        # colored block builds their runs itself (sweep_units.dense_run_build, by the builder's predecessor step,
+        # sweep_units.latest). Its runs are the line's as the host finds them, and both mappings sweep each tree's rows
+        # in their order, so the published motion is the warp's to its rounding.
+        model = _columns("cuda:0", columns=24, height=10, pairs=12)
+        poses = []
+        for region_block in (True, False):
+            solver = SolverFeatherPGS(
+                model,
+                pins=SolverFeatherPGS.Pins(region_block=region_block),
+                mf_max_constraints=65_536,
+                dense_max_constraints=1_024,
+            )
+            self.assertTrue(solver.placement.split_records)
+            self.assertIsNotNone(solver.sweep.regions)
+            self.assertEqual(solver.sweep.mf_colored_kernel is not None, region_block)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            for i in range(40):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+            if region_block:
+                check_dense_runs(self, solver)
+            poses.append(states[0].body_q.numpy())
+        np.testing.assert_allclose(poses[0], poses[1], rtol=0.0, atol=1.0e-5)
         self.assertGreater(float(poses[0][:, 2].min()), HALF - 1.0e-3)
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA")

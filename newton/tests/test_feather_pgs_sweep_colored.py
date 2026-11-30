@@ -576,41 +576,7 @@ class TestColoredSweep(unittest.TestCase):
             src.clear_forces()
             solver.step(src, dst, control, contacts, 1.0 / 240.0)
         self.assertIsNotNone(solver.sweep.colored_sweep)
-        placement = solver.placement
-        line = int(placement.dense_first.numpy()[0])
-        rows = int(placement.constraint_count.numpy()[0])
-        self.assertGreater(rows, 0)
-        first = solver.sweep.forest.articulation_world_dof_offset
-        first = first.numpy() if hasattr(first, "numpy") else np.asarray(first)
-        keys = []
-        for side_a, side_b in placement.row_sides.numpy()[line, :rows]:
-            a, b = (int(first[side_a]) if side_a >= 0 else -1), (int(first[side_b]) if side_b >= 0 else -1)
-            keys.append((a, -1 if b == a else b))
-        words = solver.sweep.dense_runs.numpy()[0]
-        runs = int(words[0])
-        # The runs' records, a row's slot a run of the world's line in the row store: first row, latest earlier runs
-        # on the two sides, mark, warp.
-        records = solver.sweep.dense_run_rows.numpy()[line, :runs]
-        starts = np.append(records[:, 0], rows)
-        prev = records[:, 1:3]
-        warps = records[:, 4]
-        expected = [0] + [i for i in range(1, rows) if keys[i] != keys[i - 1]] + [rows]
-        np.testing.assert_array_equal(starts, expected)
-        latest, ends = {}, []
-        for run in range(runs):
-            sides = keys[starts[run]]
-            self.assertTrue(all(keys[i] == sides for i in range(starts[run], starts[run + 1])))
-            earlier = [latest.get(side, -1) if side >= 0 else -1 for side in sides]
-            want = [p if p >= 0 and warps[p] != warps[run] else -1 for p in earlier]
-            np.testing.assert_array_equal(prev[run], want, err_msg=f"run {run}")
-            ends.append(max([ends[p] for p in earlier if p >= 0] or [0]) + starts[run + 1] - starts[run])
-            for side in sides:
-                if side >= 0:
-                    latest[side] = run
-        # Each run's chain ends where its latest earlier runs' end, plus its rows; the longest is the critical path.
-        self.assertEqual(int(words[2]), max(ends))
-        self.assertEqual(int(words[1]), 0, "a world's block alone takes its runs")
-        self.assertGreater(len(set(warps.tolist())), 1)
+        check_dense_runs(self, solver)
         self.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
         self.assertGreater(float(states[0].body_q.numpy()[:, 2].min()), 0.0)
 
@@ -692,32 +658,80 @@ class TestColoredSweep(unittest.TestCase):
             self.assertGreater(float(runs[0][1][:, 2].min()), 0.05 - 2.0e-3)
 
 
+def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
+    """The dense rows' runs world ``world``'s colored block last built (:func:`.sweep_units.dense_run_build`, by the
+    unit builder or by the colored sweep of a world whose contacts are regions) are its line's, in row order: a run the
+    rows on the same sides, each with its latest earlier run on each side as the host finds them where that run is on
+    another warp (one on its own warp ran before it there: none), its chain's end its latest earlier runs' plus its
+    rows (the longest the critical path), taken by the world's block alone and spread over more than one warp."""
+    placement = solver.placement
+    line = int(placement.dense_first.numpy()[world])
+    rows = int(placement.constraint_count.numpy()[world])
+    test.assertGreater(rows, 0)
+    first = solver.sweep.forest.articulation_world_dof_offset
+    first = first.numpy() if hasattr(first, "numpy") else np.asarray(first)
+    keys = []
+    for side_a, side_b in placement.row_sides.numpy()[line, :rows]:
+        a, b = (int(first[side_a]) if side_a >= 0 else -1), (int(first[side_b]) if side_b >= 0 else -1)
+        keys.append((a, -1 if b == a else b))
+    words = solver.sweep.dense_runs.numpy()[world]
+    runs = int(words[0])
+    # The runs' records, a row's slot a run of the world's line in the row store: first row, latest earlier runs on the
+    # two sides, mark, warp.
+    records = solver.sweep.dense_run_rows.numpy()[line, :runs]
+    starts = np.append(records[:, 0], rows)
+    prev = records[:, 1:3]
+    warps = records[:, 4]
+    expected = [0] + [i for i in range(1, rows) if keys[i] != keys[i - 1]] + [rows]
+    np.testing.assert_array_equal(starts, expected)
+    latest, ends = {}, []
+    for run in range(runs):
+        sides = keys[starts[run]]
+        test.assertTrue(all(keys[i] == sides for i in range(starts[run], starts[run + 1])))
+        earlier = [latest.get(side, -1) if side >= 0 else -1 for side in sides]
+        want = [p if p >= 0 and warps[p] != warps[run] else -1 for p in earlier]
+        np.testing.assert_array_equal(prev[run], want, err_msg=f"run {run}")
+        ends.append(max([ends[p] for p in earlier if p >= 0] or [0]) + starts[run + 1] - starts[run])
+        for side in sides:
+            if side >= 0:
+                latest[side] = run
+    # Each run's chain ends where its latest earlier runs' end, plus its rows; the longest is the critical path.
+    test.assertEqual(int(words[2]), max(ends))
+    test.assertEqual(int(words[1]), 0, "a world's block alone takes its runs")
+    test.assertGreater(len(set(warps.tolist())), 1)
+
+
+def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05):
+    """A hinged box pair (an articulation: a free root and a hinged child) lying on the ground at ``(x, y)``, a free box
+    on its root: its contacts are dense rows, a run of them a tree."""
+    root = builder.add_link(xform=wp.transform((x, y, half), wp.quat_identity()), mass=1.0)
+    builder.add_shape_box(root, hx=half, hy=half, hz=half)
+    child = builder.add_link(xform=wp.transform((x + 2.2 * half, y, half), wp.quat_identity()), mass=1.0)
+    builder.add_shape_box(child, hx=half, hy=half, hz=half)
+    joints = [
+        builder.add_joint_free(root),
+        builder.add_joint_revolute(
+            root,
+            child,
+            axis=newton.Axis.Y,
+            parent_xform=wp.transform((1.1 * half, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform((-1.1 * half, 0.0, 0.0), wp.quat_identity()),
+        ),
+    ]
+    builder.add_articulation(joints)
+    body = builder.add_body(xform=wp.transform((x, y, 3.0 * half + 0.001), wp.quat_identity()))
+    builder.add_shape_box(body, hx=half, hy=half, hz=half)
+
+
 def _hinged_pairs(device, pairs: int, spheres: int = 0):
-    """One world of ``pairs`` hinged box pairs (an articulation: a free root and a hinged child) lying on the ground
-    apart, a free box on each pair's root and, between pairs, a free box or ``spheres`` free spheres far from every
-    other body (a contact each)."""
+    """One world of ``pairs`` hinged box pairs (:func:`add_hinged_pair`) lying on the ground apart and, between pairs,
+    a free box or ``spheres`` free spheres far from every other body (a contact each)."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     half = 0.05
     for k in range(pairs):
         x = 0.5 * k
-        root = builder.add_link(xform=wp.transform((x, 0.0, half), wp.quat_identity()), mass=1.0)
-        builder.add_shape_box(root, hx=half, hy=half, hz=half)
-        child = builder.add_link(xform=wp.transform((x + 2.2 * half, 0.0, half), wp.quat_identity()), mass=1.0)
-        builder.add_shape_box(child, hx=half, hy=half, hz=half)
-        joints = [
-            builder.add_joint_free(root),
-            builder.add_joint_revolute(
-                root,
-                child,
-                axis=newton.Axis.Y,
-                parent_xform=wp.transform((1.1 * half, 0.0, 0.0), wp.quat_identity()),
-                child_xform=wp.transform((-1.1 * half, 0.0, 0.0), wp.quat_identity()),
-            ),
-        ]
-        builder.add_articulation(joints)
-        body = builder.add_body(xform=wp.transform((x, 0.0, 3.0 * half + 0.001), wp.quat_identity()))
-        builder.add_shape_box(body, hx=half, hy=half, hz=half)
+        add_hinged_pair(builder, x, half=half)
         if not spheres:
             body = builder.add_body(xform=wp.transform((x + 0.25, 0.0, half), wp.quat_identity()))
             builder.add_shape_box(body, hx=half, hy=half, hz=half)
