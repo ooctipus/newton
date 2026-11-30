@@ -703,6 +703,46 @@ class TestColoredSweep(unittest.TestCase):
         # The plate (its origin on its mesh) and the boxes rest on the ground.
         self.assertGreater(float(runs[0][0][:, 2].min()), -1.0e-3)
 
+    def test_open_runs_take_the_rounds(self):
+        """A world that takes the group whose units mostly keep zero at the predictor (boxes falling from 2 cm: each
+        box's four corners open, a run of four) takes its rounds form (:func:`.sweep_units.takes_rounds`: its open units
+        outnumber its pushing units plus its runs); once the boxes rest every corner pushes and it takes the group's
+        chain. The rounds step the same units in the same order, so the world steps bit for bit as its block alone
+        (no group form), in both forms."""
+        model = _box_floor(self.device, side=18, gap=0.02)
+        runs = []
+        for world_group in (True, False):
+            pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
+            solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384)
+            self.assertEqual(solver.sweep.colored_rounds_sweep is not None, world_group)
+            if world_group:
+                self.assertIn("_rounds", solver.sweep.colored_rounds_sweep.name)
+                self.assertNotIn("_rounds", solver.sweep.colored_group_sweep.name)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            forms, trajectory = [], []
+            for i in range(60):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+                if world_group:
+                    forms.append(int(solver.sweep.colored_units.island_first.numpy()[0, -1]))
+                if i in (3, 59):
+                    trajectory.append((dst.body_q.numpy(), dst.body_qd.numpy()))
+            if world_group:
+                self.assertEqual(forms[0], -1, "the falling boxes' open corners take the rounds")
+                self.assertEqual(forms[-1], 1, "the resting boxes' pushing corners take the chain")
+            runs.append(trajectory)
+        for k, (grouped, alone) in enumerate(zip(*runs, strict=True)):
+            for name, a, b in zip(("body_q", "body_qd"), grouped, alone, strict=True):
+                np.testing.assert_array_equal(a, b, err_msg=f"{name} at {k}")
+        # The boxes rest on the ground.
+        self.assertGreater(float(runs[0][-1][0][:, 2].min()), 0.05 - 2.0e-3)
+
 
 def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
     """The dense rows' runs world ``world``'s colored block last built (:func:`.sweep_units.dense_run_build`, by the
@@ -787,15 +827,15 @@ def _hinged_pairs(device, pairs: int, spheres: int = 0):
     return builder.finalize(device=device)
 
 
-def _box_floor(device, side: int, plate: int = 0):
-    """One world of ``side`` x ``side`` free 0.1 m boxes resting on the ground, far apart: a body pair of four contacts
-    a box; with ``plate`` a free 0.4 m square plate beside them, a triangle mesh of ``plate`` x ``plate`` cells resting
-    on the ground at each of its vertices: a body pair of ``(plate + 1) ** 2`` contacts."""
+def _box_floor(device, side: int, plate: int = 0, gap: float = 0.0005):
+    """One world of ``side`` x ``side`` free 0.1 m boxes ``gap`` above the ground, far apart: a body pair of four
+    contacts a box; with ``plate`` a free 0.4 m square plate beside them, a triangle mesh of ``plate`` x ``plate`` cells
+    resting on the ground at each of its vertices: a body pair of ``(plate + 1) ** 2`` contacts."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for i in range(side):
         for j in range(side):
-            body = builder.add_body(xform=wp.transform((0.5 * i, 0.5 * j, 0.0505), wp.quat_identity()))
+            body = builder.add_body(xform=wp.transform((0.5 * i, 0.5 * j, 0.05 + gap), wp.quat_identity()))
             builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
     if plate:
         xs = np.linspace(-0.2, 0.2, plate + 1)

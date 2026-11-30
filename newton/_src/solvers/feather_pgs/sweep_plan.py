@@ -397,9 +397,12 @@ class Sweep:
         # The colored mapping of the matrix-free sweep and its units, when a world can take it.
         self.mf_colored_kernel = None
         self.colored_units = None
-        # The colored units' group form beside the block (a world takes it where its colors pass the block's threads).
+        # The colored units' group form beside the block (a world takes it where its colors pass the block's threads),
+        # and its rounds form (where its units that change nothing outnumber the rounds that pass them).
         self.colored_group_sweep = None
         self.mf_colored_group_kernel = None
+        self.colored_rounds_sweep = None
+        self.mf_colored_rounds_kernel = None
         # The dense line by colors of groups (sweep_routes.group_rows), when a world of many trees can take it.
         self.grouped_sweep = None
         self.mf_grouped_kernel = None
@@ -690,9 +693,19 @@ class Sweep:
                         "mf_colored", self.colored_group_sweep, shares=self.mf_colored_kernel
                     )
                     group_kernel = self.mf_colored_group_kernel
+                    # Its rounds form, compiled from the same text (sweep_units.takes_rounds).
+                    self.colored_rounds_sweep = dataclasses.replace(self.colored_group_sweep, rounds=True)
+                    self.mf_colored_rounds_kernel = self.sweep(
+                        "mf_colored", self.colored_rounds_sweep, shares=self.mf_colored_kernel
+                    )
+                # The group as resident as the less resident of its forms.
                 self.world_blocks = self._resident_group(
                     self.colored_group_sweep or self.colored_sweep, group_kernel, int(capable.size), self.world_blocks
                 )
+                if self.colored_rounds_sweep is not None:
+                    self.world_blocks = self._resident_group(
+                        self.colored_rounds_sweep, self.mf_colored_rounds_kernel, int(capable.size), self.world_blocks
+                    )
             if grouped_sweep is not None:
                 grouped_sweep = dataclasses.replace(grouped_sweep, records=self.placement.record_first)
                 self.grouped_sweep = self._block_records("grouped", grouped_sweep, grouped_worlds.size, model)
@@ -790,13 +803,14 @@ class Sweep:
                     # In line with the sweep, on its stream: the records it reads, then the sweep.
                     config, kernel, ranks = self.block_records["colored"]
                     mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
-                # Where the units have a group form, both forms over the colored worlds, each world returning from the
-                # one that is not its own.
+                # Where the units have a group form, the three forms over the colored worlds, each world returning from
+                # the ones that are not its own.
                 forms = ((self.colored_sweep, self.mf_colored_kernel, self.world_blocks),)
                 if self.colored_group_sweep is not None:
                     forms = (
                         (self.colored_sweep, self.mf_colored_kernel, 1),
                         (self.colored_group_sweep, self.mf_colored_group_kernel, self.world_blocks),
+                        (self.colored_rounds_sweep, self.mf_colored_rounds_kernel, self.world_blocks),
                     )
                 for config, kernel, ranks in forms:
                     mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)

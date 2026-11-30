@@ -561,6 +561,7 @@ def _colored_units(
     *,
     group: bool = False,
     dense_share: str = "",
+    rounds: bool = False,
 ) -> str:
     """A sweep of the world's units in color order, each when its turn comes. The block takes the places in rounds of
     ``blockDim.x``, a thread a place; a unit loads its fields at once (:data:`.sweep_units.SLOT_FIELDS`, field by field
@@ -897,18 +898,73 @@ for (int k = 0; k < 6; ++k) {{
     if (last_b == run_level) s_v[dof_b + k] = velocities[2 * k + 1];
 }}"""
         law = f"{unit_terms}\n{dedent(unit)}\n{apply}"
-        turn_text = f"""                    float velocities[12];
-                    while (__any_sync(0xffffffffu, pending)) {{
-                        // The runs whose first unit's turn came (the latest earlier run on each of its bodies ran: its
-                        // color in their words), together.
-                        bool ready = false;
-                        if (pending && offset == 0) {{
-{indent(poll, " " * 28)}
-                        }}
-                        // Every lane shuffles (a lane that skipped would leave the warp's collective half done).
-                        const bool run_ready = __shfl_sync(0xffffffffu, (int)ready, from) != 0 && pending;
-                        if (__any_sync(0xffffffffu, run_ready)) {{
-                            const int steps = __reduce_max_sync(0xffffffffu, run_ready ? offset + 1 : 0);
+        if rounds:
+            # The rounds form: a run's rounds find its first unit that can change anything at the run's velocity
+            # (exactly: a normal that keeps zero impulse, separating, and a pair holding none on an unloaded ring change
+            # nothing); from there the chain below runs, one step while the run still rounds, else to the run's end: the
+            # same steps in the same order, the law once.
+            idle = f"""const float n_rhs = __int_as_float(W[1]), n_diag = __int_as_float(W[0]);
+bool idle = n_diag <= 0.0f || (n_diag > 0.0f && unit_h0 == 0.0f && unit_jv0 + n_rhs > 0.0f);
+if (idle && rows >= 3) {{
+    const float pooled = {ring_load("unit_row")};
+    idle = fmaxf(pooled, 0.0f) == 0.0f && unit_h1 == 0.0f && unit_h2 == 0.0f && (rows > 3 ? unit_h3 : 0.0f) == 0.0f;
+}}
+candidate = !idle;"""
+            chain = f"""                            if (run_ready && offset == 0) {{
+{indent(read_line, " " * 32)}
+                            }}
+                            const int run_len = run_end - run_first;
+                            const unsigned run_bits = (run_len >= 32 ? 0xffffffffu : ((1u << run_len) - 1u)) << from;
+                            int next = 0;
+                            bool open = run_ready, rounding = run_ready;
+                            while (__any_sync(0xffffffffu, open)) {{
+                                // The run's velocity on every lane (its holder: lane 0 at entry, else the last that stepped).
+                                const int holder = from + (next > 0 ? next - 1 : 0);
+#pragma unroll
+                                for (int q = 0; q < 12; ++q) velocities[q] = __shfl_sync(0xffffffffu, velocities[q], open ? holder : (int)(tid & 31));
+                                int c = next;
+                                if (__any_sync(0xffffffffu, open && rounding)) {{
+{indent(unit_terms, " " * 36)}
+                                    bool candidate = false;
+                                    if (open && rounding && offset >= next) {{
+{indent(idle, " " * 40)}
+                                    }}
+                                    const unsigned mask = __ballot_sync(0xffffffffu, candidate);
+                                    if (open && rounding) {{
+                                        const int at = from + next;
+                                        const unsigned rest = run_bits & (at >= 32 ? 0u : (0xffffffffu << at));
+                                        const unsigned mine = mask & rest;
+                                        c = mine ? __ffs(mine) - 1 - from : run_len;
+                                        if (mine == rest) rounding = false;
+                                    }}
+                                }}
+                                // The chain from c: one step while the run rounds, else every step to its end.
+                                const int k_end = !open ? 0 : (c >= run_len ? run_len : (rounding ? c + 1 : run_len));
+                                if (open && c >= run_len && publishes) {{
+{indent(publish, " " * 36)}
+                                }}
+                                const int k_lo = __reduce_min_sync(0xffffffffu, open && c < run_len ? (unsigned)c : 32u);
+                                const int k_hi = __reduce_max_sync(0xffffffffu, open && c < run_len ? (unsigned)k_end : 0u);
+                                for (int k = k_lo; k < k_hi; ++k) {{
+                                    if (open && offset == k && k >= c && k < k_end) {{
+{indent(law, " " * 40)}
+                                        if (publishes) {{
+{indent(publish, " " * 44)}
+                                        }}
+                                    }}
+                                    __syncwarp();
+#pragma unroll
+                                    for (int q = 0; q < 12; ++q) {{
+                                        const float passed = __shfl_up_sync(0xffffffffu, velocities[q], 1);
+                                        if (open && offset == k + 1 && k >= c && k + 1 < k_end) velocities[q] = passed;
+                                    }}
+                                }}
+                                next = k_end;
+                                open = open && next < run_len;
+                            }}
+"""
+        else:
+            chain = f"""                            const int steps = __reduce_max_sync(0xffffffffu, run_ready ? offset + 1 : 0);
                             for (int k = 0; k < steps; ++k) {{
                                 if (run_ready && offset == k) {{
                                     if (k == 0) {{
@@ -926,7 +982,20 @@ for (int k = 0; k < 6; ++k) {{
                                     if (run_ready && offset == k + 1) velocities[q] = passed;
                                 }}
                             }}
-                            if (run_ready) pending = false;
+"""
+        # A warp's runs whose turn came, together, each stepped by its chain (the rounds form's or the plain one).
+        turn_text = f"""                    float velocities[12];
+                    while (__any_sync(0xffffffffu, pending)) {{
+                        // The runs whose first unit's turn came (the latest earlier run on each of its bodies ran: its
+                        // color in their words), together.
+                        bool ready = false;
+                        if (pending && offset == 0) {{
+{indent(poll, " " * 28)}
+                        }}
+                        // Every lane shuffles (a lane that skipped would leave the warp's collective half done).
+                        const bool run_ready = __shfl_sync(0xffffffffu, (int)ready, from) != 0 && pending;
+                        if (__any_sync(0xffffffffu, run_ready)) {{
+{chain}                            if (run_ready) pending = false;
                         }}
                     }}"""
     # Over a group: its runs a warp a round, or where the world's islands take its blocks (the unit builder's
@@ -2303,6 +2372,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     velocity change in walk coordinates (:class:`FreeBodyCoordinates`), from zero or ``seeded``
     (:func:`.sweep.impulse_seed`), added to the walk's ``du`` for the step's one leave. Every switch is the
     configuration's (:class:`GeneralSweep`)."""
+    form_check = ""
     places, solve_policy = sweep.places, sweep.solve_policy
     contact_torsion, seeded, wide_rows = sweep.torsion, sweep.seeded, sweep.wide_rows
     free_rows, max_row_dofs = sweep.free_rows, sweep.max_row_dofs
@@ -2446,7 +2516,15 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             )
 
         colored_phase = functools.partial(
-            _colored_units, free, laws, M_MF, units, unit_metric("unit_row"), "record_stride", group=sweep.world_blocks
+            _colored_units,
+            free,
+            laws,
+            M_MF,
+            units,
+            unit_metric("unit_row"),
+            "record_stride",
+            group=sweep.world_blocks,
+            rounds=sweep.rounds,
         )
         free_phase = colored_phase()
         # The units' records at the line's stride, with the normal's couplings a unit moves its rows' terms by.
@@ -2489,9 +2567,11 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             f"{line_size('friction_metric')};"
         )
         if sweep.world_blocks or sweep.group_beside:
-            # The units' block and their group form share the colored worlds: a world runs in its form at the pass
-            # (sweep_units.takes_group, the builder's), returning from the other.
-            offsets += f"\n    if ({sweep_units.group_word()} {'==' if sweep.world_blocks else '!='} 0) return;"
+            # The units' block, their group form and its rounds form share the colored worlds: a world runs in its
+            # form at the pass (sweep_units.group_word, the builder's: 0 the block, 1 the group, -1 its rounds),
+            # leaving the others first, before its loads.
+            leaves = ">= 0" if sweep.rounds else "<= 0" if sweep.world_blocks else "!= 0"
+            form_check = f"\n    if ({sweep_units.group_word()} {leaves}) return;"
         if sweep.world_blocks:
             # Over a group of blocks: its bodies' velocity words, a word a coordinate (_colored_units).
             offsets += (
@@ -2832,7 +2912,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     }}
 """
         records_stage = metric_stage
-    body = f"""{head}
+    body = f"""{head}{form_check}
 
     {dense_count}
     {mf_count}
@@ -2920,6 +3000,10 @@ class GeneralSweep(SweepConfig):
     regions: bool = False
     formed: str = "inline"
     world_blocks: bool = False
+    rounds: bool = False
+    """The group form's rounds (``world_blocks``): a run's lanes pass together the units that change nothing at its
+    velocity before the chain steps the rest, the same steps in the same order. A form of its own beside the group
+    form, compiled from the same text, which a world takes where :func:`.sweep_units.takes_rounds` gives it."""
     group_beside: bool = False
     """The colored units' block beside their group form (``world_blocks``): each takes the colored worlds
     :func:`.sweep_units.takes_group` gives it at the pass, the other returns."""
@@ -3071,6 +3155,7 @@ class GeneralSweep(SweepConfig):
             + ("_split" if self.split else "")
             + ("_group" if self.world_blocks else "")
             + ("_beside" if self.group_beside else "")
+            + ("_rounds" if self.rounds else "")
             + "_walk"
             + self.solve_policy.suffix
         )

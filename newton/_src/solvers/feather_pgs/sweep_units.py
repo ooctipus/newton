@@ -298,10 +298,26 @@ def takes_group(units: str, colors: str, runs: str) -> str:
     return f"(({units}) > {32 * GROUP_WARPS} * ({colors}) || ({runs}))"
 
 
+def takes_rounds(open_units: str, pushing: str, runs: str) -> str:
+    """Whether a world that takes its group of blocks takes it in its rounds form (:attr:`.sweep_routes.GeneralSweep.
+    rounds`), as a native boolean of the builder's counts: its units that keep zero at the predictor (``open_units``,
+    a normal row's right-hand side at ``du = 0`` positive), its others (``pushing``) and its runs (``runs``).
+
+    A run's rounds pass at once its units that change nothing at its velocity and step the rest one after another, so a
+    run takes a round per unit that pushes and one more, where the chain steps every unit; a round costs about a chain
+    step (an open unit's step is its test). The rounds take fewer steps where the open units outnumber the rounds, the
+    pushing units plus the runs (measured: both chain fans 12 times past it, 54-63% less time on the rounds; every cube
+    pile, the warehouse and the baggage hall at 0.25-0.71 of it, 1.6-4.9% slower on the rounds). The counts are the
+    data's."""
+    return f"(({open_units}) > ({pushing}) + ({runs}))"
+
+
 def group_word(world: str = "world") -> str:
-    """Native text: the word of ``world`` that holds its form at the pass (whether it takes its group of blocks,
-    :func:`takes_group`): the last of its ``island_first`` line (where its islands take the blocks each block's first
-    run, then the runs' count, whether its islands take them, whether a patch ring leaves its run, then the form), which the builder writes at a pass's first step and both forms read."""
+    """Native text: the word of ``world`` that holds its colored form at the pass: 0 its block, 1 its group of blocks
+    (:func:`takes_group`), -1 the group's rounds form (:func:`takes_rounds`): whether it takes the group, signed by
+    whether in rounds. The last of its ``island_first`` line (where its islands take the blocks each block's first run, then the runs' count, whether
+    its islands take them, whether a patch ring leaves its run, then the form), which the builder writes at a pass's
+    first step and every form reads."""
     return f"island_first.data[(size_t)({world}) * island_first.shape[1] + island_first.shape[1] - 1]"
 
 
@@ -1220,14 +1236,13 @@ LEVEL_PASS
     const int world_colors = colors;
     // The world's form at the pass where it takes the colored mapping, after its first block built its dense rows'
     // runs (the step's): its group of blocks where its units' colors or its runs are wider than its block
-    // (TAKES_GROUP), in its form's word (GROUP_WORD), which both forms read.
+    // (TAKES_GROUP); its form's word (GROUP_WORD) at the build's end, once its runs are counted.
     const bool colored = COLORED(units, colors);
     if (colored && rank == 0) DENSE_RUNS(sweep_blocks > 1);
     bool takes = false;
     if (sweep_blocks > 1) {
         GROUP_MEET();
         takes = colored && TAKES_GROUP(units, world_colors, m_dense > 0 && *reinterpret_cast<volatile int*>(&run_line[1]) != 0);
-        if (rank == 0 && tid == 0) GROUP_WORD = takes;
     }
     // Islands to blocks, where the world takes its sweep's group of ``sweep_blocks`` blocks (``takes``; the block form
     // reads no islands) and every island's units
@@ -1308,10 +1323,17 @@ LEVEL_PASS
     // A group world's runs in place order, for its warps (a run a round): each run's first place, then the units' end
     // (color_runs), from a scan of the runs' first places; the runs' count after each block's first place in its
     // island_first line, and where the islands take the blocks each block's first run in place of its first place.
+    // Beside the runs, its units that keep zero at the predictor (their normal row's right-hand side positive), into
+    // the meets' last word (zero between builds), which the world's block reads with the runs' count at the end.
     if (takes) {
         GROUP_MEET();
-        for (int p = first; p <= units; p += stride)
+        int open = 0;
+        for (int p = first; p <= units; p += stride) {
             keys_at[p] = p < units && color_after.data[(off_mf + p) * 2] != RUN_LATER;
+            open += p < units && __int_as_float(row_record.data[off_meta + unit_row.data[off_mf + p] * FREE_WORDS + 2]) > 0.0f;
+        }
+        open = __reduce_add_sync(0xffffffffu, open);
+        if (lane == 0 && open > 0) atomicAdd(&meets[unit_meets.shape[1] - 1], open);
         GROUP_MEET();
         GROUP_SCAN(keys_at, units + 1, [&](const int p, const int run) {
             if (p == units || color_after.data[(off_mf + p) * 2] != RUN_LATER) color_runs.data[off_mf + run] = p;
@@ -1341,10 +1363,16 @@ LEVEL_PASS
         __syncthreads();
     }
     if (tid == 0) {
-        // The rings' word, then the meets from zero for the next build.
-        if (sweep_blocks > 1)
-            island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 2] = reinterpret_cast<volatile int*>(meets)[2] != 0;
+        // The rings' word and the form's (TAKES_ROUNDS of the open units, the others and the runs' count), then the
+        // meets from zero for the next build.
+        if (sweep_blocks > 1) {
+            const volatile int* const counts = meets;
+            island_first.data[(size_t)world * island_first.shape[1] + sweep_blocks + 2] = counts[2] != 0;
+            const int open = counts[unit_meets.shape[1] - 1];
+            GROUP_WORD = takes ? (TAKES_ROUNDS(open, units - open, keys_at[units]) ? -1 : 1) : 0;
+        }
         for (int w = 0; w < 3 + spread; ++w) meets[w] = 0;
+        meets[unit_meets.shape[1] - 1] = 0;
         unit_count.data[world] = units;
         APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
     }
@@ -1463,6 +1491,7 @@ def build_units_kernel(
         f"#define MF_ROWS {mf_rows}\n#define FREE_WORDS {free_words}\n#define MIN_UNITS {int(rule.min_units)}\n"
         f"#define WARPS {BUILD_WARPS}\n#define COLORED(N_UNITS, N_COLORS) {rule.condition('(N_UNITS)', '(N_COLORS)')}\n"
         f"#define TAKES_GROUP(N_UNITS, N_COLORS, RUNS) {takes_group('N_UNITS', 'N_COLORS', 'RUNS')}\n"
+        f"#define TAKES_ROUNDS(OPEN, PUSHING, RUNS) {takes_rounds('OPEN', 'PUSHING', 'RUNS')}\n"
         f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n#define RUN_LATER ({RUN_LATER})\n"
         f"#define ROW_SIDES_LINE {line_size('row_sides')}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
@@ -1477,7 +1506,7 @@ def build_units_kernel(
         .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef TAKES_ROUNDS\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )
@@ -1728,10 +1757,10 @@ class ColoredUnits:
         # Sticky: 1 once a world's units passed its slot's (the build's device status).
         self.status = wp.zeros(1, dtype=wp.int32, device=device)
         # Each slot's group of blocks (unit_blocks): their meets (two counts and the rings' word, then each block's units
-        # or share of an ordered pass, then its largest value) and, by the world's bodies, their last levels, island
-        # parents and sizes, then each block's row of their latest heads (zero between builds).
+        # or share of an ordered pass, then its largest value, then the open units' count) and, by the world's bodies,
+        # their last levels, island parents and sizes, then each block's row of their latest heads (zero between builds).
         self.blocks = unit_blocks(self.slot_count, device)
-        self.meets = wp.zeros((self.slot_count, 3 + 2 * self.blocks), dtype=wp.int32, device=device)
+        self.meets = wp.zeros((self.slot_count, 4 + 2 * self.blocks), dtype=wp.int32, device=device)
         self.nodes = wp.zeros(
             (self.slot_count, (3 + self.blocks) * (int(dofs) // 6 + 1)), dtype=wp.int32, device=device
         )

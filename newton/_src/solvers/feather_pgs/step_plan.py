@@ -264,6 +264,7 @@ class StepPlan:
                     "mf_gs": kernel_key(sweep.mf_gs_kernel),
                     "mf_colored": kernel_key(sweep.mf_colored_kernel),
                     "mf_colored_group": kernel_key(sweep.mf_colored_group_kernel),
+                    "mf_colored_rounds": kernel_key(sweep.mf_colored_rounds_kernel),
                     "mf_grouped": kernel_key(sweep.mf_grouped_kernel),
                 }
             ),
