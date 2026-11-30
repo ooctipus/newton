@@ -140,7 +140,7 @@ def make_contact_sort_key(shape_a: int, shape_b: int, sort_sub_key: int, shape_i
 
 
 @wp.func
-def compute_contact_approach_speed(
+def compute_contact_closing_speeds(
     shape_a: int,
     shape_b: int,
     point_a: wp.vec3,
@@ -149,19 +149,23 @@ def compute_contact_approach_speed(
     shape_transform: wp.array[wp.transform],
     shape_linear_velocity: wp.array[wp.vec3],
     shape_angular_velocity: wp.array[wp.vec3],
-) -> float:
-    """Return the speed at which a collision window can close a contact along its normal.
+) -> wp.vec2:
+    """Return the two speeds at which a collision window closes a contact along its normal: its reach and its own.
 
-    Each point's own speed toward the other surface, summed: within the window either shape may be stopped by its
-    other contacts (a stack whose lower part lands mid-window keeps its upper part falling onto it), so common motion
-    along the normal closes the contact at the leading shape's speed. Tangential common motion and receding points
-    add nothing; against an immobile shape it is the plain closing speed.
+    ``x``, the reach: each point's own speed toward the other surface, summed. Within the window either shape may be
+    stopped by its other contacts (a stack whose lower part lands mid-window keeps its upper part falling onto it), so
+    common motion along the normal closes the contact at the leading shape's speed: a pass admits a contact by it.
+    ``y``, the gap's own rate: the points' relative velocity along the normal, at which the gap closes while both keep
+    moving: a candidate stands by it among its pair's candidates (two shapes moving together close no gap, so their far
+    points do not outrank the ones touching now). Tangential motion and receding points add to neither; against an
+    immobile shape the two are equal, and the own rate never exceeds the reach.
     """
     origin_a = wp.transform_get_translation(shape_transform[shape_a])
     origin_b = wp.transform_get_translation(shape_transform[shape_b])
     velocity_a = shape_linear_velocity[shape_a] + wp.cross(shape_angular_velocity[shape_a], point_a - origin_a)
     velocity_b = shape_linear_velocity[shape_b] + wp.cross(shape_angular_velocity[shape_b], point_b - origin_b)
-    return wp.max(wp.dot(velocity_a, normal_a_to_b), 0.0) + wp.max(-wp.dot(velocity_b, normal_a_to_b), 0.0)
+    reach = wp.max(wp.dot(velocity_a, normal_a_to_b), 0.0) + wp.max(-wp.dot(velocity_b, normal_a_to_b), 0.0)
+    return wp.vec2(reach, wp.max(wp.dot(velocity_a - velocity_b, normal_a_to_b), 0.0))
 
 
 @wp.func
@@ -186,7 +190,7 @@ def compute_contact_predictive_score(
     max_speculative_extension: float,
 ) -> float:
     """Return predicted penetration after one collision-update horizon [m]."""
-    approach_speed = compute_contact_approach_speed(
+    approach_speed = compute_contact_closing_speeds(
         shape_a,
         shape_b,
         point_a,
@@ -195,7 +199,7 @@ def compute_contact_predictive_score(
         shape_transform,
         shape_linear_velocity,
         shape_angular_velocity,
-    )
+    )[0]
     extension = wp.min(approach_speed * collision_update_dt, max_speculative_extension)
     return extension - physical_separation
 

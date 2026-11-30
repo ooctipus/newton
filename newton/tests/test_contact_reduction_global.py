@@ -8,8 +8,10 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.geometry.contact_data import (
     ContactData,
+    compute_contact_closing_speeds,
     contact_sort_shape_index_bits,
     make_contact_sort_key,
     make_contact_sort_key_with_bits,
@@ -1997,6 +1999,88 @@ def test_deterministic_identical_across_runs(test, device):
         )
 
 
+@wp.kernel
+def _closing_speeds_kernel(
+    point_a: wp.vec3,
+    point_b: wp.vec3,
+    normal: wp.vec3,
+    shape_transform: wp.array[wp.transform],
+    shape_linear_velocity: wp.array[wp.vec3],
+    shape_angular_velocity: wp.array[wp.vec3],
+    out: wp.array[wp.vec2],
+):
+    out[0] = compute_contact_closing_speeds(
+        0, 1, point_a, point_b, normal, shape_transform, shape_linear_velocity, shape_angular_velocity
+    )
+
+
+def test_closing_speeds_reach_and_own_rate(test, device):
+    """The reach sums each point's approach; the gap's own rate is the points' relative velocity along the normal.
+
+    Two boxes falling together close no gap (own rate zero) but either may be stopped mid-window (reach the leading
+    one's speed); a box falling onto a static plane closes its gap at its speed by both; receding points close nothing.
+    """
+    transforms = wp.array([wp.transform_identity(), wp.transform_identity()], dtype=wp.transform, device=device)
+    normal = wp.vec3(0.0, 0.0, 1.0)  # from shape 0 (below) to shape 1 (above)
+    point = wp.vec3(0.0, 0.0, 0.0)
+    cases = (
+        ("falling together", (0.0, 0.0, -2.0), (0.0, 0.0, -2.0), (2.0, 0.0)),
+        ("falling onto a static plane", (0.0, 0.0, 0.0), (0.0, 0.0, -2.0), (2.0, 2.0)),
+        ("lifting off", (0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (0.0, 0.0)),
+        ("both closing", (0.0, 0.0, 1.0), (0.0, 0.0, -2.0), (3.0, 3.0)),
+    )
+    for label, v_a, v_b, expected in cases:
+        linear = wp.array([wp.vec3(*v_a), wp.vec3(*v_b)], dtype=wp.vec3, device=device)
+        angular = wp.zeros(2, dtype=wp.vec3, device=device)
+        out = wp.zeros(1, dtype=wp.vec2, device=device)
+        wp.launch(
+            _closing_speeds_kernel,
+            dim=1,
+            inputs=[point, point, normal, transforms, linear, angular],
+            outputs=[out],
+            device=device,
+        )
+        np.testing.assert_allclose(out.numpy()[0], expected, atol=1.0e-6, err_msg=label)
+
+
+def test_shared_rigid_motion_keeps_the_rest_contacts(test, device):
+    """A pair moving as one rigid body closes no gap, so its predicted pass keeps the contacts it keeps at rest.
+
+    Two mesh boxes share one twist: they pivot together about the edge where the upper one dips 0.5 mm into the lower,
+    so its far edge, lifted about 3 mm, descends at 4 m/s. That edge is admitted by its reach (either box may be stopped
+    mid-window), but its gap does not close: it must not outrank or add to the touching edge's slots.
+    """
+
+    def contact_points(moving):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(margin=0.001, gap=0.002)
+        box = newton.Mesh.create_box(0.1, 0.1, 0.02, duplicate_vertices=False)
+        tilt = 0.0175
+        lower = builder.add_body(xform=wp.transform_identity())
+        builder.add_shape_mesh(lower, xform=wp.transform((0.0, 0.0, -0.02), wp.quat_identity()), mesh=box, cfg=cfg)
+        upper = builder.add_body(xform=wp.transform_identity())
+        centre = wp.vec3(0.0, 0.0, 0.02 - 0.0005 + 0.1 * float(np.sin(tilt)))
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -tilt)
+        builder.add_shape_mesh(upper, xform=wp.transform(centre, rotation), mesh=box, cfg=cfg)
+        for body in (lower, upper):
+            # Both bodies' origins and centres of mass at the world origin: one twist is one rigid motion.
+            builder.body_com[body] = wp.vec3(0.0, 0.0, 0.0)
+            if moving:
+                builder.body_qd[body] = (0.0, 0.0, -2.0, 0.0, 20.0, 0.0)  # about y through (-0.1, 0, 0)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", reduce_contacts=True, speculative_contact_gap_max=0.25, max_triangle_pairs=16384
+        )
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts, dt=0.02)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        return sorted(map(tuple, np.round(contacts.rigid_contact_point0.numpy()[:count] * 1.0e4).astype(int).tolist()))
+
+    rest = contact_points(False)
+    test.assertGreaterEqual(len(rest), 3, "the touching edge keeps no footprint; the probe is vacuous")
+    test.assertEqual(contact_points(True), rest)
+
+
 # =============================================================================
 # Test registration
 # =============================================================================
@@ -2005,6 +2089,18 @@ devices = get_test_devices()
 
 # Register tests for all devices (CPU and CUDA)
 add_function_test(TestGlobalContactReducer, "test_basic_contact_storage", test_basic_contact_storage, devices=devices)
+add_function_test(
+    TestGlobalContactReducer,
+    "test_closing_speeds_reach_and_own_rate",
+    test_closing_speeds_reach_and_own_rate,
+    devices=devices,
+)
+add_function_test(
+    TestGlobalContactReducer,
+    "test_shared_rigid_motion_keeps_the_rest_contacts",
+    test_shared_rigid_motion_keeps_the_rest_contacts,
+    devices=devices,
+)
 add_function_test(
     TestGlobalContactReducer, "test_multiple_contacts_same_pair", test_multiple_contacts_same_pair, devices=devices
 )

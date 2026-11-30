@@ -11,7 +11,7 @@ from ..geometry.contact_data import (
     SHAPE_PAIR_HFIELD_BIT,
     SHAPE_PAIR_INDEX_MASK,
     ContactData,
-    compute_contact_approach_speed,
+    compute_contact_closing_speeds,
     contact_within_window,
 )
 from ..geometry.sdf_texture import (
@@ -2592,7 +2592,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         )
                                     outer_spatial_depth = margin_sum + gap_sum
                                     # The depth the contact reaches by the end of the step: the shapes' motion is known
-                                    # with speculation, so a candidate its points' closing speed (rotation included)
+                                    # with speculation, so a candidate its gap's own closing rate (rotation included)
                                     # carries into contact this step competes as touching for the bin's extremes.
                                     step_end_depth = dist
                                     admitted = dist < outer_spatial_depth
@@ -2601,7 +2601,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         # predicted (its points close it within the window): it competes in its
                                         # normal bin and voxel like any contact.
                                         unit_normal = wp.normalize(contact_normal)
-                                        closing_speed = compute_contact_approach_speed(
+                                        closing = compute_contact_closing_speeds(
                                             shape_a,
                                             shape_b,
                                             contact_center - unit_normal * (0.5 * dist),
@@ -2611,11 +2611,11 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                             shape_linear_velocity,
                                             shape_angular_velocity,
                                         )
-                                        step_end_depth = dist - closing_speed * collision_update_dt
+                                        step_end_depth = dist - closing[1] * collision_update_dt
                                         admitted = contact_within_window(
                                             dist - margin_sum,
                                             base_gap_sum,
-                                            wp.min(closing_speed * collision_update_dt, max_speculative_extension),
+                                            wp.min(closing[0] * collision_update_dt, max_speculative_extension),
                                         )
                                     _export_and_reduce_contact_centered_two_spatial_depths(
                                         shape_a,
@@ -2976,7 +2976,7 @@ def create_mesh_sdf_staged_kernels(
         admitted = dist < margin_sum + ctx.gap_sum
         if wp.static(speculative):
             unit_normal = wp.normalize(contact_normal)
-            closing_speed = compute_contact_approach_speed(
+            closing = compute_contact_closing_speeds(
                 shape_a,
                 shape_b,
                 contact_center - unit_normal * (0.5 * dist),
@@ -2986,11 +2986,11 @@ def create_mesh_sdf_staged_kernels(
                 shape_linear_velocity,
                 shape_angular_velocity,
             )
-            step_end_depth = dist - closing_speed * collision_update_dt
+            step_end_depth = dist - closing[1] * collision_update_dt
             admitted = contact_within_window(
                 dist - margin_sum,
                 ctx.base_gap_sum,
-                wp.min(closing_speed * collision_update_dt, max_speculative_extension),
+                wp.min(closing[0] * collision_update_dt, max_speculative_extension),
             )
         _export_and_reduce_contact_centered_two_spatial_depths(
             shape_a,

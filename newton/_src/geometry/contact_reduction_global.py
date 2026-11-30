@@ -36,8 +36,11 @@ module (``NUM_NORMAL_BINS``, ``NUM_SPATIAL_DIRECTIONS``,
    - Prevents sudden contact jumps between frames
 
 **Under speculation** a pass predicts the window until the next one, and the slots keep what supports the pair over
-it. A candidate stands by its closest approach over the window: its gap moves linearly, so that is its depth now or its
-depth less its closing speed (rotation included) times the window, whichever is deeper. Within a normal bin the normal
+it. A candidate stands by the closest approach of its own gap over the window: the gap moves linearly, so that is its
+depth now or its depth less the gap's own closing rate (the points' relative velocity along the normal, rotation
+included) times the window, whichever is deeper. It belongs to the pass by the reach either shape may bring (each
+point's own approach, summed: :func:`.contact_data.compute_contact_closing_speeds`), but two shapes moving together
+close no gap, so their far points do not outrank the ones touching now. Within a normal bin the normal
 displacement of a rigid motion is affine in a point's tangent position, so the candidates whose (tangent position,
 standing) lie on the lower convex hull of the bin's candidates imply the others' non-penetration for any motion; a
 direction slot keeps the support of that hull in its direction, scoring a candidate by its projection less its
@@ -86,7 +89,7 @@ from .collision_core import (
     triangle_face_case,
     triangle_facet_case,
 )
-from .contact_data import ContactData, compute_contact_approach_speed, contact_within_window
+from .contact_data import ContactData, compute_contact_closing_speeds, contact_within_window
 from .contact_reduction import (
     MAX_CONTACTS_PER_PAIR,
     NUM_NORMAL_BINS,
@@ -1163,8 +1166,8 @@ def reduce_contact_in_hashtable(
         shape_collision_aabb_lower: Per-shape local AABB lower bounds
         shape_collision_aabb_upper: Per-shape local AABB upper bounds
         shape_voxel_resolution: Per-shape voxel grid resolution
-        closing: The depth [m] the contact's points close over the pass's window (closing speed times the window,
-            rotation included; zero without speculation). The contact stands by its closest approach over the window
+        closing: The depth [m] the contact's own gap closes over the pass's window (the points' relative velocity
+            along the normal times the window, rotation included; zero without speculation). The contact stands by its closest approach over the window
             (its depth less the closing when it closes): it competes for the bin's extremes when it touches by the
             window's end, and the depth slots rank it by that standing.
         speculative: Whether the pass predicts its window: the extremes then keep the support of the lower hull in
@@ -1476,7 +1479,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
     within the gap, or under speculation also predicted to touch within the
     window), but candidates that touch over the step, their closest approach
     inside ``inner_spatial_depth``, outrank the others. ``step_end_depth`` is the
-    depth less the candidate's closing speed times the step (its current
+    depth less its gap's own closing rate times the step (its current
     ``depth`` when the motion is unknown); the closest approach is the deeper
     of the two, so the far side of a support that a rocking body swings onto
     this step keeps rows and a touching point that separates keeps its own.
@@ -1697,7 +1700,7 @@ def reduce_buffered_contacts_speculative_kernel(
         base_gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
         normal = wp.normalize(decode_oct(reducer_data.normal[contact_id]))
         position = wp.vec3(pd[0], pd[1], pd[2])
-        closing_speed = compute_contact_approach_speed(
+        closing = compute_contact_closing_speeds(
             shape_a,
             shape_b,
             position - normal * (0.5 * pd[3] + radius_eff_a),
@@ -1707,7 +1710,7 @@ def reduce_buffered_contacts_speculative_kernel(
             shape_linear_velocity,
             shape_angular_velocity,
         )
-        reach = wp.min(closing_speed * collision_update_dt, max_speculative_extension)
+        reach = wp.min(closing[0] * collision_update_dt, max_speculative_extension)
         if contact_within_window(clearance, base_gap_sum, reach):
             reduce_contact_in_hashtable(
                 contact_id,
@@ -1717,7 +1720,7 @@ def reduce_buffered_contacts_speculative_kernel(
                 shape_collision_aabb_lower,
                 shape_collision_aabb_upper,
                 shape_voxel_resolution,
-                closing_speed * collision_update_dt,
+                closing[1] * collision_update_dt,
                 True,
             )
 
