@@ -57,7 +57,7 @@ from ...core.contact_pool import ContactField, ContactPool
 from ...core.execution import Queue, appended, fill_lanes
 from ...core.memory import REFERENCE_ARCH, Buffer, Staging, arch_budget, device
 from . import kernel_template, sweep_levels
-from .device_preludes import SHARED_STORAGE, cuda_native, lane_group
+from .device_preludes import SHARED_STORAGE, cuda_native, lane_group, substitute
 from .field_group import Field, FieldGroup
 from .kernel_template import KernelTemplate
 from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION
@@ -154,13 +154,13 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
     warp is its first side's (a Fibonacci hash of the side's first coordinate over the warps), so a tree's runs follow
     one another on one warp and wait for no other.
 
-    The block's threads find the runs' first rows by a block scan, then its first warp takes the runs in order, 32 at
-    a time, and finds each one's latest earlier run on each side, within the 32 by shuffles, before them by each
-    side's latest run, and the end of each run's longest chain of runs in rows: the critical path. Where the world
-    takes its ``group`` of blocks (``spreads``, native) and the runs' rows pass the critical path times the sweep
-    block's warps (a sweep of the runs takes about the larger of their rows over the warps and their critical path,
-    the list schedule's bound), the runs spread over every warp of the group (the head's second word); else over the
-    block's. ``alone``: the condition of the block that builds (a native prefix, ``"rank == 0 && "``)."""
+    The block's threads find the runs' first rows by a block scan, then each run's latest earlier run on each side
+    (:func:`latest`, which the kernel declares: the block's threads a batch of runs at a time) and, a thread a run in
+    order, the end of its longest chain of runs in rows, one past its predecessors' (the critical path, the longest).
+    Where the world takes its ``group`` of blocks (``spreads``, native) and the runs' rows pass the critical path times
+    the sweep block's warps (a sweep of the runs takes about the larger of their rows over the warps and their critical
+    path, the list schedule's bound), the runs spread over every warp of the group (the head's second word); else over
+    the block's. ``alone``: the condition of the block that builds (a native prefix, ``"rank == 0 && "``)."""
     return f"""    if ({alone}m_dense > 0) {{
         // The rows that open a run (their sides differ from the row's before), a chunk of rows a thread, then their
         // places by a block scan (each warp's count in the line's scan words).
@@ -207,67 +207,44 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
         }}
         const int runs = run_scan[32];
         __syncthreads();
-        // No run yet on any of their sides, and none marked.
+        // No run yet on any of their sides (the latest table's rows from zero), and none marked.
         for (int k = tid; k < runs; k += (int)blockDim.x) {{
             const int2 two = SIDES(RUN(k, 0));
-            if (two.x >= 0) run_last[two.x] = -1;
-            if (two.y >= 0) run_last[two.y] = -1;
+            if (two.x >= 0) run_last[two.x] = 0;
+            if (two.y >= 0) run_last[two.y] = 0;
             RUN(k, 3) = 0;
         }}
         __syncthreads();
-        // Each run's latest earlier run on each side and its chain's end (in its warp's word until its warp is known),
-        // the runs in order 32 at a time; the longest chain is the critical path.
-        if (warp == 0) {{
-            int path = 0;
-            for (int base = 0; base < runs; base += 32) {{
-                const int k = base + lane;
-                const int2 two = k < runs ? SIDES(RUN(k, 0)) : make_int2(-1, -1);
-                int prev_a = -1, prev_b = -1;
-                bool last_a = two.x >= 0, last_b = two.y >= 0;
-                for (int j = 0; j < 32; ++j) {{
-                    const int aj = __shfl_sync(0xffffffffu, two.x, j), bj = __shfl_sync(0xffffffffu, two.y, j);
-                    const bool on_a = two.x >= 0 && (aj == two.x || bj == two.x);
-                    const bool on_b = two.y >= 0 && (aj == two.y || bj == two.y);
-                    if (j < lane) {{
-                        if (on_a) prev_a = base + j;
-                        if (on_b) prev_b = base + j;
-                    }} else if (j > lane) {{
-                        if (on_a) last_a = false;
-                        if (on_b) last_b = false;
-                    }}
-                }}
-                if (k < runs) {{
-                    if (two.x >= 0 && prev_a < 0) prev_a = run_last[two.x];
-                    if (two.y >= 0 && prev_b < 0) prev_b = run_last[two.y];
-                    RUN(k, 1) = prev_a;
-                    RUN(k, 2) = prev_b;
-                }}
-                // The chain's end: the latest earlier runs' ends (from before the 32, or from the lanes before, each
-                // final at its own turn), plus the run's rows.
-                const int own = k < runs ? (k + 1 < runs ? RUN(k + 1, 0) : m_dense) - RUN(k, 0) : 0;
-                const int in_a = prev_a >= base ? prev_a - base : lane, in_b = prev_b >= base ? prev_b - base : lane;
-                const int out = max(prev_a >= 0 && prev_a < base ? RUN(prev_a, 4) : 0,
-                                    prev_b >= 0 && prev_b < base ? RUN(prev_b, 4) : 0);
-                int chain = 0;
-                for (int j = 0; j < 32; ++j) {{
-                    const int from_a = __shfl_sync(0xffffffffu, chain, in_a), from_b = __shfl_sync(0xffffffffu, chain, in_b);
-                    if (lane == j) chain = max(out, max(prev_a >= base ? from_a : 0, prev_b >= base ? from_b : 0)) + own;
-                }}
-                if (k < runs) RUN(k, 4) = chain;
-                path = max(path, chain);
-                __syncwarp();
-                if (last_a) run_last[two.x] = k;
-                if (last_b) run_last[two.y] = k;
-                __syncwarp();
-            }}
+        // Each run's latest earlier run on each side (LATEST, the runs in order), then its chain's end, its longest chain
+        // of runs in rows ending with its own (in its warp's word until its warp is known, zero until it is out): a
+        // thread a run in order, polling its predecessors' ends (relaxed, the block's scope). The longest chain is the
+        // critical path.
+        LATEST(0, runs, [&](const int k) {{ return SIDES(RUN(k, 0)); }}, run_last, -1,
+               [&](const int k, const int2, const int prev_a, const int prev_b) {{
+                   RUN(k, 1) = prev_a;
+                   RUN(k, 2) = prev_b;
+                   RUN(k, 4) = 0;
+               }});
+        int path = 0;
+        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+            const int prev_a = RUN(k, 1), prev_b = RUN(k, 2);
+            int end_a = 0, end_b = 0;
+            if (prev_a >= 0) do asm volatile("ld.relaxed.cta.s32 %0, [%1];" : "=r"(end_a) : "l"(&RUN(prev_a, 4)) : "memory"); while (end_a == 0);
+            if (prev_b >= 0) do asm volatile("ld.relaxed.cta.s32 %0, [%1];" : "=r"(end_b) : "l"(&RUN(prev_b, 4)) : "memory"); while (end_b == 0);
+            const int chain = max(end_a, end_b) + (k + 1 < runs ? RUN(k + 1, 0) : m_dense) - RUN(k, 0);
+            asm volatile("st.relaxed.cta.s32 [%0], %1;" ::"l"(&RUN(k, 4)), "r"(chain) : "memory");
+            path = max(path, chain);
+        }}
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) path = max(path, __shfl_xor_sync(0xffffffffu, path, o));
-            if (lane == 0) {{
-                run_line[2] = path;
-                // The runs take the group where the world takes it and the sweep block's warps bound them: their
-                // rows over its warps pass their critical path (a sweep takes about the larger of the two).
-                run_line[1] = ({spreads}) && m_dense > path * {SWEEP_WARPS} ? 1 : 0;
-            }}
+        for (int o = 16; o > 0; o >>= 1) path = max(path, __shfl_xor_sync(0xffffffffu, path, o));
+        if (lane == 0) run_scan[warp] = path;
+        __syncthreads();
+        if (tid == 0) {{
+            for (int w = 1; w < (int)(blockDim.x >> 5); ++w) path = max(path, run_scan[w]);
+            run_line[2] = path;
+            // The runs take the group where the world takes it and the sweep block's warps bound them: their rows over
+            // its warps pass their critical path (a sweep takes about the larger of the two).
+            run_line[1] = ({spreads}) && m_dense > path * {SWEEP_WARPS} ? 1 : 0;
         }}
         __syncthreads();
         // Each run's warp: its first side's (a Fibonacci hash of the side's first coordinate over the warps it spreads
@@ -674,6 +651,50 @@ def capable_worlds(free_bodies, mf_rows: int, rule: ColoredRule = COLORED_RULE):
     return np.flatnonzero(np.asarray(free_bodies) >= max(rule.units_per_color, 2)).astype(np.int32)
 
 
+_LATEST = """    // The latest earlier item on each side of each of the items ``lo`` to ``hi`` (in order), the block's $threads threads a
+    // batch at a time: among the batch's (their sides, ``sides_of(item)``, -1 for none, in shared memory), else among the
+    // block's earlier batches' (``row``, by side: its latest item plus one, zero before; the batch's left after it), else
+    // ``none``. ``found(item, sides, prev_a, prev_b)`` takes each item (-1 for a side it does not hold); a walk over the
+    // items follows each one's predecessors (the unit runs' levels, the dense runs' chains).
+    const auto LATEST = [&](const int lo, const int hi, const auto& sides_of, int* const row, const int none,
+                            const auto& found) {
+        for (int base = lo; base < hi; base += $threads) {
+            const int item = base + tid;
+            const int2 two = item < hi ? sides_of(item) : make_int2(-1, -1);
+            batch_sides[tid] = two;
+            __syncthreads();
+            if (item < hi) {
+                int prev_a = -1, prev_b = -1;
+                bool want_a = two.x >= 0, want_b = two.y >= 0;
+                for (int j = tid - 1; j >= 0 && (want_a || want_b); --j) {
+                    const int2 other = batch_sides[j];
+                    if (want_a && (other.x == two.x || other.y == two.x)) { prev_a = base + j; want_a = false; }
+                    if (want_b && (other.x == two.y || other.y == two.y)) { prev_b = base + j; want_b = false; }
+                }
+                if (want_a) { const int held = row[two.x]; prev_a = held > 0 ? held - 1 : none; }
+                if (want_b) { const int held = row[two.y]; prev_b = held > 0 ? held - 1 : none; }
+                found(item, two, prev_a, prev_b);
+            }
+            __syncthreads();
+            if (two.x >= 0) atomicMax(&row[two.x], item + 1);
+            if (two.y >= 0) atomicMax(&row[two.y], item + 1);
+            __syncthreads();
+        }
+    };"""
+
+
+@cache
+def latest(threads: int) -> tuple[str, tuple[Buffer, ...]]:
+    """The predecessor step over a block of ``threads`` threads, ``LATEST(lo, hi, sides_of, row, none, found)``: the
+    one step of every kernel that builds runs, the unit builder (its units' runs, :func:`build_units_kernel`) and each
+    kernel that builds a world's dense runs (:func:`dense_run_build`: the builder, and the colored sweep of a world
+    whose contacts are regions, which builds its own).
+
+    Returns its declaration, after the block's shared arrays (``tid``: the thread's index in its block), and those
+    arrays: a batch's sides, an ``int2`` a thread."""
+    return substitute(_LATEST, threads=int(threads)), (Buffer("batch_sides", "int2", int(threads)),)
+
+
 _BUILD_SOURCE = r"""
     // Shared scratch (declared by build_staging): the warps' counts, the level pass's turn word and a batch's bodies (or
     // levels).
@@ -701,36 +722,7 @@ SHARED_DECLARATIONS
     const int m_dense = min(world_constraint_count.data[world], DENSE_ROWS);
     const int line = mf_line;
     const int off_dense = line * ROW_SIDES_LINE;
-    // The latest earlier item on each side of each of the items ``lo`` to ``hi`` (in order), the block's threads a batch
-    // at a time: among the batch's (their sides, ``sides_of(item)``, -1 for none, in shared memory), else among the
-    // block's earlier batches' (``row``, by side: its latest item plus one, zero before; the batch's left after it), else
-    // ``none``. ``found(item, sides, prev_a, prev_b)`` takes each item (-1 for a side it does not hold); a walk over the
-    // items follows each one's predecessors (the unit runs' levels).
-    const auto LATEST = [&](const int lo, const int hi, const auto& sides_of, int* const row, const int none,
-                            const auto& found) {
-        for (int base = lo; base < hi; base += THREADS) {
-            const int item = base + tid;
-            const int2 two = item < hi ? sides_of(item) : make_int2(-1, -1);
-            batch_sides[tid] = two;
-            __syncthreads();
-            if (item < hi) {
-                int prev_a = -1, prev_b = -1;
-                bool want_a = two.x >= 0, want_b = two.y >= 0;
-                for (int j = tid - 1; j >= 0 && (want_a || want_b); --j) {
-                    const int2 other = batch_sides[j];
-                    if (want_a && (other.x == two.x || other.y == two.x)) { prev_a = base + j; want_a = false; }
-                    if (want_b && (other.x == two.y || other.y == two.y)) { prev_b = base + j; want_b = false; }
-                }
-                if (want_a) { const int held = row[two.x]; prev_a = held > 0 ? held - 1 : none; }
-                if (want_b) { const int held = row[two.y]; prev_b = held > 0 ? held - 1 : none; }
-                found(item, two, prev_a, prev_b);
-            }
-            __syncthreads();
-            if (two.x >= 0) atomicMax(&row[two.x], item + 1);
-            if (two.y >= 0) atomicMax(&row[two.y], item + 1);
-            __syncthreads();
-        }
-    };
+LATEST_STEP
 DENSE_RUN_LINE
     const auto DENSE_RUNS = [&](const bool spreads) {
 DENSE_RUN_BUILD
@@ -1401,7 +1393,7 @@ def build_staging(dofs: int) -> Staging:
         (
             Buffer("warp_count", "int", 2 * BUILD_WARPS),
             Buffer("colors_s", "int", 1),
-            Buffer("batch_sides", "int2", 32 * BUILD_WARPS),
+            *latest(32 * BUILD_WARPS)[1],
         ),
         threads=32 * BUILD_WARPS,
     )
@@ -1489,6 +1481,7 @@ def build_units_kernel(
         f"#define GENERAL_CLAIM (general_bucket + {COST_CLASSES - 1} - min(max(world_cost.data[world], 0), {COST_CLASSES - 1}))\n"
         + body.replace("SHARED_DECLARATIONS", staging.declarations())
         .replace("LEVEL_PASS", _LEVEL_PASS)
+        .replace("LATEST_STEP", latest(32 * BUILD_WARPS)[0])
         .replace("DENSE_RUN_LINE", dense_run_line())
         .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(

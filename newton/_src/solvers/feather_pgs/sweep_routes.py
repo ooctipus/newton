@@ -2047,8 +2047,14 @@ def mf_gs_staging(
     if colored:
         # Each body's latest unit's turn, at its first coordinate (_colored_units); under regions the remake's turn
         # words (region_verify: the level count, a narrow walk's acting count).
+        # A world whose contacts are regions builds its dense rows' runs in the sweep, by the builder's predecessor step
+        # (sweep_units.latest), its batch's sides here.
         levels = (
-            (Buffer("s_level_turn", "int", 2), *((Buffer("s_ran", "int", ran_slots(max_world_dofs)),) if flow else ()))
+            (
+                Buffer("s_level_turn", "int", 2),
+                *((Buffer("s_ran", "int", ran_slots(max_world_dofs)),) if flow else ()),
+                *sweep_units.latest(COLORED_THREADS)[1],
+            )
             if regions
             else (Buffer("s_ran", "int", ran_slots(max_world_dofs)),)
         )
@@ -2726,6 +2732,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         spread = sweep.world_blocks and not sweep.regions
         runs_build = sweep_units.dense_run_line()
         if sweep.regions:
+            # By the builder's predecessor step (sweep_units.latest), its batch's sides in the stage (mf_gs_staging).
+            runs_build += sweep_units.latest(COLORED_THREADS)[0] + "\n"
             runs_build += sweep_units.dense_run_build(alone="rank == 0 && " if sweep.world_blocks else "")
         share = dense_run_share(run_visit, " " * 12, group=spread)
         if spread:
