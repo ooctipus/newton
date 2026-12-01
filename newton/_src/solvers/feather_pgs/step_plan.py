@@ -498,7 +498,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     # joint families' rows are seeds the one writer walks: a class that walks no rows has no responding coordinate, and
     # holds none (no contact is admitted there either).
     holds, run = placement.walks, placement.free_contact_rows
-    limit_sizes = laws.limit_sizes(solver) if options.enable_joint_limits and holds else ()
+    limit_sizes = laws.limit_sizes(solver.forest, spec.classes) if options.enable_joint_limits and holds else ()
     # The rows a world's topology fixes (links, mimics, limits) are known once their families are written, before the
     # contacts: where the one writer walks the general placement's rows, it walks them beside the contact pass (Beside)
     # and the rest after it, the two parts joined before the rest (where a tier walks a world's rows, only a few:
@@ -526,7 +526,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     seeds = (factor, "seed_blocks", placement.dense_first, placement.rhs, placement.impulses) if preelimination else ()
     built = (
         "mf_constraint_count dense_first mf_contact_rows_end row_record dense_record_words packed_Z row_mu row_w body_base "
-        "world_acts pass_words constraint_count row_sides"
+        "world_acts pass_words constraint_count row_sides world_held"
     )
     build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement))
 

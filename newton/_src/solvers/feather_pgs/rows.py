@@ -667,11 +667,11 @@ class RowLaws:
             device=solver.model.device,
         )
 
-    def limit_sizes(self, solver) -> tuple[int, ...]:
-        """The size groups whose joint limits the warp producers write: the limited sizes the fused diagonal does not
-        hold, in the forest's order."""
-        fused = solver.spec.classes.fused_sizes
-        return tuple(size for size in solver.forest.size_groups if size in self.joint_limit_sizes and size not in fused)
+    def limit_sizes(self, forest, classes) -> tuple[int, ...]:
+        """The size groups whose joint limits the warp producers write: the limited sizes the fused diagonal (of the
+        ``classes``) does not hold, in the ``forest``'s order."""
+        fused = classes.fused_sizes
+        return tuple(size for size in forest.size_groups if size in self.joint_limit_sizes and size not in fused)
 
     def write_limits(self, solver, state_in: State, dt: float, sizes: tuple[int, ...]) -> None:
         """The joint position-limit rows of ``sizes`` (:meth:`limit_sizes`), one warp per articulation."""

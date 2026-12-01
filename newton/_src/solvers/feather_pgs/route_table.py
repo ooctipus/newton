@@ -70,6 +70,10 @@ class Pins:
     """``False``: a world whose stages (region levels, colored units, colors of groups) outgrow its block keeps its
     block alone, where it would take the device's other blocks beside it (:func:`.sweep_routes.group_stage`), so a test
     solves one state both ways."""
+    kept_runs: bool = True
+    """``False``: a colored world's dense rows' runs are built anew at every step of a collision pass, where a plan
+    without limit rows keeps the pass's (:func:`.sweep_units.build_units_kernel`), so a test solves one state both
+    ways."""
     velocity: str | None = None
     """``"global"``: the general sweep's velocity change in global memory (:class:`.sweep_routes.RowPlaces`), where a
     block would hold it; ``"marks"``: and the colored block's marks after it in its line."""

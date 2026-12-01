@@ -613,6 +613,41 @@ class TestColoredSweep(unittest.TestCase):
         for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
             np.testing.assert_array_equal(grouped, alone, err_msg=name)
 
+    def test_a_pass_keeps_its_dense_runs(self):
+        """A collision pass's later steps keep a colored world's dense rows' runs where no step adds a dense row (no
+        limit rows: 150 hinged pairs on the ground without joint limits, a collision pass every four steps) and clear
+        only their marks: the published motion is the runs' built anew at every step (a pin), bit for bit. Where the
+        trees' limits take rows, every step builds the runs."""
+        model = _hinged_pairs(self.device, pairs=150)
+        for limits in (False, True):
+            runs = []
+            for kept in (True, False):
+                pins = SolverFeatherPGS.Pins(velocity="global", kept_runs=kept)
+                solver = SolverFeatherPGS(
+                    model,
+                    pins=pins,
+                    mf_max_constraints=16_384,
+                    dense_max_constraints=4_096,
+                    enable_joint_limits=limits,
+                )
+                self.assertEqual(solver.sweep.colored_units.kept_runs, kept and not limits)
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                states = [model.state(), model.state()]
+                newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+                control = model.control()
+                for i in range(32):
+                    src, dst = states[i % 2], states[(i + 1) % 2]
+                    if i % 4 == 0:
+                        pipeline.collide(src, contacts)
+                    src.clear_forces()
+                    solver.step(src, dst, control, contacts, 1.0 / 240.0)
+                self.assertTrue(solver.sweep.colored_units.stats()[0]["colored"])
+                runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
+            for name, held, built in zip(("body_q", "body_qd"), *runs, strict=True):
+                np.testing.assert_array_equal(held, built, err_msg=f"{name} limits={limits}")
+            self.assertTrue(np.isfinite(runs[0][0]).all())
+
     def test_boxes_on_trees_take_the_world_group(self):
         """Where a free box holds a tree's dense rows and a unit (a second box stacked on each hinged pair's box), the
         group form's warps take their dense rows' runs and then their units in one sweep, a box's first unit waiting

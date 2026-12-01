@@ -748,11 +748,19 @@ DENSE_RUN_BUILD
     };
     if (pass_words.data[0] != 0) {
         // A later step of the collision pass: the world's units, colors and form are the pass's (its rows' slots are),
-        // and only its claim and its dense rows' runs are the step's, as the build below claims it.
+        // and only its claim and its dense rows' runs are the step's, as the build below claims it. A world that keeps
+        // its contacts' slots (``world_held``) where no step adds a row (KEPT_RUNS: no limit rows) keeps the pass's
+        // runs too, and clears only their marks (the sweep's stamps restart each step).
         if (rank > 0) return;
         const int units = unit_count.data[world];
         const bool colored = end >= MIN_UNITS && units <= room && COLORED(units, color_count.data[world]);
-        if (colored) DENSE_RUNS(sweep_blocks > 1 && GROUP_WORD != 0);
+        if (colored && KEPT_RUNS && world_held.data[world] != 0) {
+            if (m_dense > 0) {
+                for (int k = tid; k < run_line[0]; k += (int)blockDim.x) RUN(k, 3) = 0;
+            }
+        } else if (colored) {
+            DENSE_RUNS(sweep_blocks > 1 && GROUP_WORD != 0);
+        }
         if (tid == 0) {
             APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
         }
@@ -1452,10 +1460,13 @@ def build_units_kernel(
     torsion: bool = False,
     split: bool = False,
     dense_rows: int = 0,
+    kept_runs: bool = False,
 ) -> wp.Kernel:
     """The unit builder of worlds with ``mf_rows`` free-body rows, ``dense_rows`` dense rows and ``dofs`` coordinates, each world's units in the
     pool from its slot's first entry (:data:`SLOT_PLACES`); under contact ``torsion`` a unit's spin row follows its pair;
-    the free rows' records packed or ``split`` (:func:`.row_metadata.split_records`).
+    the free rows' records packed or ``split`` (:func:`.row_metadata.split_records`); ``kept_runs``: no step of a
+    collision pass adds a dense row (no limit rows), so a later step keeps the dense rows' runs of a world that keeps its
+    contacts' slots.
 
     A group of ``unit_blocks`` blocks of :data:`BUILD_WARPS` warps per world of the claims' candidate bucket (a world
     with a slot, :func:`.sweep_levels.claim_worlds`; :func:`unit_blocks`): launch tiled over the bucket's capacity, the
@@ -1497,7 +1508,7 @@ def build_units_kernel(
         f"#define TAKES_GROUP(N_UNITS, N_COLORS, RUNS) {takes_group('N_UNITS', 'N_COLORS', 'RUNS')}\n"
         f"#define TAKES_ROUNDS(OPEN, PUSHING, RUNS) {takes_rounds('OPEN', 'PUSHING', 'RUNS')}\n"
         f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n#define RUN_LATER ({RUN_LATER})\n"
-        f"#define ROW_SIDES_LINE {line_size('row_sides')}\n"
+        f"#define ROW_SIDES_LINE {line_size('row_sides')}\n#define KEPT_RUNS {int(kept_runs)}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
         f"#define CONTACT {int(ROW_CONTACT)}\n#define FRICTION {int(ROW_FRICTION)}\n"
         f"#define ROW_PARENT(ROW, PACKED_WORD) {row_parent}\n#define ROW_DOFS(ROW) {row_dofs}\n"
@@ -1510,7 +1521,7 @@ def build_units_kernel(
         .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef TAKES_ROUNDS\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef TAKES_ROUNDS\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef KEPT_RUNS\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )
@@ -1545,17 +1556,19 @@ def build_units_kernel(
         ("sweep_blocks", int),
         ("island_first", wp.array2d[wp.int32]),
         # The dense rows' runs (dense_run_build): the rows' counts and sides, the articulations' first coordinates,
-        # the runs' heads and records.
+        # the runs' heads and records, and whether each world keeps its contacts' slots (the pass's runs).
         ("world_constraint_count", wp.array[int]),
         ("row_sides", wp.array2d[wp.vec2i]),
         ("articulation_world_dof_offset", wp.array[int]),
         ("dense_runs", wp.array2d[int]),
         ("dense_run_rows", wp.array3d[int]),
+        ("world_held", wp.array[int]),
     )
     return KernelTemplate(
         f"sweep_units_{mf_rows}_{dense_rows}_{dofs}_{rule.name}_w{BUILD_WARPS}"
         + ("_torsion" if torsion else "")
-        + ("_split" if split else ""),
+        + ("_split" if split else "")
+        + ("_kept" if kept_runs else ""),
         params,
         cuda_native(source, preludes=(lane_group(32), SHARED_STORAGE)),
         dispatch=kernel_template.items(
@@ -1696,6 +1709,8 @@ class ColoredUnits:
         split: The free rows' records are split (:func:`.row_metadata.split_records`).
         dense_runs: The colored sweep's dense rows' runs (their heads and records, :func:`dense_run_line`), which the
             builder builds every step (:func:`dense_run_build`), and its dense rows' bound.
+        kept_runs: No step of a collision pass adds a dense row (no limit rows): a later step keeps the runs of a world
+            that keeps its contacts' slots (:func:`build_units_kernel`).
         world_offset: Each articulation's first world coordinate (the runs' sides).
     """
 
@@ -1719,6 +1734,7 @@ class ColoredUnits:
         split: bool = False,
         dense_runs: tuple[wp.array, wp.array, int],
         world_offset: wp.array,
+        kept_runs: bool = False,
     ):
         if int(support) < 12:
             raise ValueError(f"a colored world's line holds two free bodies' twelve entries, not {support}")
@@ -1788,7 +1804,9 @@ class ColoredUnits:
             torsion=torsion,
             split=bool(split),
             dense_rows=int(dense_rows),
+            kept_runs=bool(kept_runs),
         )
+        self.kept_runs = bool(kept_runs)
         self.device = device
 
     def build(
@@ -1806,6 +1824,7 @@ class ColoredUnits:
         pass_words,
         constraint_count,
         row_sides,
+        world_held,
     ) -> None:
         """Build each candidate world's units and colors, claim it for the colored mapping or the general one where a
         row of it can act (``world_acts``), and stage the colored worlds' rows by color slot (the row weights
@@ -1889,6 +1908,7 @@ class ColoredUnits:
                 self.world_offset,
                 self.dense_runs,
                 self.dense_run_rows,
+                world_held,
             ],
             block_dim=32 * BUILD_WARPS,
             device=self.device,

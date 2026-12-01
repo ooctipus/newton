@@ -832,6 +832,10 @@ class Sweep:
                     split=self.placement.split_records,
                     dense_runs=(self.dense_runs, self.dense_run_rows, self.colored_sweep.max_constraints),
                     world_offset=self.forest.articulation_world_dof_offset,
+                    # A pass's dense rows are its contacts' where no step writes limit rows (links and mimics are the
+                    # model's): its later steps keep their runs.
+                    kept_runs=self.pins.kept_runs
+                    and not (self.options.enable_joint_limits and self.laws.limit_sizes(self.forest, self.classes)),
                 )
             # The general sweep walks its bucket on a persistent grid, a warp a world (its work's shape); the colored
             # bucket a block a world of its slots, a color's units at once.
