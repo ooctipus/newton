@@ -985,11 +985,12 @@ def _pair_rows(order: RowOrder, first: int, pairs: int, rows: wp.vec4i, j: int) 
 
 @wp.func
 def _group_key_place(groups: RowGroups, slot: int, key: wp.int64, size: int) -> int:
-    """The place of ``key`` in the slot's key table of ``size`` places, claimed where it is new (open addressing; the
-    table holds at least twice the keys, so it never fills)."""
+    """The place of ``key`` in the slot's key table of ``size`` places, claimed where it is new (open addressing), or
+    -1 where the table is full: a probe a place at most. The table holds twice the rows a line, so only a world past
+    its rows fills it (a key a pair, each pair at least a row)."""
     mixed = wp.uint64(key) * wp.uint64(11400714819323198485)
     place = int(wp.int64(mixed >> wp.uint64(33)) % wp.int64(size))
-    while True:
+    for _probe in range(size):
         held = groups.keys[slot, place]
         if held == key:
             return place
@@ -1232,7 +1233,7 @@ def _group_rows(
     and the pairs take every thread."""
     capacity = groups.pairs.shape[1]
     threads = lanes * warps
-    # A key a pair at most (the pairs past the capacity take none): twice the keys' places.
+    # A key a pair at most: twice the pairs' places, within the table's twice the rows a line.
     keys = wp.min(2 * pairs, groups.keys.shape[1])
     for h in range(warp * lanes + lane, keys, threads):
         groups.keys[slot, h] = _NO_KEY
@@ -1267,11 +1268,12 @@ def _group_rows(
                 sides = order.pair_sides[first + j]
                 key = (wp.int64(half) << wp.int64(62)) | (wp.int64(sides[0]) << wp.int64(31))
                 key = key | wp.int64(sides[1] + 1)
-        candidate = head >= 0
-        # Its key's place (claimed by every pair with rows: a pair past the capacity holds a place no read finds).
+        # Its key's place (claimed by every pair with rows: a pair past the capacity holds a place no read finds); a
+        # pair the full table holds no place for is past the capacity too, its rows the world's overflow.
         place = int(-1 - lane)
-        if candidate:
+        if head >= 0:
             place = _group_key_place(groups, slot, key, keys)
+        candidate = place >= 0
         # The batch's turn: what the batches before it left.
         if warps > 1:
             if g > 0:

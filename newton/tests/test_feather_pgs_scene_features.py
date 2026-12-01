@@ -575,15 +575,16 @@ def test_pile_of_d6_figures_follows_the_ball_jointed_pile(test, device):
     )
 
 
-def _figure_pile(device, rows: int = 8192, **options):
-    """Forty-eight figures on ball joints (a tree each) dropped in two layers onto the floor, and its solver at ``rows``
-    dense rows a world."""
+def _figure_pile(device, rows: int = 8192, grid: tuple[int, int, int] = (6, 4, 2), **options):
+    """Figures on ball joints (a tree each) on a ``grid`` (x, y, layers; forty-eight in two layers) dropped onto the
+    floor, and its solver at ``rows`` dense rows a world."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_G))
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
-    for figure in range(48):
+    across, deep, layers = grid
+    for figure in range(across * deep * layers):
         # A metre apart in x (a figure's arms span 0.84 m) and 0.5 m in y (its depth 0.2 m): no figure starts inside
-        # another; the upper layer lands on the lower.
-        offset = np.array([1.0 * (figure % 6), 0.5 * (figure // 6 % 4), 1.6 * (figure // 24)])
+        # another; an upper layer lands on the one below.
+        offset = np.array([1.0 * (figure % across), 0.5 * (figure // across % deep), 1.6 * (figure // (across * deep))])
         cfg = newton.ModelBuilder.ShapeConfig(mu=_MU, collision_group=-(figure + 1))
         bodies = []
         for _name, centre, half in _FIGURE:
@@ -641,6 +642,25 @@ def test_pile_of_figures_sweeps_by_colors_of_groups(test, device):
     poses_alone, velocities_alone, _, _, _ = _drop_pile(model, alone, 300)
     np.testing.assert_array_equal(poses, poses_alone)
     np.testing.assert_array_equal(velocities, velocities_alone)
+
+
+def test_pile_of_figures_past_its_rows_grows_and_repeats(test, device):
+    """Ninety-six figures (a tree each) land on the floor at once at the grouped rule's least dense rows a world (32):
+    the first contacts' figure pairs outnumber the reservation's key table (twice the rows), whose probe then answers
+    that a pair has no place (past the capacity) instead of probing on; the step grows the capacity and repeats, so no
+    status latches, and the pile steps bit for bit as one built at the grown capacity."""
+    grid = (12, 8, 1)
+    model, solver = _figure_pile(device, 32, grid)
+    poses, velocities, grouped, _gaps, _posts = _drop_pile(model, solver, 120)
+    capacity = solver.placement.dense_max_constraints
+    test.assertGreater(capacity, 64, "the first contacts outgrow the 32 rows and their 64 key places")
+    test.assertGreater(grouped, 0, "the pile's reservation takes the colors of groups")
+    test.assertEqual(solver.placement.rows_asked()[0], 0)
+    test.assertFalse(solver.placement.constraint_overflow.numpy().any())
+    model, sized = _figure_pile(device, capacity, grid)
+    poses_sized, velocities_sized, _, _, _ = _drop_pile(model, sized, 120)
+    np.testing.assert_array_equal(poses, poses_sized)
+    np.testing.assert_array_equal(velocities, velocities_sized)
 
 
 def test_pile_of_figures_steps_alike_on_split_records(test, device):
@@ -765,7 +785,11 @@ for _fn in (
     test_pile_of_d6_figures_follows_the_ball_jointed_pile,
 ):
     add_function_test(TestFeatherPGSLooseBodies, _fn.__name__, _fn, devices=devices)
-for _fn in (test_pile_of_figures_sweeps_by_colors_of_groups, test_pile_of_figures_steps_alike_on_split_records):
+for _fn in (
+    test_pile_of_figures_sweeps_by_colors_of_groups,
+    test_pile_of_figures_past_its_rows_grows_and_repeats,
+    test_pile_of_figures_steps_alike_on_split_records,
+):
     add_function_test(
         TestFeatherPGSLooseBodies,
         _fn.__name__,
