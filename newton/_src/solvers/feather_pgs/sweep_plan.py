@@ -47,7 +47,6 @@ from .field_group import Field, FieldGroup
 from .friction_patches import patch_routes
 from .path_selection import json_value, kernel_key
 from .region_sweep import PAIR_SIDE, Regions
-from .row_metadata import split_records
 from .solve_policy import QUIET_UNITS, UNIT_ROUNDOFF, SolvePolicy, SolveReadoutRecord
 from .sweep import EXACT, FREE_HEAD, FRICTION_METRIC_FLOATS, LevelLaw, SweepConfig, sweep_kernel
 from .sweep_levels import (
@@ -518,7 +517,7 @@ class Sweep:
             # The world's velocity change in the block's stage where the block holds it beside every other operand at
             # its alternative place, else (a world past a block's reach) in a line of global memory a world, read and
             # written as the stage's (RowPlaces.velocity); a test pin puts it there.
-            if self.pins.velocity == "global" or not sweep_routes.velocity_fits(general(), budget):
+            if self.pins.velocity in ("global", "marks") or not sweep_routes.velocity_fits(general(), budget):
                 pinned = dataclasses.replace(pinned, velocity=Place.GLOBAL)
                 general = functools.partial(general, places=pinned)
             self.sweep_velocity = self._velocity_lines(general())
@@ -550,19 +549,15 @@ class Sweep:
                 )
             if model.device.is_cuda and capable.size > 0:
                 found = device(model.device)
-                # The block's shape (its units; regions where a world's coordinates pass a unit's halves).
-                colored_work = dataclasses.replace(
-                    self.general_sweep, regions=split_records(self.forest.max_world_dofs, 0), **_COLORED
-                ).work()
+                # The block's shape (its units).
+                colored_work = dataclasses.replace(self.general_sweep, **_COLORED).work()
                 rule = rule.at_scale(capable.size, shape(colored_work, found).blocks_per_sm * found.sms)
                 capable = sweep_units.capable_worlds(
                     self.forest.free_rigid_per_world, self.placement.mf_max_constraints, rule
                 )
-            # Its contact units' builder reads packed or split records; a unit holds its sides' first coordinates in
-            # 16-bit halves, so a world past them takes none.
-            colored = bool(
-                model.device.is_cuda and capable.size > 0 and not split_records(self.forest.max_world_dofs, 0)
-            )
+            # Its contact units' builder reads packed or split records (a unit holds its sides whole); a test pin keeps
+            # the free bodies' contacts regions.
+            colored = bool(model.device.is_cuda and capable.size > 0 and self.pins.units)
             # The free bodies' contacts are regions where no world can take the colored mapping's contact units; the
             # sweeps then start from rest (the warm start by contact identity seeds rows).
             if (
@@ -602,6 +597,12 @@ class Sweep:
                     colored_declared, budget
                 )
                 if reach:
+                    # Its bodies' marks after the velocity change in its line where the block cannot hold them
+                    # either (RowPlaces.marks).
+                    if self.pins.velocity == "marks" or not sweep_routes.velocity_fits(
+                        dataclasses.replace(colored_declared, places=places), budget
+                    ):
+                        places = dataclasses.replace(places, marks=Place.GLOBAL)
                     colored_declared = dataclasses.replace(colored_declared, places=places)
                 # A world's block flows its regions (_region_flow) or runs its units (_colored_units) with its
                 # velocity change and its bodies' marks in its stage. Where its free bodies outnumber the block's
@@ -645,11 +646,10 @@ class Sweep:
                         self.tree_runs = self._tree_runs()
                         colored_declared = dataclasses.replace(colored_declared, group_beside=True)
                         group_sweep = self._staged(grouped, capable.size)
-                # The general sweep's lines where it keeps its own there, else the colored forms'.
-                if (reach or group_sweep is not None) and (
-                    self.sweep_velocity.size < self.forest.world_count * self.forest.max_world_dofs
-                ):
-                    self.sweep_velocity = self._velocity_lines(group_sweep or colored_declared)
+                # The general sweep's lines where they hold the colored forms', else the colored forms'.
+                lines = self._velocity_lines(group_sweep or colored_declared)
+                if lines.size > self.sweep_velocity.size:
+                    self.sweep_velocity = lines
                 colored_sweep = self._staged(colored_declared, capable.size)
                 self.dense_runs, self.dense_run_rows = self._dense_runs(colored_sweep)
             # A world of many trees on the dense line: its contact rows by colors of groups (row_slots.RowGroups), a
@@ -1043,10 +1043,14 @@ class Sweep:
 
     def _velocity_lines(self, config) -> wp.array:
         """The worlds' lines of the velocity change where it lives in global memory (``config.places.velocity``): a
-        world's ``s_v``, then where rows are wide its ``s_sweep_v``; one element elsewhere."""
+        world's ``s_v``, then where rows are wide its ``s_sweep_v``, then where they live there the colored block's
+        marks (``config.places.marks``); one element elsewhere."""
         if config.places.velocity is Place.SHARED:
             return wp.zeros((1, 1), dtype=float, device=self.model.device)
-        width = self.forest.max_world_dofs * (2 if config.wide_rows else 1)
+        dofs = self.forest.max_world_dofs
+        width = dofs * (2 if config.wide_rows else 1)
+        if config.places.marks is not Place.SHARED:
+            width += sweep_routes.ran_slots(dofs)
         return wp.zeros((self.forest.world_count, max(width, 1)), dtype=float, device=self.model.device)
 
     def list_regions(self, solver, state_in, contacts, dt: float) -> None:

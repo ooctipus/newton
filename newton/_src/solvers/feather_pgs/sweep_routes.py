@@ -159,6 +159,9 @@ class RowPlaces:
         velocity: The world's velocity change (``s_v``, and ``s_sweep_v`` where rows are wide): staged, or a line of
             global memory a world (``sweep_velocity``) where a block cannot hold it beside every other operand at its
             alternative place (a world past a block's reach; :meth:`.sweep_plan.Sweep.build`).
+        marks: The colored block's marks (``s_ran``: each body's latest unit's or region's turn): staged, or after the
+            velocity change in its line (``velocity`` there too) where a block cannot hold them beside every other
+            operand at its alternative place.
         free_slots: Where the free bodies' impulses are staged but a block cannot hold every row's, the rows staged
             (fixed slots, the stage's head: :attr:`.memory.Staging.heads`): a world whose live rows fit them stages
             them, a world past them keeps every impulse in place (the spill). ``0``: every row's at ``impulses``.
@@ -178,6 +181,7 @@ class RowPlaces:
     impulses: Place = Place.SHARED
     dense_impulses: Place = Place.SHARED
     velocity: Place = Place.SHARED
+    marks: Place = Place.SHARED
     free_slots: int = 0
     wide_slots: int = 0
     dense_rows: int = 0
@@ -190,10 +194,13 @@ class RowPlaces:
             raise ValueError("a wide head holds more slots than the stage's")
         if self.dense_rows and self.dense_rows <= self.dense_floor:
             raise ValueError("a dense head holds more rows than the earlier heads")
+        if self.marks is not Place.SHARED and self.velocity is Place.SHARED:
+            raise ValueError("the marks lie in the velocity change's line")
 
     def __repr__(self) -> str:
         dense = f", {self.dense_impulses.name}" if self.dense_impulses is not Place.SHARED else ""
         velocity = f", velocity {self.velocity.name}" if self.velocity is not Place.SHARED else ""
+        velocity += f", marks {self.marks.name}" if self.marks is not Place.SHARED else ""
         slots = f", {self.free_slots} slots" if self.spilled else ""
         wide = f" or {self.wide_slots}" if self.wide_slots else ""
         head = f", dense rows {self.dense_floor} to {self.dense_rows or 'all'}" if self.dense_headed else ""
@@ -231,6 +238,7 @@ class RowPlaces:
             + (f"to{self.wide_slots}" if self.wide_slots else "")
             + ("" if self.dense_impulses is Place.SHARED else "_gline")
             + ("" if self.velocity is Place.SHARED else "_gv")
+            + ("" if self.marks is Place.SHARED else "_gmarks")
             + (f"_d{self.dense_floor}to{self.dense_rows or 'all'}" if self.dense_headed else "")
         )
 
@@ -2075,7 +2083,7 @@ def mf_gs_staging(
     colored: bool = False,
     grouped: bool = False,
     regions: bool = False,
-    flow: bool = False,
+    marks: bool = False,
     places: RowPlaces = STAGED_ROWS,
     traces: bool = False,
     wide_rows: bool = False,
@@ -2089,7 +2097,8 @@ def mf_gs_staging(
     reuse: the world's velocity, its dense rows' and the free bodies' run's (``free_rows``) impulses at ``places``, the
     dense rows' staged metadata, ``colored`` the colors' staged offsets (and its trace's warp maxima), ``active_rows``
     the active enumeration's bitsets, for ``groups`` worlds of ``lanes`` lanes; ``grouped`` a block a world as
-    ``colored``, its trace's warp maxima."""
+    ``colored``, its trace's warp maxima. ``marks``: the colored block's marks (its regions' flow or its units' turns,
+    where its world's block runs alone), staged unless they live in the velocity change's line (RowPlaces.marks)."""
     # A packed row's sides stage with its metadata (the classes' word takes the widths' place).
     sides = None if wide_rows else "widths"
     dense = WorldRows(
@@ -2118,15 +2127,8 @@ def mf_gs_staging(
         # words (region_verify: the level count, a narrow walk's acting count).
         # A world whose contacts are regions builds its dense rows' runs in the sweep, by the builder's predecessor step
         # (sweep_units.latest), its batch's sides here.
-        levels = (
-            (
-                Buffer("s_level_turn", "int", 2),
-                *((Buffer("s_ran", "int", ran_slots(max_world_dofs)),) if flow else ()),
-                *sweep_units.latest(COLORED_THREADS)[1],
-            )
-            if regions
-            else (Buffer("s_ran", "int", ran_slots(max_world_dofs)),)
-        )
+        ran = (Buffer("s_ran", "int", ran_slots(max_world_dofs)),) if marks and places.marks is Place.SHARED else ()
+        levels = (Buffer("s_level_turn", "int", 2), *ran, *sweep_units.latest(COLORED_THREADS)[1]) if regions else ran
         if traces:
             levels += block_argmax(COLORED_THREADS // 32, warp="warp", lane="lane")[1]
     elif grouped and traces:
@@ -2873,6 +2875,9 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         velocity_view = "\n    float* s_v = sweep_velocity.data + (size_t)world * sweep_velocity.shape[1];"
         if wide_rows:
             velocity_view += f"\n    float* s_sweep_v = s_v + {D};"
+        # The block's marks past the velocity change in its line, where they live there (RowPlaces.marks).
+        if places.marks is not Place.SHARED and colored and not sweep.world_blocks:
+            velocity_view += f"\n    int* const s_ran = reinterpret_cast<int*>(s_v + {2 * D if wide_rows else D});"
     # The sweeps and the way back; the stage launch (``formed == "stage"``) forms the dense records and leaves.
     add_back = f"""    for (int d = {thread}; d < {D}; d += {threads}) {{
         int global_dof = world_dof_indices.data[dof_map_base + d];
@@ -3219,7 +3224,7 @@ class GeneralSweep(SweepConfig):
             colored=self.colored,
             grouped=self.grouped,
             regions=self.regions,
-            flow=self.regions and self.colored and not self.world_blocks,
+            marks=self.colored and not self.world_blocks,
             places=self.places,
             traces=self.solve_policy.traces,
             wide_rows=self.wide_rows,

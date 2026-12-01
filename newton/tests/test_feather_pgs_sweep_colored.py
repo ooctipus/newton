@@ -383,7 +383,7 @@ class TestColoredSweep(unittest.TestCase):
             for unit in range(int(host["unit_count"][world])):
                 color = int(host["unit_color"][first + unit])
                 dofs = int(host["unit_dofs"][first + unit])
-                for dof in {dofs >> 16, _signed(dofs, 16)}:
+                for dof in {dofs >> 32, _signed(dofs, 32)}:
                     if dof < 0:
                         continue
                     if dof in last:

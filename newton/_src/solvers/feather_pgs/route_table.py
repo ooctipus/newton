@@ -54,6 +54,9 @@ class Pins:
     """The Jacobi tiers' row bound, on any class whose response they form (0: no tiers)."""
     tier_sweeps: int | None = None
     """Every Jacobi tier's sweep budget, in place of the equal-accuracy rule."""
+    units: bool = True
+    """``False``: no world takes the colored mapping's contact units, so the free bodies' contacts are regions (the
+    regions' block, :attr:`.sweep_plan.Sweep.region_slot`) where the units would take them."""
     regions: bool = True
     """``False``: the free bodies' contacts stay rows (the colored and the general sweep's row mappings) where the rule
     would make them regions, so a test solves one state on both mappings."""
@@ -69,7 +72,7 @@ class Pins:
     solves one state both ways."""
     velocity: str | None = None
     """``"global"``: the general sweep's velocity change in global memory (:class:`.sweep_routes.RowPlaces`), where a
-    block would hold it."""
+    block would hold it; ``"marks"``: and the colored block's marks after it in its line."""
     closure: str | None = None
     """``"global"``: the closure's staged rows in a line of global memory a world (:func:`.walk_rows.closure_place`),
     where the writer's block would stage them."""

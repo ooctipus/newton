@@ -346,8 +346,9 @@ UNIT_FIELDS = FieldGroup(
     # First row and row count of each unit, in row order.
     Field("unit_row", wp.int32, ("pool",)),
     Field("unit_rows", wp.int32, ("pool",)),
-    # Packed first coordinates of the unit's bodies (``dof_a << 16 | dof_b``, as the rows' packed word).
-    Field("unit_dofs", wp.int32, ("pool",)),
+    # The first coordinates of the unit's bodies, each whole (``dof_a << 32 | dof_b``, -1 for none): a world of any
+    # size takes units.
+    Field("unit_dofs", wp.int64, ("pool",)),
     Field("unit_color", wp.int32, ("pool",)),
     # The unit's place among its color's units in row order (first its place among its ranking block's; before a
     # one-block world's level pass, its place among its body pair's units), and the colors of its latest earlier unit on
@@ -844,7 +845,7 @@ DENSE_RUN_BUILD
                 if ((packed & 0xFFFF) != FRICTION || ROW_PARENT(row + rows, packed) != row) break;
                 ++rows;
             }
-            const int dofs = ROW_DOFS(row);
+            const long long dofs = ROW_DOFS(row);
             unit_row.data[off_mf + unit] = row;
             unit_rows.data[off_mf + unit] = rows;
             unit_dofs.data[off_mf + unit] = dofs;
@@ -966,9 +967,9 @@ DENSE_RUN_BUILD
         return most;
     };
     // A unit's bodies by their first coordinates' slots (dof / 6), -1 for none.
-    const auto BODIES = [&](const int dofs) -> int2 {
-        const int a = dofs >> 16;
-        int b = (dofs << 16) >> 16;
+    const auto BODIES = [&](const long long dofs) -> int2 {
+        const int a = (int)(dofs >> 32);
+        int b = (int)(unsigned int)(dofs & 0xFFFFFFFFll);
         if (b == a) b = -1;
         return make_int2(a >= 0 ? a / 6 : -1, b >= 0 ? b / 6 : -1);
     };
@@ -1013,7 +1014,7 @@ DENSE_RUN_BUILD
         if (sweep_blocks > 1) {
             for (int unit = tid; unit < units; unit += THREADS) {
                 if (!HEADS(unit)) continue;
-                const int dofs = unit_dofs.data[off_mf + unit];
+                const long long dofs = unit_dofs.data[off_mf + unit];
                 for (int k = 0; unit + k < units && unit_dofs.data[off_mf + unit + k] == dofs; ++k) unit_rank.data[off_mf + unit + k] = k;
                 const int2 two = BODIES(dofs);
                 if (two.x >= 0 && two.y >= 0) JOIN(two.x, two.y);
@@ -1093,7 +1094,7 @@ LEVEL_PASS
             int levels = 0;
             for (int unit = first; unit < units; unit += stride) {
                 if (!HEADS(unit)) continue;
-                const int dofs = unit_dofs.data[off_mf + unit];
+                const long long dofs = unit_dofs.data[off_mf + unit];
                 const int2 two = BODIES(dofs);
                 int prev_a = WALK(unit, 0), prev_b = WALK(unit, 1);
                 if (prev_a <= -2) prev_a = WALK(unit, 0) = latest[(size_t)(-2 - prev_a) * NODES + two.x] - 1;
@@ -1169,7 +1170,7 @@ LEVEL_PASS
                 int root = -1, length = 0;
                 if (unit < units && HEADS(unit)) {
                     root = FIND(WALK(unit, 3));
-                    const int dofs = unit_dofs.data[off_mf + unit];
+                    const long long dofs = unit_dofs.data[off_mf + unit];
                     for (length = 1; unit + length < units && unit_dofs.data[off_mf + unit + length] == dofs; ++length) {}
                     for (int k = 0; k < length; ++k) unit_block.data[off_mf + unit + k] = root;
                 }
@@ -1310,12 +1311,12 @@ LEVEL_PASS
             : color_offset.data[off_color + color] + unit_rank.data[off_mf + head];
         for (int k = 0; k < length; ++k) {
             const int unit = head + k, position = start + k;
-            const int dofs = unit_dofs.data[off_mf + unit];
+            const long long dofs = unit_dofs.data[off_mf + unit];
             const int at = (off_mf + position) * 4;
             color_slot.data[at] = unit_row.data[off_mf + unit];
             color_slot.data[at + 1] = unit_rows.data[off_mf + unit];
-            color_slot.data[at + 2] = dofs >> 16;
-            color_slot.data[at + 3] = (dofs << 16) >> 16;
+            color_slot.data[at + 2] = (int)(dofs >> 32);
+            color_slot.data[at + 3] = (int)(unsigned int)(dofs & 0xFFFFFFFFll);
             color_after.data[(off_mf + position) * 2] = unit_after.data[(off_mf + unit) * 2];
             color_after.data[(off_mf + position) * 2 + 1] = unit_after.data[(off_mf + unit) * 2 + 1];
         }
@@ -1381,7 +1382,7 @@ LEVEL_PASS
 
 
 _UNIT_RESOURCES = """            const int id = unit;
-            const int dofs = valid ? unit_dofs.data[off_mf + id] : 0;
+            const long long dofs = valid ? unit_dofs.data[off_mf + id] : 0ll;
             const int2 two = valid ? BODIES(dofs) : make_int2(-1, -1);
             const int node_a = two.x, node_b = two.y;
             // Levelled by body pairs, a unit past a warp's first of its pair's units (its place, in its rank) continues its
@@ -1474,15 +1475,18 @@ def build_units_kernel(
     free_words = record_words(True, split)
     if split:
         # A split record (row_metadata.pack_row_record): its first side's coordinate whole in its first word, the
-        # second's and its parent in its last quad; a unit's sides take the packed halves the units hold.
+        # second's and its parent in its last quad; a unit holds its sides whole, a packed record's halves widened.
         row_parent = f"row_record.data[off_meta + (ROW) * FREE_WORDS + {split_word(free_words, 1)}]"
         row_dofs = (
-            f"((row_record.data[off_meta + (ROW) * FREE_WORDS] << 16)"
-            f" | (row_record.data[off_meta + (ROW) * FREE_WORDS + {split_word(free_words, 0)}] & 0xFFFF))"
+            f"((((long long)row_record.data[off_meta + (ROW) * FREE_WORDS]) << 32)"
+            f" | (long long)(unsigned int)row_record.data[off_meta + (ROW) * FREE_WORDS + {split_word(free_words, 0)}])"
         )
     else:
         row_parent = f"({record_parent('PACKED_WORD', mf_rows)})"
-        row_dofs = "row_record.data[off_meta + (ROW) * FREE_WORDS]"
+        row_dofs = (
+            "((((long long)(row_record.data[off_meta + (ROW) * FREE_WORDS] >> 16)) << 32)"
+            " | (long long)(unsigned int)((row_record.data[off_meta + (ROW) * FREE_WORDS] << 16) >> 16))"
+        )
     body = _BUILD_SOURCE
     if torsion:
         body = f"#define TORSION {int(ROW_TORSION)}\n" + body.replace(_UNIT_ROWS, _SPIN_UNIT_ROWS)

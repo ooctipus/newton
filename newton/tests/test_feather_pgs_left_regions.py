@@ -17,6 +17,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import region_sweep
 from newton._src.solvers.feather_pgs.solve_policy import QUIET
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
@@ -277,15 +278,15 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
     def test_split_records_take_the_colored_block(self):
-        # A world past a unit's 16-bit coordinate halves (more than 32,767 coordinates) makes split records and takes
-        # no units: its contacts are regions, and its regions take the colored mapping's block by their levels rather
-        # than one warp. Both mappings sweep the order by its levels (a level's regions share no body), so the
-        # published motion is the warp's to its rounding.
+        # A world past a packed record's coordinates (more than 32,767) makes split records; pinned to take no units,
+        # its contacts are regions, and its regions take the colored mapping's block by their levels rather than one
+        # warp. Both mappings sweep the order by its levels (a level's regions share no body), so the published motion
+        # is the warp's to its rounding.
         model = _columns("cuda:0", columns=24, height=10)
         poses = []
         for region_block in (True, False):
             solver = SolverFeatherPGS(
-                model, pins=SolverFeatherPGS.Pins(region_block=region_block), mf_max_constraints=65_536
+                model, pins=SolverFeatherPGS.Pins(units=False, region_block=region_block), mf_max_constraints=65_536
             )
             self.assertTrue(solver.placement.split_records)
             self.assertIsNotNone(solver.sweep.regions)
@@ -308,9 +309,9 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
     def test_regions_block_builds_the_dense_runs(self):
-        # A world past a unit's 16-bit coordinate halves with trees beside its free bodies (hinged pairs on the ground, a
-        # box on each root): its free bodies' contacts are regions, its trees' contacts dense rows, and the regions'
-        # colored block builds their runs itself (sweep_units.dense_run_build, by the builder's predecessor step,
+        # A world past a packed record's coordinates with trees beside its free bodies (hinged pairs on the ground, a
+        # box on each root), pinned to take no units: its free bodies' contacts are regions, its trees' contacts dense
+        # rows, and the regions' colored block builds their runs itself (sweep_units.dense_run_build, by the builder's predecessor step,
         # sweep_units.latest). Its runs are the line's as the host finds them, and both mappings sweep each tree's rows
         # in their order, so the published motion is the warp's to its rounding.
         model = _columns("cuda:0", columns=24, height=10, pairs=12)
@@ -318,7 +319,7 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
         for region_block in (True, False):
             solver = SolverFeatherPGS(
                 model,
-                pins=SolverFeatherPGS.Pins(region_block=region_block),
+                pins=SolverFeatherPGS.Pins(units=False, region_block=region_block),
                 mf_max_constraints=65_536,
                 dense_max_constraints=1_024,
             )
@@ -373,10 +374,41 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
         np.testing.assert_allclose(poses[0], poses[1], rtol=0.0, atol=1.0e-5)
         self.assertGreater(float(poses[0][:, 2].min()), HALF - 1.0e-3)
 
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
+    def test_a_wide_world_takes_colored_units(self):
+        # A world past a packed record's coordinates takes the colored mapping's units, which hold their sides whole.
+        # Its block keeps its bodies' marks in its stage, or after its velocity change in its line of global memory
+        # where the block cannot hold them (pinned there here): the same turns, so the same bits. Over the device's
+        # blocks (the world's group) the published motion is the block's to its rounding.
+        model = _columns("cuda:0", columns=24, height=10)
+        poses = []
+        for pins in ({"world_group": False}, {"world_group": False, "velocity": "marks"}, {}):
+            solver = SolverFeatherPGS(model, pins=SolverFeatherPGS.Pins(**pins), mf_max_constraints=65_536)
+            self.assertTrue(solver.placement.split_records)
+            self.assertIsNone(solver.sweep.regions)
+            self.assertIsNotNone(solver.sweep.mf_colored_kernel)
+            marks = solver.sweep.colored_sweep.places.marks
+            self.assertEqual(marks is Place.GLOBAL, pins.get("velocity") == "marks")
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            for i in range(40):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+            self.assertGreater(int(solver.sweep.colored_units.host()["unit_count"][0]), 0)
+            poses.append(states[0].body_q.numpy())
+        np.testing.assert_array_equal(poses[0], poses[1])
+        np.testing.assert_allclose(poses[0], poses[2], rtol=0.0, atol=1.0e-5)
+        self.assertGreater(float(poses[0][:, 2].min()), HALF - 1.0e-3)
+
     @unittest.skipUnless(wp.is_cuda_available(), "the colored mapping's block runs on CUDA")
     def test_wide_levels_take_the_world_group(self):
         # A world of more free bodies than the colored block's threads holds levels wider than the block (the ground
-        # level: a region a bottom box); past a unit's 16-bit coordinate halves its contacts are regions. Where the
+        # level: a region a bottom box); pinned to take no units its contacts are regions. Where the
         # block holds the world's velocity change it takes such a level in rounds of its threads; where it cannot (pinned
         # to global memory here, or past the device's block budget) the device's other blocks join its block on those
         # levels. Every mapping sweeps the order by its levels, so the published motion is the warp's to its rounding.
@@ -385,7 +417,7 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
         for region_block, velocity in ((True, None), (True, "global"), (False, None)):
             solver = SolverFeatherPGS(
                 model,
-                pins=SolverFeatherPGS.Pins(region_block=region_block, velocity=velocity),
+                pins=SolverFeatherPGS.Pins(units=False, region_block=region_block, velocity=velocity),
                 mf_max_constraints=65_536,
             )
             self.assertTrue(solver.placement.split_records)
