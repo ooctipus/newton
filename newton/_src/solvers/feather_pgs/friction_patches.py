@@ -519,8 +519,8 @@ def _publish_extent(extent: wp.array[int], end: int, live: int, build: int, carr
 def frame_kept(generation: wp.array[wp.int32], live: int, stream: wp.int64, built_frame: wp.array[wp.int64]) -> int:
     """1 where the contact frame (the stream ``stream`` at ``generation[0]`` with ``live`` contacts) is the one the last
     build recorded (``built_frame``, :func:`_build`): no collision pass wrote the contacts since; else 0. Read before
-    a step's build, it is the step's word "the contact set is the last step's" (:func:`_prepare`, and the row pass's
-    :func:`.placement._bound_topology`)."""
+    a step's build, it is the step's word "the contact set is the last step's", which :func:`_prepare` publishes
+    (:meth:`FrictionPatches.kept_frame`) for the row pass (:func:`.placement._bound_topology`)."""
     kept = int(0)
     if (
         generation[0] != _NO_GENERATION

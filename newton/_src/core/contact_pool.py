@@ -479,9 +479,15 @@ def capturing(device) -> bool:
 
 
 def _capture_owner(device):
-    """Return the Warp graph recording ``device``'s current stream, or ``None`` (eager, or a capture Warp does not own)."""
+    """Return the Warp graph ``device``'s current stream records into, or ``None`` (eager, or a capture Warp does not
+    own): the stream that began the capture or one forked into it (an event recorded during the capture), found by
+    its CUDA capture identity (``gpu_components.graph.current_capture``). Without the package no launch binds, and
+    only the stream that began a capture names its graph."""
     if not device.is_cuda:
         return None
+    components = _virtual_memory()
+    if components is not None:
+        return components[3].current_capture(device=device)
     return getattr(device, "captures", {}).get(wp.get_stream(device))
 
 

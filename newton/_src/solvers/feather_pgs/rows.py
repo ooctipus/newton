@@ -577,8 +577,9 @@ class RowLaws:
     # mimic, link, joint limit, contacts, then the free bodies' rows, and the topology snapshot is glued to that
     # sequence. The stage list (:func:`.step_plan._stages`) runs the families a class holds, in this order:
     # :meth:`begin`, :meth:`write_mimics`, :meth:`write_links`, :meth:`prepare_fused_limits`, :meth:`write_limits`,
-    # :meth:`bound_topology`, :meth:`build_patches`, :meth:`write_contacts`, :meth:`bound_free_body_contacts`,
-    # :meth:`write_free_bodies`; the placement closes the pass (:meth:`.placement.Placement.close_rows`).
+    # :meth:`bound_topology`, :meth:`write_contacts`, :meth:`bound_free_body_contacts`, :meth:`write_free_bodies`; the
+    # placement closes the pass (:meth:`.placement.Placement.close_rows`). The patch build (:meth:`build_patches`) runs
+    # before the pass, beside the tree factor's chain.
     #
     # Dense row-family layout: slots are handed out in the order [mimic][link][joint-limit][contact/friction], so each
     # world's topology rows (mimics, links, limits) are [0, topology_rows) and its contacts and friction
@@ -683,12 +684,14 @@ class RowLaws:
         """Snapshot where each world's topology rows (mimics, links, limits) end and its contacts start
         (``topology_rows``), where the row pass holds the dense rows' order, and decide which worlds keep their
         contacts' rows (the contact set is a collision pass's); the placement clears the dense rows' diagonals in the
-        same launch (:meth:`.placement.Placement.bound_topology`)."""
-        patches, placement = self.friction_patches, solver.placement
+        same launch (:meth:`.placement.Placement.bound_topology`). Whether the contact set is the last step's is the
+        word the patch build published (:meth:`build_patches`, before this); no frame is kept where it did not
+        run."""
+        placement = solver.placement
         holds = _holds_contact_rows(contacts)
-        generation, stream = patches.frame_of(contacts if holds else None)
-        count = contacts.rigid_contact_count if holds else placement.dummy_contact_count
-        placement.bound_topology(count, generation, stream, patches.built_frame)
+        placement.bound_topology(
+            self.friction_patches.kept_frame() if holds else placement.arrays.placeholder(wp.int32)
+        )
 
     def write_contacts(
         self, solver, state_in: State, state_aug: State, contacts: Contacts, dt: float, producer: str
@@ -727,8 +730,6 @@ class RowLaws:
             # Sized for the bound in a capture whose launches bind: every replay runs them at the live
             # count and strides with the captured threads (ContactPool.launch); otherwise for the ready rows.
             rows = pool.launch_rows()
-
-            self._build_friction_patches(solver, state_in, contacts)
 
             # The allocation reads the contacts, the bodies and the row law, and writes the contacts' allocation
             # records, through one struct (contact_input.ContactInput) bound to the frame's records: each contact is
@@ -779,11 +780,11 @@ class RowLaws:
             warps = reserve_warps(solver.forest.world_count, model.device)
             group = reserve_group(solver.forest.world_count, model.device)
             lanes = int(RESERVE_LANES) * warps if model.device.is_cuda else 1
-            # A replay runs a lane group a contact, at most a world's (the contact count, known at the pass's
-            # updater, bounds the worlds the admission lists after it): none on a step without contacts, nor on a
-            # later step of a collision pass where every world keeps its contacts' slots (the placement's
-            # pass_words[1], Placement.bound_topology). The listed worlds' count itself is written after the updater,
-            # so it cannot size the launch.
+            # A replay runs a lane group a contact, at most a world's: the contact count, written by the collision
+            # pass before every updater of the step, bounds the worlds the admission lists after it; none on a step
+            # without contacts, and on a later step of a collision pass where every world keeps its contacts' slots
+            # (Placement.bound_topology) the lane groups find no listed world. The listed worlds' count itself is
+            # written after the updater, so it cannot size the launch.
             pool.launch(
                 reserve_world_rows_kernel(placement.row_groups.colors.shape[0] > 0, warps),
                 solver.forest.world_count * lanes * group,
@@ -813,7 +814,7 @@ class RowLaws:
                     units,
                     placement.contact_rows_kept,
                 ],
-                extent=placement.pass_words[1:2],
+                extent=count,
                 scale=lanes * group,
                 clamp=True,
                 block_dim=lanes if warps > 1 else RESERVE_BLOCK,
@@ -1032,9 +1033,11 @@ class RowLaws:
                 clamp=True,
             )
 
-    def _build_friction_patches(self, solver, state_in, contacts):
-        """Construct the shared contact law independently of the dynamics owner."""
-        if contacts is not None:
+    def build_patches(self, solver, state_in: State, contacts: Contacts | None) -> None:
+        """Build the step's friction regions (:meth:`.friction_patches.FrictionPatches.build`) where its contacts hold
+        rows. They read the input poses, the contacts and their own last frame only, and publish whether the contact
+        set is the last step's (:meth:`bound_topology`), so the step builds them beside the tree factor's chain."""
+        if _holds_contact_rows(contacts):
             self.friction_patches.build(
                 solver.model,
                 state_in,

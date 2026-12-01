@@ -1746,8 +1746,8 @@ def reserve_world_rows_kernel(grouped: bool, warps: int = 1):
 
         Each listed world records the rows its contacts added by class (``contact_rows_kept``; -1 in the dense class where
         a row was rejected), which a later step of the collision pass that keeps the world's slots adds instead
-        (:func:`.placement._bound_topology`): only the worlds that do not keep them are listed, and a step where none
-        reserves launches none (its extent is zero).
+        (:func:`.placement._bound_topology`): only the worlds that do not keep them are listed, and on a step where none
+        reserves the lane groups find no listed world.
         """
         lanes = lane_stride(RESERVE_LANES)
         lane = lane_index(RESERVE_LANES)

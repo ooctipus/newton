@@ -1559,7 +1559,7 @@ def allocate_contacts(operands, device) -> None:
         "contact_worlds": wp.zeros(worlds, dtype=wp.int32, device=device),
         "contact_worlds_listed": wp.zeros(2, dtype=wp.int32, device=device),
         # A collision pass's first step: every world reserves.
-        "pass_words": wp.zeros(2, dtype=wp.int32, device=device),
+        "pass_words": wp.zeros(1, dtype=wp.int32, device=device),
         "world_held": wp.zeros(worlds, dtype=wp.int32, device=device),
         "contact_rows_kept": wp.zeros((2, worlds), dtype=wp.int32, device=device),
     }

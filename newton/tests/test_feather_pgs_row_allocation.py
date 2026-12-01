@@ -432,6 +432,83 @@ class TestFeatherPGSRowIslands(unittest.TestCase):
         self._check(wp.get_device("cuda:0"), worlds=1024)
 
 
+class _TripodPass:
+    """The tripods of :func:`_step_tripods` whose joint limits take rows only near the limit, stepped a collision pass
+    of ``substeps`` solver steps at a time: the first step's frame is the pass's, the later ones keep it, and a limit
+    row that leaves on a later step makes its world reserve its contacts' rows anew on a kept frame."""
+
+    def __init__(self, device, substeps: int = 4):
+        self.model = _build_model(free_count=2, robot_count=2, device=device)
+        self.solver = SolverFeatherPGS(
+            self.model,
+            pins=SolverFeatherPGS.Pins(storage="dense"),
+            **{**_ROUTE_OPTIONS, "joint_limit_activation_gap": 0.02},
+        )
+        self.pipeline = newton.CollisionPipeline(
+            self.model, broad_phase="nxn", reduce_contacts=False, contact_matching="latest", growable_contacts=True
+        )
+        self.contacts = self.pipeline.contacts()
+        self.states = [self.model.state(), self.model.state()]
+        newton.eval_fk(self.model, self.states[0].joint_q, self.states[0].joint_qd, self.states[0])
+        self.control = self.model.control()
+        self.substeps = substeps
+        self.reserved_on_kept_frames = 0
+
+    def step_pass(self, watch: bool = False):
+        """One collision pass; ``watch`` counts its later steps where a world reserves anew (outside capture only)."""
+        self.pipeline.collide(self.states[0], self.contacts)
+        for _ in range(self.substeps):
+            self.states[0].clear_forces()
+            self.solver.step(self.states[0], self.states[1], self.control, self.contacts, 1.0 / 240.0)
+            self.states.reverse()
+            if watch and self.solver.placement.pass_words.numpy()[0]:
+                self.reserved_on_kept_frames += int((self.solver.placement.world_held.numpy() == 0).sum())
+
+    def state(self) -> dict:
+        return {
+            name: getattr(self.states[0], name).numpy().copy() for name in ("body_q", "body_qd", "joint_q", "joint_qd")
+        }
+
+
+class TestFeatherPGSCapturedPass(unittest.TestCase):
+    """The step builds the friction patches beside the tree factor's chain, and a captured collision pass replays bit
+    for bit as the same pass stepped eagerly."""
+
+    def test_the_patch_build_runs_beside_the_tree_chain(self):
+        """The patch build forks right after FK/ID, beside the chain's refreshes, walk and predictor, and joins right
+        before the row pass's bound, which reads the pass word the build publishes."""
+        order = [stage.name for stage in _TripodPass("cpu").solver._plan.stages]
+        self.assertEqual(order[order.index("fk_id") + 1], "build_patches")
+        self.assertEqual(order[order.index("bound_topology") - 1], "join_patches")
+        for stage in ("refresh", "predict", "begin_rows", "write_limits"):
+            self.assertLess(order.index("build_patches"), order.index(stage), stage)
+            self.assertLess(order.index(stage), order.index("join_patches"), stage)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "graph capture needs CUDA")
+    def test_a_captured_pass_replays_as_eager_steps(self):
+        """Capture one collision pass of four steps and replay it: every replay's bodies and joints equal the same pass
+        stepped eagerly, bit for bit. The patch build's contact launches bind on its own stream (nothing is captured
+        unbound), and a joint limit that leaves mid-pass makes worlds reserve on a kept frame, where the reservation
+        runs at the contact count."""
+        device = wp.get_device("cuda:0")
+        graph, eager = _TripodPass(device), _TripodPass(device)
+        for twin in (graph, eager):
+            twin.step_pass()
+        with wp.ScopedCapture(device=device) as capture:
+            graph.step_pass()
+        pool = graph.solver.laws.friction_patches.pool
+        self.assertEqual(len(pool._unbound_captures), 0, "every contact launch bound")
+        for replay in range(6):
+            wp.capture_launch(capture.graph)
+            eager.step_pass(watch=True)
+            expected, actual = eager.state(), graph.state()
+            for name, values in expected.items():
+                np.testing.assert_array_equal(actual[name], values, err_msg=f"replay {replay} {name}")
+        self.assertGreater(eager.reserved_on_kept_frames, 0, "a limit row must leave on a kept frame")
+        self.assertFalse(pool.launch_failed(), pool.launch_status())
+        self.assertGreater(int(graph.contacts.rigid_contact_count.numpy()[0]), 0, "the tripods must touch")
+
+
 class TestFeatherPGSRowAllocationCPU(unittest.TestCase):
     def test_overflowing_allocation_launches_and_bounds_rows_cpu(self):
         """Launch the overflowing allocation on CPU, so its operand list is checked without a GPU.

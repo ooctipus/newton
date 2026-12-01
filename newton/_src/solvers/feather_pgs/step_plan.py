@@ -382,6 +382,18 @@ class Step:
     def beside(self, beside: Beside, owner, name: str, *arguments) -> None:
         beside.start(partial(getattr(owner, name), *arguments))
 
+    def beside_contacts(self, beside: Beside, owner, name: str, *arguments) -> None:
+        """:meth:`beside` for work that reads the collision pass's contacts: its stream waits on the pass's event where
+        one is pending; the step's stream still waits on it before its own first read (:meth:`wait_for_collision`)."""
+        event = self.event
+
+        def work():
+            if event is not None:
+                wp.get_stream(beside.device).wait_event(event)
+            getattr(owner, name)(*arguments)
+
+        beside.start(work)
+
     def ranged(self, name: str, stages: tuple[Stage, ...]) -> None:
         """``stages`` inside the NVTX range ``name`` (``Diagnostics.nvtx``)."""
         with wp.ScopedTimer(name, print=False, use_nvtx=True, synchronize=False):
@@ -496,6 +508,10 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     walk = (laws, "write_walked", solver, STATE_IN, CONTACTS, DT)
     join = ((topology, "join"),) if topology is not None else ()
     rest_part = WRITE_ROWS if topology is None else WRITE_REST
+    # The friction patches' build reads the input poses, the contacts and its own last frame, and the tree factor's
+    # chain none of what it writes: it runs beside the chain from FK/ID on, joined before the row pass's bound, which
+    # reads the pass word it publishes (rows.RowLaws.bound_topology). Its contact launches bind on its stream.
+    patch_build = Beside(device)
     # The free bodies' bases read only the factor and the predictor, so they run beside the contact pass from the
     # predictor on, joined before the regions' listing.
     regions = sweep.regions is not None
@@ -539,6 +555,12 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s1, "drives_on_stream", forked, (STEP, "beside", overlap, *drive)),
         (s1, "drives", drives and overlap is None, drive),
         (s1, "fk_id", True, (factor, "fk_id", STATE_IN, STATE_OUT, DT)),
+        (
+            s1,
+            "build_patches",
+            True,
+            (STEP, "beside_contacts", patch_build, laws, "build_patches", solver, STATE_IN, CONTACTS),
+        ),
         (s1, "join_drives", forked, (overlap, "join")),
         (s1, "turn_forces", turning, (STEP, "beside", factor.turn_beside, factor, "turn_forces", STATE_IN, DT)),
         (s1, "refresh", True, (factor, "refresh", DT)),
@@ -560,6 +582,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s4, "write_links", laws.link_count > 0 and holds, (laws, "write_links", solver, STATE_IN)),
         (s4, "prepare_fused_limits", spec.classes.fused_sizes, (laws, "prepare_fused_limits", solver, STATE_IN, DT)),
         (s4, "write_limits", limit_sizes, (laws, "write_limits", solver, STATE_IN, DT, limit_sizes)),
+        (s4, "join_patches", True, (patch_build, "join")),
         (s4, "bound_topology", True, (laws, "bound_topology", solver, CONTACTS)),
         (s4, "write_topology_rows", topology is not None, (STEP, "beside", topology, *walk, WRITE_TOPOLOGY)),
         (s4, "write_contacts", True, (laws, "write_contacts", solver, STATE_IN, factor, CONTACTS, DT, route.producer)),

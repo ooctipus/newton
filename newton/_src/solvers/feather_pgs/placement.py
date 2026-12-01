@@ -34,7 +34,6 @@ from .device_preludes import reserved_count
 from .factor.walk import walk_tables
 from .field_group import Field, FieldGroup, SolverArrays, fields_of
 from .forest_plan import RowLaw
-from .friction_patches import frame_kept
 from .route_table import first_failed
 from .row_laws import LINK_ROWS
 from .row_metadata import RECORD_WORDS, SPLIT_WORDS, record_layout, record_words, split_records
@@ -113,13 +112,12 @@ in ``contact_worlds``, counted in ``contact_worlds_listed[0]``), from which thei
 CONTACT_PASS = FieldGroup(
     Field("contact_rows_kept", wp.int32, (ROW_CLASSES, "world"), owner="placement"),
     Field("world_held", wp.int32, ("world",), owner="placement"),
-    Field("pass_words", wp.int32, (2,), owner="placement"),
+    Field("pass_words", wp.int32, (1,), owner="placement"),
 )
 """The contact set's work once a collision pass (:func:`_bound_topology`): each world's contact rows by class that its
 last reservation added (``contact_rows_kept``; -1 in the dense class where it rejected a row), whether the step keeps
-the world's contact rows (``world_held``), and two words: whether the step's contact frame is the last step's
-(``pass_words[0]``: no collision pass since) and the reservation's launch extent (``pass_words[1]``: the contact count
-where a world reserves, else zero, which skips the bound launch)."""
+the world's contact rows (``world_held``), and whether the step's contact frame is the last step's (``pass_words[0]``:
+no collision pass since)."""
 
 ROW_WATERMARKS = FieldGroup(
     *(
@@ -233,10 +231,7 @@ def _accumulate_row_capacity_telemetry(
 def _bound_topology(
     slot_counter: wp.array2d[int],
     cleared: int,
-    count: wp.array[wp.int32],
-    generation: wp.array[wp.int32],
-    stream: wp.int64,
-    built_frame: wp.array[wp.int64],
+    kept_frame: wp.array[int],
     home: wp.array[int],
     # outputs
     topology_rows: wp.array[int],
@@ -256,10 +251,10 @@ def _bound_topology(
     contiguous row range. The raw counter is stored; consumers clamp against the per-world constraint count.
 
     The contact set changes only at a collision pass, so its admission, the rows' reservation and their units are a
-    pass's (:data:`CONTACT_PASS`): where the frame is the last step's (:func:`.friction_patches.frame_kept`, read
-    before this step's patch build), a world whose topology rows end where they ended last step and whose last
-    reservation fit keeps its contacts' slots, and its counters advance by the rows that reservation added. Any other
-    world reserves (``reserve_world_rows``), which the reservation's extent follows.
+    pass's (:data:`CONTACT_PASS`): where the frame is the last step's (``kept_frame``, the word this step's patch build
+    published, :func:`.friction_patches.frame_kept`), a world whose topology rows end where they ended last step and
+    whose last reservation fit keeps its contacts' slots, and its counters advance by the rows that reservation added.
+    Any other world reserves (``reserve_world_rows``).
 
     One linear launch of ``worlds * max(cleared, 1)`` threads: thread ``t`` below the worlds decides world ``t`` (whole
     warps of worlds), and every thread clears row ``t % cleared`` of world ``t // cleared``'s home line. On a new frame
@@ -270,8 +265,7 @@ def _bound_topology(
     worlds = topology_rows.shape[0]
     if t < worlds:
         world = t
-        live = wp.max(count[0], 0)
-        kept = frame_kept(generation, live, stream, built_frame)
+        kept = kept_frame[0]
         dense = slot_counter[0, world]
         held = int(0)
         if kept != 0 and topology_rows[world] == dense and contact_rows_kept[0, world] >= 0:
@@ -292,14 +286,11 @@ def _bound_topology(
         # A new frame: every world reserves, so the arena's runs start over.
         if kept == 0:
             world_run[world] = wp.vec2i(-1, 0)
-        # The words, once: on a new frame every world reserves; on a kept frame only a world that does not keep its
-        # slots (rare) stores the extent.
+        # The word and the arena, once.
         if world == 0:
             pass_words[0] = kept
             if kept == 0:
                 arena_cursor[0] = 0
-        if (kept == 0 and world == 0) or (kept != 0 and held == 0):
-            pass_words[1] = live
     if cleared > 0:
         if t < worlds * cleared:
             diag[home[t // cleared], t % cleared] = 0.0
@@ -394,7 +385,6 @@ def _clear_dense_row_state(
     dropped: wp.array2d[int],
     home: wp.array[int],
     acts: wp.array[int],
-    pass_words: wp.array[int],
     first: wp.array[int],
 ):
     """Clear each row class's allocation state and row-loss counters (by class and world), the free bodies' row count
@@ -411,9 +401,6 @@ def _clear_dense_row_state(
     count[1, world] = 0
     if acts.shape[0] > 0:
         acts[world] = 0
-    if world == 0:
-        # No world reserves until _bound_topology finds one.
-        pass_words[1] = 0
 
 
 @wp.func
@@ -1157,7 +1144,7 @@ class Placement:
                 self.row_dropped_all,
                 self.home_first,
             ],
-            outputs=[self.world_acts, self.pass_words, self.dense_first],
+            outputs=[self.world_acts, self.dense_first],
             device=self.model.device,
         )
 
@@ -1563,20 +1550,20 @@ class Placement:
         """The one writer's unit sources (:mod:`.walk_rows`): an int per row, by world line and row."""
         self.unit_source = self.line_array("unit_source", wp.int32, rows=self.dense_max_constraints, fill=0)
 
-    def bound_topology(self, count, generation, stream: int, built_frame) -> None:
+    def bound_topology(self, kept_frame) -> None:
         """Snapshot where each world's topology rows end (:meth:`.rows.RowLaws.bound_topology`) and, where the packed
         rows hold the response (:attr:`clears_diagonals`), zero the dense rows' diagonals for the one writer's
         ``|Z|^2 + cfm``, in one launch (:func:`_bound_topology`). The sparse diagonal's and native sparse factors'
         writers store theirs with its CFM. The free bodies' rows, from ``body_base``, keep theirs: their writers stored
         them in the row pass (:mod:`.walk_rows`). No producer between the topology rows and the one writer reads or
         writes the dense rows' diagonals. The same launch decides which worlds keep their contacts' rows this step
-        (``count``, ``generation``, ``stream`` and ``built_frame`` name the step's contact frame and the last build's,
-        :func:`.friction_patches.frame_kept`)."""
+        (``kept_frame``: the word whether the step's contact frame is the last step's,
+        :meth:`.friction_patches.FrictionPatches.kept_frame`)."""
         cleared = min(int(self.dense_max_constraints), int(self.line_rows)) if self.clears_diagonals else 0
         wp.launch(
             _bound_topology,
             dim=self.forest.world_count * max(cleared, 1),
-            inputs=[self.row_slot_counter, cleared, count, generation, stream, built_frame, self.home_first],
+            inputs=[self.row_slot_counter, cleared, kept_frame, self.home_first],
             outputs=[
                 self.topology_rows,
                 self.diag,

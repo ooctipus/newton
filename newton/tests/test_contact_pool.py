@@ -28,6 +28,7 @@ from newton._src.core.contact_pool import (
     model_contact_pool,
     sized_rows,
 )
+from newton._src.core.execution import Beside
 from newton._src.geometry.broad_phase_common import (
     FORECAST_FLOATS,
     FORECAST_REDUCED,
@@ -1548,6 +1549,43 @@ def test_conditional_bodies_record_their_own_updaters(test, device):
     del pool_rows
 
 
+def test_a_stream_forked_into_a_capture_binds_its_launches(test, device):
+    """A launch on a stream forked into a capture (an event recorded during it) binds into that capture: the updater
+    recorded there binds it, a launch on the capture's own stream after the join binds to the same updater, and each
+    replay runs both at the device count. Without the binding the capture would size them by today's rows.
+    """
+    pool = ContactPool(device=device, rows=1024)
+    target = type("Target", (), {})()
+    fields = tuple(ContactField(name, wp.int32, -1) for name in ("beside", "after"))
+    pool_rows = pool.rows(fields, on_rows=lambda rows: rows.publish(target))
+    if not pool.bindable:
+        test.skipTest("contact launches bind with gpu_components' graph bridge only")
+    count = wp.full(1, 100, dtype=wp.int32, device=device)
+    wp.launch(_write_counted_rows, 1, inputs=[count, 0, target.beside], device=device)
+    beside = Beside(device)
+
+    def work():
+        pool.begin_updates()
+        pool.launch(_write_counted_rows, pool.launch_rows(), inputs=[count, 1, target.beside], extent=count)
+
+    with wp.ScopedCapture(device=device) as capture:
+        beside.start(work)
+        beside.join()
+        pool.launch(_write_counted_rows, pool.launch_rows(), inputs=[count, 2, target.after], extent=count)
+    test.assertEqual(len(pool._unbound_captures), 0, "every launch bound")
+    for size in (100, 7, 0, 1000):
+        count.fill_(size)
+        for name in ("beside", "after"):
+            getattr(target, name).fill_(-1)
+        wp.capture_launch(capture.graph)
+        for name, value in (("beside", 1), ("after", 2)):
+            values = getattr(target, name).numpy()
+            np.testing.assert_array_equal(values[:size], value + np.arange(size, dtype=np.int32), f"{name} {size}")
+            test.assertTrue(np.all(values[size:] == -1), f"{name} {size}")
+    test.assertFalse(pool.launch_failed(), pool.launch_status())
+    del pool_rows
+
+
 def test_failed_closed_launches_are_capacity_failures(test, device):
     """A launch whose binding fails after its capture emitted it leaves a graph that skips its updater's launches.
 
@@ -2006,6 +2044,7 @@ for name, function in (
     ("test_trim_releases_pages_while_a_bound_graph_replays", test_trim_releases_pages_while_a_bound_graph_replays),
     ("test_trim_waits_for_a_replay_on_another_stream", test_trim_waits_for_a_replay_on_another_stream),
     ("test_conditional_bodies_record_their_own_updaters", test_conditional_bodies_record_their_own_updaters),
+    ("test_a_stream_forked_into_a_capture_binds_its_launches", test_a_stream_forked_into_a_capture_binds_its_launches),
     ("test_failed_closed_launches_are_capacity_failures", test_failed_closed_launches_are_capacity_failures),
     ("test_trim_and_growth_follow_a_feather_pgs_graph", test_trim_and_growth_follow_a_feather_pgs_graph),
     ("test_bound_graph_follows_growth_without_recapture", test_bound_graph_follows_growth_without_recapture),
