@@ -645,6 +645,12 @@ class Sweep:
                         # The units' bodies' velocity words (the grouped form's tree counts' array).
                         self.tree_runs = self._tree_runs()
                         colored_declared = dataclasses.replace(colored_declared, group_beside=True)
+                        # Its dense rows' runs where a capable world holds a tree that is not a free body.
+                        forest = self.forest
+                        trees = forest.articulation_world[
+                            (forest.is_free_rigid_host == 0) & (forest.response_dof_count > 0)
+                        ]
+                        grouped = dataclasses.replace(grouped, trees=bool(np.isin(trees, capable).any()))
                         group_sweep = self._staged(grouped, capable.size)
                 # The general sweep's lines where they hold the colored forms', else the colored forms'.
                 lines = self._velocity_lines(group_sweep or colored_declared)

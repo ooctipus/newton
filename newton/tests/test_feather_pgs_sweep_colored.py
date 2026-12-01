@@ -613,6 +613,34 @@ class TestColoredSweep(unittest.TestCase):
         for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
             np.testing.assert_array_equal(grouped, alone, err_msg=name)
 
+    def test_boxes_on_trees_take_the_world_group(self):
+        """Where a free box holds a tree's dense rows and a unit (a second box stacked on each hinged pair's box), the
+        group form's warps take their dense rows' runs and then their units in one sweep, a box's first unit waiting
+        for the latest run on the box: every coordinate takes its dense rows' updates, then its units', in row order,
+        so the published motion is the world's block alone's (its runs, then its units), bit for bit."""
+        model = _hinged_pairs(self.device, pairs=150, stacked=True)
+        runs = []
+        for world_group in (True, False):
+            pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
+            solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, dense_max_constraints=4_096)
+            self.assertEqual(solver.sweep.world_blocks > 1, world_group)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            for i in range(30):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+            form = int(solver.sweep.colored_units.island_first.numpy()[0, -1])
+            self.assertEqual(form != 0, world_group, "the world takes the group where it is built")
+            runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
+        for name, grouped, alone in zip(("body_q", "body_qd"), *runs, strict=True):
+            np.testing.assert_array_equal(grouped, alone, err_msg=name)
+        self.assertTrue(np.isfinite(runs[0][0]).all())
+
     def test_body_pairs_take_the_world_group(self):
         """A world of more free bodies than the colored block's threads whose bodies touch the ground at several
         contacts each (a box's four corners: a body pair's run of four units, consecutive in row order) is levelled by
@@ -809,15 +837,19 @@ def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05):
     builder.add_shape_box(body, hx=half, hy=half, hz=half)
 
 
-def _hinged_pairs(device, pairs: int, spheres: int = 0):
+def _hinged_pairs(device, pairs: int, spheres: int = 0, stacked: bool = False):
     """One world of ``pairs`` hinged box pairs (:func:`add_hinged_pair`) lying on the ground apart and, between pairs,
-    a free box or ``spheres`` free spheres far from every other body (a contact each)."""
+    a free box or ``spheres`` free spheres far from every other body (a contact each). ``stacked``: a second free box
+    on each pair's free box, whose contact with it is a unit of a body that also holds the tree's dense rows."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     half = 0.05
     for k in range(pairs):
         x = 0.5 * k
         add_hinged_pair(builder, x, half=half)
+        if stacked:
+            body = builder.add_body(xform=wp.transform((x, 0.0, 5.0 * half + 0.002), wp.quat_identity()))
+            builder.add_shape_box(body, hx=half, hy=half, hz=half)
         if not spheres:
             body = builder.add_body(xform=wp.transform((x + 0.25, 0.0, half), wp.quat_identity()))
             builder.add_shape_box(body, hx=half, hy=half, hz=half)

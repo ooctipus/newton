@@ -596,8 +596,9 @@ def _colored_units(
     device's. The blocks meet at the
     sweep's end with their exit votes, which the world's block takes. Every warp still takes its places in order, so
     the earliest unit not yet run always runs: the group's blocks are resident together (the group is sized to the
-    device's resident blocks). The world's dense rows go first, by their runs (``dense_share``, :func:`dense_run_share`):
-    posted to the group the same way where they take it, else on the world's block alone."""
+    device's resident blocks). The world's dense rows go first in row order, by their runs (``dense_share``,
+    :func:`dense_run_share`): each warp takes its runs, then its units' rounds, the sweep opened once, and a body's
+    first unit of the sweep waits for the latest run on the body, so a sweep takes the longest chain through both."""
     unit_rows = WorldRows(
         M_MF,
         Place.STREAMED,
@@ -869,6 +870,7 @@ unit_record = {record(place)};
         def poll_at(scope: str) -> str:
             return f"""{velocity_words("ld", range(5, 6), scope)}
 ready = (after.x < 0 || (int)(words_a[5] >> 32) == turn + after.x) && (after.y < 0 || (int)(words_b[5] >> 32) == turn + after.y);
+{"ready = ready && DENSE_RAN(dof_a, after.x) && DENSE_RAN(dof_b, after.y);" if dense_share else ""}
 if (ready) {{
     {fence(scope)}
 {indent(velocity_words("ld", range(5), scope), "    ")}
@@ -885,9 +887,30 @@ if (ready) {{
     }}
 }}"""
 
+        # A body's first unit of the sweep (no earlier unit on it: ``after`` < 0) reads its velocity line, which the
+        # dense rows' runs on the body write before it in row order: it waits for the body's latest run (the runs'
+        # head, ``run_last``, a side's latest run by its first coordinate) to carry the sweep's mark. An entry whose
+        # run's sides do not hold the body is an earlier launch's: the body has no run. Without dense rows, no wait.
+        side = f"row_sides.data[line * {line_size('row_sides')} + RUN(r, 0)]"
+        dense_ran = (
+            dense_share
+            and f"""const auto DENSE_RAN = [&](const int dof, const int earlier) -> bool {{
+    if (earlier >= 0 || dof < 0 || m_dense == 0) return true;
+    const int r = run_last[dof] - 1;
+    if (r < 0 || r >= run_line[0]) return true;
+    const wp::vec2i two = {side};
+    if ((two[0] < 0 || articulation_world_dof_offset.data[two[0]] != dof)
+        && (two[1] < 0 || articulation_world_dof_offset.data[two[1]] != dof))
+        return true;
+    int seen;
+    {acquire_count("&RUN(r, 3)", into="seen")}
+    return seen > sweep_at;
+}};"""
+        )
         poll = f"""// Its bodies' sixth words, then (each carrying its predecessor's color) the other five, all in flight at once,
 // then each checked.
 {word_load}
+{dense_ran}
 unsigned long long words_a[6], words_b[6];
 {scoped(poll_at)}"""
 
@@ -1058,24 +1081,19 @@ candidate = !idle;"""
     return f"""{ring_sum}
             const int colors = color_count.data[world];
             const int units_end = color_offset.data[off_color + colors];
-            // The sweep's parts: its dense rows' runs, then its units. The world's block opens a part to the others
-            // (posted) where they take it; they take each, or the world's end.
-            for (int part = 0; ; ++part) {{
-            int sweep_at = {ITERATION}, kind = part;
-            bool posted = true;
+            // The sweep: the world's block opens it to the others, which take it, or the world's end. Each warp takes
+            // its dense rows' runs, then its units' rounds: a unit waits for the runs on its bodies (DENSE_RAN), so
+            // every coordinate takes its dense rows' updates, then its units', in row order.
+            for (bool opened = false; ; opened = true) {{
+            int sweep_at = {ITERATION};
             if (rank == 0) {{
-                if (part == 2) break;
-                if (part == 0 && m_dense == 0) continue;
-                posted = part == 1 || run_line[1] != 0;
-                if (posted) {{
-                    ++wide_gen;
-                    if (tid == 0) {{
-                        volatile int* const job = wide_job;
-                        job[1] = sweep_at;
-                        job[2] = kind;
-                        __threadfence();
-                        atomicExch(wide_job, wide_gen);
-                    }}
+                if (opened) break;
+                ++wide_gen;
+                if (tid == 0) {{
+                    volatile int* const job = wide_job;
+                    job[1] = sweep_at;
+                    __threadfence();
+                    atomicExch(wide_job, wide_gen);
                 }}
             }} else {{
                 ++wide_gen;
@@ -1088,20 +1106,18 @@ candidate = !idle;"""
                 const volatile int* const job = wide_job;
                 if (job[3] != 0) break;
                 sweep_at = job[1];
-                kind = job[2];
             }}
-            if (kind == 0) {{
-{dense_share}
-            }} else {{
+{f"            if (m_dense > 0) {{{chr(10)}{dense_share}{chr(10)}            }}" if dense_share else ""}
+            {{
             const int turn = sweep_at * colors;
 {rounds}
             }}
             // The blocks meet: the others count in with their votes; the world's block waits for them and takes the
-            // votes, then goes on to its next part, all its threads after the meet (the next part reads what the
-            // others wrote: the units the dense rows' velocity).
+            // votes, then closes the sweep, all its threads after the meet (the next sweep reads what the others
+            // wrote).
             if (rank == 0) {{
                 __syncthreads();
-                if (posted && tid == 0) {{
+                if (tid == 0) {{
                     volatile int* const job = wide_job;
                     while (job[4] < wide_gen * (group - 1)) {{ }}
                     __threadfence();
@@ -2813,7 +2829,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         )
         # The unit builder builds a world's runs with its units and its form (the block or its group); the regions'
         # block builds its own. Over a group of blocks with its units (whose dense operands live in global memory)
-        # the runs are a part of the group's sweep (_colored_units); elsewhere the world's block takes them.
+        # each warp of the group takes its runs, then its units, in the group's sweep (_colored_units); elsewhere the
+        # world's block takes them before its units.
         spread = sweep.world_blocks and not sweep.regions
         runs_build = sweep_units.dense_run_line()
         if sweep.regions:
@@ -2823,7 +2840,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         share = dense_run_share(run_visit, " " * 12, group=spread)
         if spread:
             dense_sweep = ""
-            free_phase = colored_phase(dense_share=share)
+            free_phase = colored_phase(dense_share=share if sweep.trees else "")
         else:
             guard = "rank == 0 && " if sweep.world_blocks else ""
             dense_sweep = (
@@ -3009,6 +3026,10 @@ class GeneralSweep(SweepConfig):
     """The group form's rounds (``world_blocks``): a run's lanes pass together the units that change nothing at its
     velocity before the chain steps the rest, the same steps in the same order. A form of its own beside the group
     form, compiled from the same text, which a world takes where :func:`.sweep_units.takes_rounds` gives it."""
+    trees: bool = True
+    """The colored worlds can hold dense rows (a plan fact of the forest: a capable world holds a tree that is not a
+    free body): the units' group form takes each sweep's dense rows' runs with its units, which wait for them. A model
+    without compiles the units alone."""
     group_beside: bool = False
     """The colored units' block beside their group form (``world_blocks``): each takes the colored worlds
     :func:`.sweep_units.takes_group` gives it at the pass, the other returns."""
@@ -3160,6 +3181,7 @@ class GeneralSweep(SweepConfig):
             + ("_split" if self.split else "")
             + ("_group" if self.world_blocks else "")
             + ("_beside" if self.group_beside else "")
+            + ("" if self.trees else "_bodies")
             + ("_rounds" if self.rounds else "")
             + "_walk"
             + self.solve_policy.suffix
