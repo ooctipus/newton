@@ -87,6 +87,52 @@ patch's anchor carries a friction pair), so a world's records reach as many slot
 
 __all__ = ["Sweep"]
 
+GROUP_THREADS = 256
+"""Threads of a block of a group form's start and way back (:func:`group_velocity`)."""
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def group_velocity(
+    back: int,
+    general_world_count: wp.array[int],
+    general_worlds: wp.array[int],
+    island_first: wp.array2d[wp.int32],
+    forms: int,
+    turns: int,
+    dofs: int,
+    world_dof_indices: wp.array2d[int],
+    sweep_velocity: wp.array2d[float],
+    tree_runs: wp.array2d[int],
+    du: wp.array[float],
+):
+    """A group form's start (``back`` 0) or way back (1) over its bucket's worlds, a coordinate of a world a thread
+    (launch tiled over the bucket's capacity times ``dofs``): the start clears each world's velocity change and, by
+    ``turns``, its turns (1: a tree's count a coordinate, the grouped form's; 2: a body's 64-bit velocity word a
+    coordinate, no unit ran, the colored units'); the way back adds the change into the walk's ``du``. With ``forms``
+    (the colored units' three forms over one bucket) a world whose form at the pass is its block
+    (:func:`.sweep_units.group_word`) is the block's, which clears and adds its own. Each coordinate takes the step the
+    world's block took in the kernel, so the result is the same bits."""
+    item, t = wp.tid()
+    i = item * wp.block_dim() + t
+    k = i // dofs
+    if k >= general_world_count[0]:
+        return
+    world = general_worlds[k]
+    if forms != 0 and island_first[world, island_first.shape[1] - 1] == 0:
+        return
+    d = i - k * dofs
+    if back != 0:
+        dof = world_dof_indices[world, d]
+        if dof >= 0:
+            du[dof] += sweep_velocity[world, d]
+        return
+    sweep_velocity[world, d] = 0.0
+    if turns == 1:
+        tree_runs[world, d] = 0
+    elif turns == 2:
+        tree_runs[world, 2 * d] = 0
+        tree_runs[world, 2 * d + 1] = -1
+
 
 @dataclasses.dataclass(frozen=True)
 class SweepLaunch:
@@ -812,21 +858,25 @@ class Sweep:
                         (self.colored_group_sweep, self.mf_colored_group_kernel, self.world_blocks),
                         (self.colored_rounds_sweep, self.mf_colored_rounds_kernel, self.world_blocks),
                     )
+                launches = ()
                 for config, kernel, ranks in forms:
-                    mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
+                    launches += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
+                group = self.colored_group_sweep or self.colored_sweep
+                mapped += self._group_passes(group, self.claim_colored, slots, launches)
             if grouped_sweep is not None:
                 if "grouped" in self.block_records:
                     config, kernel, ranks = self.block_records["grouped"]
                     mapped += self._claim_launch(
                         config, kernel, int(grouped_worlds.size), self.claim_grouped, ranks=ranks
                     )
-                mapped += self._claim_launch(
+                launches = self._claim_launch(
                     self.grouped_sweep,
                     self.mf_grouped_kernel,
                     int(grouped_worlds.size),
                     self.claim_grouped,
                     ranks=self.grouped_blocks,
                 )
+                mapped += self._group_passes(self.grouped_sweep, self.claim_grouped, int(grouped_worlds.size), launches)
             # In line, the tiers and then the general sweep; on the claims' streams (open_streams) the first tier in
             # line and the general sweep and the other tiers beside it.
             self.launches = (*self.tiers, *mapped)
@@ -1269,6 +1319,40 @@ class Sweep:
             )
             for head, stage in ((places.free_slots, first), (places.wide_slots, 0))
         )
+
+    def _group_passes(
+        self, config: SweepConfig, bucket: int, items: int, launches: tuple[SweepLaunch, ...]
+    ) -> tuple[SweepLaunch, ...]:
+        """``launches`` of a form over ``bucket``'s worlds (at most ``items``), between their start and their way back
+        where the form takes a world's group of blocks (``config.world_blocks``): passes over the device's threads, a
+        coordinate a thread (:func:`group_velocity`), so no block of the group waits for one block's clearing or its
+        adding back."""
+        if not config.world_blocks:
+            return launches
+        forms = int(config.colored and not config.regions)
+        turns = 1 if config.grouped else 2 if forms else 0
+        dofs = int(self.forest.max_world_dofs)
+        none = wp.zeros((1, 1), dtype=int, device=self.model.device)
+
+        def named(back: int) -> dict:
+            count, worlds = self.claims.bucket(bucket)
+            return {
+                "back": back,
+                "general_world_count": count,
+                "general_worlds": worlds,
+                "island_first": self.colored_units.island_first if forms else none,
+                "forms": forms,
+                "turns": turns,
+                "dofs": dofs,
+                "tree_runs": self.tree_runs if turns else none,
+                "du": self.factor.walk_view().du,
+            }
+
+        grid = max(-(-items * dofs // GROUP_THREADS), 1)
+        start, back = (
+            SweepLaunch(config, group_velocity, grid, GROUP_THREADS, functools.partial(named, b)) for b in (0, 1)
+        )
+        return (start, *launches, back)
 
     def _walk(self) -> dict:
         """The walk's view, where the sweeps leave by the walk and find a free body's tree in it."""

@@ -109,6 +109,7 @@
   "sweep_levels._get_sparse_contact_levels_kernel(64, 10, '120', build_serial_contacts=False)": "46d48a2dab8b4b0d62bd91af50488b4be229aa596f083fd91d4ec818c9274cd7",
   "sweep_levels._get_sparse_contact_levels_kernel(64, 10, '120', build_serial_contacts=True)": "701635b4830770773827ced2f0ac5c89e4d210a8e661c51e1be38be535c16e82",
   "sweep_levels.claim_worlds": "e8bb4dc17e1c82d447e059b69f568165ddf5f39ec8b2e9bc7e86665aa00ca344",
+  "sweep_plan.group_velocity": "317c07d08799fd965b3ed2988eee4618bc20f411e82489700a7206c361eaff92",
   "sweep_routes.GeneralSweep(192, 64, 22, '120')": "e4cb37a1076414feb63564be78f1c4e53d565f82692457a3285dc8f06c553774",
   "sweep_routes.GeneralSweep(192, 64, 22, '120', free_rows=False)": "e46d439ecd1ff2312b48a1fecdd663f7ed9d31ec589c52ac904fdae36249c1b2",
   "sweep_routes.GeneralSweep(192, 64, 22, '120', free_rows=False, solve_policy=SolvePolicy(readout='sweeps'))": "8e28acf7f6786f0a47593e773d193c571ac4f4f28a4aa6a47aeac0967ebcc73f",

@@ -2530,10 +2530,10 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         # The units' records at the line's stride, with the normal's couplings a unit moves its rows' terms by.
         listed = ("color_offset.data[off_color + color_count.data[world]]", COLOR_SLOT, "record_stride")
         # No unit ran yet (turns are at least zero), before the records' barrier: in the block's stage, or over a group
-        # of blocks in the world's velocity words (color -1), which its block clears before it opens a sweep.
+        # of blocks in the world's velocity words (color -1), which the group's start clears (GROUP_TURNS).
         ran = f"    for (int d = tid; d < {ran_slots(D)}; d += blockDim.x) s_ran[d] = -1;\n"
         if sweep.world_blocks:
-            ran = f"    if (rank == 0) for (int d = tid; d < {int(D)}; d += blockDim.x) body_words[d] = 0xFFFFFFFF00000000ull;\n"
+            ran = ""
         unit_records = friction_record_stage(
             free,
             free_op,
@@ -2620,7 +2620,10 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             free_phase = rows_block(free, free_op, laws, metric=metric, formed=free_record, pad="    ")
         offsets = trace_reduction = metric_build = ""
 
-    # Before the sweeps and after them the world's block (rank 0) works alone: the others serve its stages.
+    # Before the sweeps and after them the world's block (rank 0) stages and seeds alone: the others serve its stages.
+    # A group's velocity change and turns are in global memory, so its start (their clearing) and its way back (the
+    # change into the walk) are passes over the device's threads, a coordinate a thread (group_velocity), not the
+    # block's.
     alone, end_alone = "", ""
     if sweep.world_blocks:
         # A world's group of blocks (group_stage): its block (rank 0) runs every phase, the others serve its stages
@@ -2876,6 +2879,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         if (global_dof >= 0) walk.du.data[global_dof] += s_v[d];
     }}
 """
+    if sweep.world_blocks:
+        add_back = ""
     stores = f"""    for (int i = {thread}; i < m_dense; i += {threads}) {{
         {dense.stores("i")}
     }}{free_stores}
@@ -2891,13 +2896,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     if sweep.formed == "stage":
         seed, rest = "", ""
     # The rows' staging and the coordinates' clearing, a row and a coordinate a thread: a world a block's (its first
-    # block's, of a group), the warp mapping's lanes; a grouped world's group of blocks clears its trees' counts.
-    clear = f"    for (int d = {thread}; d < {D}; d += {threads}) s_v[d] = 0.0f;"
-    if grouped and sweep.world_blocks:
-        clear = f"""    for (int d = {thread}; d < {D}; d += {threads}) {{
-        s_v[d] = 0.0f;
-        tree_run[d] = 0;
-    }}"""
+    # block's, of a group, whose start clears its coordinates), the warp mapping's lanes.
+    clear = "" if sweep.world_blocks else f"    for (int d = {thread}; d < {D}; d += {threads}) s_v[d] = 0.0f;"
     start = f"""{alone}    for (int i = {thread}; i < m_dense; i += {threads}) {{
 {dense_loads}
     }}{free_loads}
