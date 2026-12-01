@@ -17,7 +17,10 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs import body_cut, host_index, packed_rows
+from newton._src.core.host_unique import row_ids
+from newton._src.geometry.flags import ShapeFlags
+from newton._src.sim.shape_contact_pairs import _PairSample, _shape_contact_pair_override, _shape_contact_pair_topology
+from newton._src.solvers.feather_pgs import body_cut, forest_plan, host_index, packed_rows
 from newton._src.solvers.feather_pgs.body_cut import BodyCut
 from newton._src.solvers.feather_pgs.body_mapping import build_body_maps
 from newton._src.solvers.feather_pgs.forest_plan import MimicRelations, RowLaw
@@ -336,6 +339,220 @@ class TestWorldClasses(unittest.TestCase):
     def test_a_link_is_a_law_of_its_world(self):
         plan = _plan(scenes.four_bar().build("cpu"))
         self.assertTrue(plan.world_laws[0] & RowLaw.LINK)
+
+
+def _enumerated_contact_laws(plan, model, laws: np.ndarray) -> bool:
+    """The contact laws and hub read from every enumerated pair (the representative of each group of worlds and the
+    global pairs): the reference :func:`forest_plan._contact_laws` must equal without enumerating them."""
+    tree_world = plan.articulation_world[plan.tree_articulation]
+    free_tree = plan.is_free_rigid_host[plan.tree_articulation] != 0
+    shape_body, shape_world = model.shape_body.numpy(), model.shape_world.numpy()
+    kinds = model.shape_type.numpy()
+    soft = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
+    shape_tree = np.where(shape_body >= 0, plan.body_tree[np.maximum(shape_body, 0)], -1)
+    has_tree = shape_tree >= 0
+    own_tree, free = np.zeros_like(has_tree), np.zeros_like(has_tree)
+    own_tree[has_tree] = tree_world[shape_tree[has_tree]] == shape_world[has_tree]
+    free[has_tree] = free_tree[shape_tree[has_tree]]
+    first_tree = np.full(max(model.world_count, 1), np.iinfo(np.int64).max, dtype=np.int64)
+    np.minimum.at(first_tree, shape_world[own_tree], shape_tree[own_tree])
+    tree_code = np.where(
+        own_tree, shape_tree - first_tree[np.maximum(shape_world, 0)], np.where(has_tree, -2 - shape_world, -1)
+    )
+    supplied, pairs = _shape_contact_pair_override(model)
+    if supplied:
+        pairs = np.empty((0, 2), dtype=np.int32) if pairs is None else pairs.numpy().reshape((-1, 2))
+        sample = _PairSample.of_list(pairs, shape_world, model.world_count)
+    else:
+        sample = _shape_contact_pair_topology(model).sample(kinds, soft, tree_code, free)
+    pairs = sample.pairs
+    bodies = np.sort(shape_body[pairs], axis=1)
+    pair_trees = np.where(bodies >= 0, plan.body_tree[np.maximum(bodies, 0)], -1)
+    trees = pair_trees.max(axis=1)
+    round_ = np.isin(kinds[pairs], forest_plan._ONE_POINT_SHAPES).any(axis=1)
+    convex = ~np.isin(kinds[pairs], forest_plan._MANIFOLD_SHAPES).any(axis=1) & ~soft[pairs].any(axis=1)
+    pair_body = row_ids(bodies)
+    shared = np.bincount(pair_body, weights=np.where(sample.shared_bodies(bodies), sample.weights(), 1))[pair_body]
+    bits = np.where(
+        trees >= 0, int(RowLaw.CONTACT) | np.where((shared > 1) | ~(round_ & convex), int(RowLaw.SPIN), 0), 0
+    )
+    target = np.full(trees.size, -1, dtype=np.int64)
+    target[trees >= 0] = tree_world[trees[trees >= 0]]
+    representative = np.full(trees.size, -2, dtype=np.int64)
+    representative[sample.group >= 0] = sample.first[sample.group[sample.group >= 0]]
+    replicated = (target == representative) & (bits != 0)
+    group_bits = np.zeros(sample.first.size, dtype=laws.dtype)
+    np.bitwise_or.at(group_bits, sample.group[replicated], bits[replicated].astype(laws.dtype))
+    laws |= group_bits[sample.world_group[: laws.size]]
+    direct = ~replicated & (bits != 0)
+    np.bitwise_or.at(laws, target[direct], bits[direct].astype(laws.dtype))
+    joined = pair_trees[(pair_trees >= 0).all(axis=1) & (pair_trees[:, 0] != pair_trees[:, 1])]
+    return bool(np.any(free_tree[joined[:, 0]] != free_tree[joined[:, 1]]))
+
+
+class TestContactLaws(unittest.TestCase):
+    """The contact laws and the hub, decided from pair counts and the few pairs that need their shapes, equal those
+    of every enumerated pair, on varied models and on the catalogue."""
+
+    def _check(self, model):
+        plan = _plan(model)
+        counted, enumerated = (np.zeros(plan.world_count, dtype=np.int32) for _ in range(2))
+        hub = forest_plan._contact_laws(plan, model, counted)
+        self.assertEqual(hub, _enumerated_contact_laws(plan, model, enumerated))
+        self.assertEqual(counted.tolist(), enumerated.tolist())
+        self.assertEqual(hub, plan.contact_hub)
+        return counted
+
+    @staticmethod
+    def _mixed(worlds, *, groups=False, filters=False, static=False, mesh=False, free_spheres=False):
+        """Worlds of an arm with a sphere and a box, a free body of two spheres and a free sphere; options vary the
+        collision groups, filter pairs, static shapes, a mesh and the worlds (the last differs from the others)."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float32) * 0.1
+        indices = np.array([0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], dtype=np.int32)
+        for w in range(worlds):
+            builder.begin_world()
+            cfg = newton.ModelBuilder.ShapeConfig()
+            if groups:
+                cfg.collision_group = (w % 3) - 1 or 2
+            parent, joints, shapes = -1, [], []
+            for k in range(2 + (w == worlds - 1)):
+                body = _link(builder)
+                joints.append(builder.add_joint_revolute(parent, body, axis=_AXIS))
+                add = builder.add_shape_sphere if k % 2 == 0 else builder.add_shape_box
+                size = {"radius": 0.1} if k % 2 == 0 else {"hx": 0.1, "hy": 0.1, "hz": 0.1}
+                shapes.append(add(body, cfg=cfg, **size))
+                parent = body
+            builder.add_articulation(joints)
+            pair = builder.add_body(mass=1.0, inertia=_INERTIA)
+            shapes.append(builder.add_shape_sphere(pair, radius=0.05, xform=wp.transform((0.1, 0.0, 0.0))))
+            shapes.append(builder.add_shape_sphere(pair, radius=0.05, xform=wp.transform((-0.1, 0.0, 0.0))))
+            if free_spheres:
+                ball = builder.add_body(mass=1.0, inertia=_INERTIA)
+                shapes.append(builder.add_shape_sphere(ball, radius=0.05))
+            if static:
+                shapes.append(builder.add_shape_box(-1, hx=0.5, hy=0.05, hz=0.5))
+            if mesh:
+                shapes.append(builder.add_shape_mesh(-1, mesh=newton.Mesh(vertices, indices)))
+            if filters:
+                builder.add_shape_collision_filter_pair(shapes[0], shapes[-1])
+                builder.add_shape_collision_filter_pair(shapes[1], shapes[2])
+            builder.end_world()
+        return builder.finalize(device="cpu")
+
+    def test_varied_models(self):
+        for options in (
+            {},
+            {"groups": True},
+            {"filters": True},
+            {"static": True},
+            {"mesh": True, "free_spheres": True},
+            {"groups": True, "filters": True, "static": True, "mesh": True, "free_spheres": True},
+        ):
+            for worlds in (1, 2, 5):
+                with self.subTest(worlds=worlds, **options):
+                    self._check(self._mixed(worlds, **options))
+
+    def test_one_point_bodies(self):
+        """Spheres on links: one shape pair a body pair is one point; two shape pairs of a body pair (two static
+        shapes, two spheres on one link) are a footprint; a soft or mesh shape makes every pair one."""
+
+        def model(spheres, *, wall=False, soft=False, worlds=3):
+            builder = newton.ModelBuilder()
+            builder.add_ground_plane()
+            for _ in range(worlds):
+                builder.begin_world()
+                body = _link(builder)
+                builder.add_articulation([builder.add_joint_revolute(-1, body, axis=_AXIS)])
+                for x in range(spheres):
+                    builder.add_shape_sphere(body, radius=0.1, xform=wp.transform((0.3 * x, 0.0, 0.0)))
+                free = builder.add_body(mass=1.0, inertia=_INERTIA)
+                builder.add_shape_sphere(free, radius=0.1)
+                if wall:
+                    builder.add_shape_box(-1, hx=0.5, hy=0.05, hz=0.5)
+                builder.end_world()
+            built = builder.finalize(device="cpu")
+            if soft:
+                flags = built.shape_flags.numpy()
+                flags[built.shape_type.numpy() == int(newton.GeoType.SPHERE)] |= int(ShapeFlags.HYDROELASTIC)
+                built.shape_flags.assign(flags)
+            return built
+
+        contact, spin = int(RowLaw.CONTACT), int(RowLaw.CONTACT | RowLaw.SPIN)
+        self.assertEqual(set(self._check(model(1)).tolist()) & {contact, spin}, {contact})
+        self.assertEqual(set(self._check(model(1, wall=True)).tolist()) & {contact, spin}, {spin})
+        self.assertEqual(set(self._check(model(2)).tolist()) & {contact, spin}, {spin})
+        self.assertEqual(set(self._check(model(1, soft=True)).tolist()) & {contact, spin}, {spin})
+        self._check(model(1, worlds=1))
+
+    def test_global_shapes_on_bodies(self):
+        """Shapes outside every world on a free body and on a link take their trees' worlds."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        ball = builder.add_body(mass=1.0, inertia=_INERTIA)
+        builder.add_shape_sphere(ball, radius=0.1)
+        link = _link(builder)
+        builder.add_articulation([builder.add_joint_revolute(-1, link, axis=_AXIS)])
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        for _ in range(3):
+            builder.begin_world()
+            body = _link(builder)
+            builder.add_articulation([builder.add_joint_revolute(-1, body, axis=_AXIS)])
+            builder.add_shape_sphere(body, radius=0.1)
+            builder.end_world()
+        self._check(builder.finalize(device="cpu"))
+
+    def test_trees_across_worlds(self):
+        """A box outside every world on a tree of world 0 touches each world's box through the larger tree's world;
+        a shape outside every world on a body of a world takes that world's laws."""
+        for ground in (False, True):
+            builder = newton.ModelBuilder()
+            if ground:
+                builder.add_ground_plane()
+            link = _link(builder)
+            builder.add_articulation([builder.add_joint_revolute(-1, link, axis=_AXIS)])
+            builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+            bodies = []
+            for w in range(3):
+                builder.begin_world()
+                body = _link(builder)
+                builder.add_articulation([builder.add_joint_revolute(-1, body, axis=_AXIS)])
+                if w != 1:
+                    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+                bodies.append(body)
+                builder.end_world()
+            builder.add_shape_sphere(bodies[1], radius=0.1)
+            with self.subTest(ground=ground):
+                model = builder.finalize(device="cpu")
+                laws = self._check(model)
+                self.assertTrue(np.all(laws & int(RowLaw.CONTACT)))
+
+    def test_supplied_pairs(self):
+        model = self._mixed(3, static=True, free_spheres=True)
+        pairs = model.shape_contact_pairs.numpy()
+        model.shape_contact_pairs = wp.array(pairs[::2], dtype=wp.vec2i, device="cpu")
+        self._check(model)
+
+    def test_catalogue(self):
+        for scene in (
+            scenes.box_stack(),
+            scenes.ball_drop(),
+            scenes.heightfield(),
+            scenes.curved_patch(),
+            scenes.chain(),
+            scenes.four_bar(),
+            scenes.stewart_platform(),
+            scenes.legged(),
+            scenes.gripper(),
+            scenes.keyboard(keys=8, worlds=3),
+            scenes.hand(worlds=2),
+            scenes.sprawl(worlds=2),
+            scenes.spin_decay(free=True),
+            scenes.pinch_twist(),
+        ):
+            with self.subTest(scene=scene.name):
+                self._check(scene.build("cpu"))
 
 
 # ---------------------------------------------------------------------------------------------------------------------

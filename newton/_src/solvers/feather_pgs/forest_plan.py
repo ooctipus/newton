@@ -36,7 +36,11 @@ from ...geometry.flags import ShapeFlags
 from ...geometry.types import GeoType
 from ...sim import Model
 from ...sim.enums import JointType
-from ...sim.shape_contact_pairs import _shape_contact_pair_sample
+from ...sim.shape_contact_pairs import (
+    _shape_contact_pair_shapes,
+    _shape_contact_pair_sums,
+    _shape_contact_pair_touching,
+)
 from . import host_index
 from .body_cut import BodyCut
 from .body_mapping import build_body_maps
@@ -796,10 +800,18 @@ def _contact_laws(plan, model, laws: np.ndarray) -> bool:
     """Add the contact row laws to each world's ``laws`` from the model's pairs, and return whether a contact can join
     a free body to a tree of its world that is not one (:attr:`ForestPlan.contact_hub`).
 
-    The pairs are sampled one world per group of worlds equal in their shapes' kinds and their bodies' trees
-    (:func:`~newton._src.sim.shape_contact_pairs._shape_contact_pair_sample`): a tree of the shape's own world counts
-    relative to the world's first tree, any other tree keeps its world apart. A group's representative's laws are
-    its worlds'.
+    A pair with a shape on a tree touches through a contact row of its larger tree's world, and holds a footprint (a
+    spin row) where its body pair can touch at two points: two shape pairs, or one pair not limited to a single point.
+    The pairs are counted by their shapes' categories, not enumerated
+    (:func:`~newton._src.sim.shape_contact_pairs._shape_contact_pair_sums`), except those that need their shapes
+    (:func:`~newton._src.sim.shape_contact_pairs._shape_contact_pair_touching`): a shape's on a tree of another world
+    than its own, those of a shape outside every world on a tree with a shape on a tree of a world but world 0 (the
+    larger tree's world is theirs), and a body's with two shapes of one-point pairs, which can make two one-point
+    pairs with one other body.
+
+    The enumerated pairs are sampled one world per group of worlds equal in their shapes' kinds and their bodies'
+    trees: a tree of the shape's own world counts relative to the world's first tree, any other tree keeps its world
+    apart. A group's representative's laws are its worlds'.
     """
     tree_world = plan.articulation_world[plan.tree_articulation]
     free_tree = plan.is_free_rigid_host[plan.tree_articulation] != 0
@@ -811,26 +823,66 @@ def _contact_laws(plan, model, laws: np.ndarray) -> bool:
     own_tree, free = np.zeros_like(has_tree), np.zeros_like(has_tree)
     own_tree[has_tree] = tree_world[shape_tree[has_tree]] == shape_world[has_tree]
     free[has_tree] = free_tree[shape_tree[has_tree]]
+    one_point = np.isin(kinds, _ONE_POINT_SHAPES)
+    # A pair of shapes off the manifold kinds and not soft, one of them round, touches at one point.
+    pointlike = ~np.isin(kinds, _MANIFOLD_SHAPES) & ~soft
+
+    # A shape's laws are its tree's world's: its own world's, or world 0 for a shape outside every world, as for an
+    # articulation outside every world. Pairs of such shapes are counted by their sides' categories: one on a tree of
+    # a world puts its laws on the pair's world, one on a tree outside every world on world 0, one of each on world 0
+    # in world 0 (elsewhere the larger tree decides, and those pairs are enumerated below).
+    outside = shape_world < 0
+    home = np.zeros_like(has_tree)
+    home[has_tree] = tree_world[shape_tree[has_tree]] == np.maximum(shape_world[has_tree], 0)
+    counted = ~has_tree | home
+    category = (
+        (home & ~outside).astype(np.int64)
+        | ((home & outside).astype(np.int64) << 1)
+        | (one_point.astype(np.int64) << 2)
+        | ((~pointlike).astype(np.int64) << 3)
+    )
+    either = np.bitwise_or.outer(np.arange(16), np.arange(16))
+    single = ((either & 4) != 0) & ((either & 8) == 0)
+    in_world, outside_worlds = (either & 1) != 0, (either & 2) != 0
+    sides_on_trees = (in_world & ~outside_worlds, outside_worlds & ~in_world, in_world & outside_worlds)
+    for law, weight in ((RowLaw.CONTACT, np.ones_like(single)), (RowLaw.SPIN, ~single)):
+        own, world_zero, both = (
+            _shape_contact_pair_sums(model, category, (weight & trees).astype(np.int64), shape_mask=counted)
+            for trees in sides_on_trees
+        )
+        laws[: own.size - 1] |= np.where(own[1 : laws.size + 1] > 0, int(law), 0).astype(laws.dtype)
+        if world_zero.any() or both[1:2].any():
+            laws[0] |= int(law)
+    # A contact joins a free tree to one that is not free.
+    side = np.where(has_tree, 1 + free, 0)
+    hub = bool(_shape_contact_pair_sums(model, side, np.array([[0, 0, 0], [0, 0, 1], [0, 1, 0]])).any())
+
+    # A body with two shapes that can touch at one point can hold two such pairs with one other body.
+    shapes = _shape_contact_pair_shapes(model) & pointlike
+    multiple = np.bincount(shape_body[shapes] + 1, minlength=int(shape_body.max(initial=-1)) + 2) > 1
+    paired = shapes & multiple[shape_body + 1]
     first_tree = np.full(max(model.world_count, 1), np.iinfo(np.int64).max, dtype=np.int64)
     np.minimum.at(first_tree, shape_world[own_tree], shape_tree[own_tree])
     tree_code = np.where(
         own_tree, shape_tree - first_tree[np.maximum(shape_world, 0)], np.where(has_tree, -2 - shape_world, -1)
     )
-    sample = _shape_contact_pair_sample(model, kinds, soft, tree_code, free)
+    every = np.ones_like(counted)
+    sides = (
+        (~counted, every),
+        (home & outside, home & ~outside & (shape_world != 0)),
+        (paired & one_point, shapes),
+        (paired, shapes & one_point),
+    )
+    sample = _shape_contact_pair_touching(model, sides, kinds, soft, tree_code, free)
     pairs = sample.pairs
     bodies = np.sort(shape_body[pairs], axis=1)
     pair_trees = np.where(bodies >= 0, plan.body_tree[np.maximum(bodies, 0)], -1)
     trees = pair_trees.max(axis=1)
-    # A sphere or an ellipsoid touches a convex shape at one point (the narrow phase skips its multi-contact
-    # manifold); a body pair of one such shape pair has no footprint, every other one can.
-    round_ = np.isin(kinds[pairs], _ONE_POINT_SHAPES).any(axis=1)
-    convex = ~np.isin(kinds[pairs], _MANIFOLD_SHAPES).any(axis=1) & ~soft[pairs].any(axis=1)
+    single = one_point[pairs].any(axis=1) & pointlike[pairs].all(axis=1)
     # A body pair's shape pairs: those of its world, or of every world when no body is the world's own.
     pair_body = row_ids(bodies)
     shared = np.bincount(pair_body, weights=np.where(sample.shared_bodies(bodies), sample.weights(), 1))[pair_body]
-    bits = np.where(
-        trees >= 0, int(RowLaw.CONTACT) | np.where((shared > 1) | ~(round_ & convex), int(RowLaw.SPIN), 0), 0
-    )
+    bits = np.where(trees >= 0, int(RowLaw.CONTACT) | np.where((shared > 1) | ~single, int(RowLaw.SPIN), 0), 0)
     target = np.full(trees.size, -1, dtype=np.int64)
     target[trees >= 0] = tree_world[trees[trees >= 0]]
     # Laws on the representative's own trees are every world's of its group; others are their tree's world's.
@@ -842,8 +894,7 @@ def _contact_laws(plan, model, laws: np.ndarray) -> bool:
     laws |= group_bits[sample.world_group[: laws.size]]
     direct = ~replicated & (bits != 0)
     np.bitwise_or.at(laws, target[direct], bits[direct].astype(laws.dtype))
-    joined = pair_trees[(pair_trees >= 0).all(axis=1) & (pair_trees[:, 0] != pair_trees[:, 1])]
-    return bool(np.any(free_tree[joined[:, 0]] != free_tree[joined[:, 1]]))
+    return hub
 
 
 def _mass_schedules(plan, model):

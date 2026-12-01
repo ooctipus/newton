@@ -672,6 +672,53 @@ class _ShapeContactPairs:
             self,
         )
 
+    def touching(self, sides: tuple[tuple[np.ndarray, np.ndarray], ...], *values: np.ndarray) -> _PairSample:
+        """The pairs with one shape in the first mask of a ``sides`` entry and the other in its second, sampled as
+        :meth:`sample` samples every pair: the global shapes' and one world's of each group of the templates split by
+        the per-shape ``values`` and the masks. Only those pairs are enumerated, a mask's shapes with their partners."""
+        worlds = self.worlds
+        groups = worlds.refine(*values, *(mask for side in sides for mask in side))
+        found, owner = [np.zeros((0, 2), dtype=np.int32)], [np.zeros(0, dtype=np.int64)]
+
+        def emit(first: np.ndarray, second: np.ndarray, group: int) -> None:
+            if first.size and second.size:
+                pairs = np.empty((first.size * second.size, 2), dtype=np.int32)
+                count = self._write_pairs(pairs, first, second)
+                found.append(pairs[:count])
+                owner.append(np.full(count, group, dtype=np.int64))
+
+        offsets = worlds.shapes.offsets
+        for touch, partner in sides:
+            touch_global = worlds.globals_[touch[worlds.globals_]]
+            partner_global = worlds.globals_[partner[worlds.globals_]]
+            emit(touch_global, partner_global, -1)
+            # A representative's pairs: its touched shapes with its and the global partners, the global touched shapes
+            # with its partners.
+            running = np.concatenate(([0], np.cumsum(touch[worlds.local_shapes])))
+            touched = running[offsets[1:]] > running[offsets[:-1]]
+            for group, world in enumerate(groups.first.tolist()):
+                if not touch_global.size and not touched[world]:
+                    continue
+                local = worlds.world_shapes(world)
+                touch_local, partner_local = local[touch[local]], local[partner[local]]
+                emit(touch_local, partner_local, group)
+                emit(touch_local, partner_global, group)
+                emit(touch_global, partner_local, group)
+        pairs, group = np.concatenate(found), np.concatenate(owner)
+        # A pair of shapes both touched and partners is found from either side.
+        _, unique = np.unique((pairs[:, 0].astype(np.int64) << 32) | pairs[:, 1], return_index=True)
+        return _PairSample(
+            pairs[unique],
+            group[unique],
+            groups.sizes,
+            groups.first,
+            groups.group,
+            worlds.shift(groups),
+            self.shape_world,
+            worlds.global_bodies,
+            self,
+        )
+
     def _templates(self, shape_mask: np.ndarray | None) -> _Templates:
         """The pairs (within ``shape_mask``) as the global pairs and per-world templates: each group's first world's
         pairs (:meth:`_groups`), which its other worlds replay shifted by their first shape."""
@@ -998,14 +1045,54 @@ def _shape_contact_pair_count_for_mask(
     return int(np.count_nonzero(shape_mask[pairs[:, 0]] & shape_mask[pairs[:, 1]]))
 
 
-def _shape_contact_pair_sample(model: Model | ModelView, *values: np.ndarray) -> _PairSample:
-    """The model's pairs as a :class:`_PairSample` whose groups agree on the per-shape ``values``: the finalized
-    topology's templates, or a supplied pair list world by world."""
-    supplied, pairs = _shape_contact_pair_override(model)
+def _shape_contact_pair_list(model: Model | ModelView) -> np.ndarray:
+    """A supplied pair list on the host, shape [n, 2], int32 (empty for none)."""
+    _, pairs = _shape_contact_pair_override(model)
+    return np.empty((0, 2), dtype=np.int32) if pairs is None else pairs.numpy().reshape((-1, 2))
+
+
+def _shape_contact_pair_shapes(model: Model | ModelView) -> np.ndarray:
+    """Whether each shape can be in a pair of the model: a collidable one, or one of a supplied list's pairs."""
+    supplied, _ = _shape_contact_pair_override(model)
     if not supplied:
-        return _shape_contact_pair_topology(model).sample(*values)
-    pairs = np.empty((0, 2), dtype=np.int32) if pairs is None else pairs.numpy().reshape((-1, 2))
-    return _PairSample.of_list(pairs, model.shape_world.numpy(), model.world_count)
+        return _shape_contact_pair_topology(model)._active()
+    listed = np.zeros(model.shape_world.numpy().size, dtype=bool)
+    listed[_shape_contact_pair_list(model).reshape(-1)] = True
+    return listed
+
+
+def _shape_contact_pair_sums(
+    model: Model | ModelView, categories: np.ndarray, weights: np.ndarray, *, shape_mask: np.ndarray | None = None
+) -> np.ndarray:
+    """Each slot's sum over the model's pairs (within ``shape_mask``) of the symmetric ``weights`` of their shapes'
+    ``categories`` (globals in slot zero, world w in slot w + 1), counted without enumerating the pairs
+    (:meth:`_ShapeContactPairs.count_pairs`); a supplied list is summed pair by pair."""
+    supplied, _ = _shape_contact_pair_override(model)
+    if not supplied:
+        return _shape_contact_pair_topology(model).count_pairs(shape_mask, categories=categories, weights=weights)
+    pairs = _shape_contact_pair_list(model)
+    if shape_mask is not None:
+        pairs = pairs[shape_mask[pairs].all(axis=1)]
+    slots = np.max(model.shape_world.numpy()[pairs], axis=1, initial=-1) + 1
+    sums = np.zeros(model.world_count + 1, dtype=np.int64)
+    np.add.at(sums, slots, np.asarray(weights, dtype=np.int64)[categories[pairs[:, 0]], categories[pairs[:, 1]]])
+    return sums
+
+
+def _shape_contact_pair_touching(
+    model: Model | ModelView, sides: tuple[tuple[np.ndarray, np.ndarray], ...], *values: np.ndarray
+) -> _PairSample:
+    """The model's pairs with one shape in the first mask of a ``sides`` entry and the other in its second, as a
+    :class:`_PairSample` whose groups agree on the per-shape ``values`` (:meth:`_ShapeContactPairs.touching`); a
+    supplied list's such pairs world by world."""
+    supplied, _ = _shape_contact_pair_override(model)
+    if not supplied:
+        return _shape_contact_pair_topology(model).touching(sides, *values)
+    pairs = _shape_contact_pair_list(model)
+    keep = np.zeros(len(pairs), dtype=bool)
+    for touch, partner in sides:
+        keep |= (touch[pairs[:, 0]] & partner[pairs[:, 1]]) | (touch[pairs[:, 1]] & partner[pairs[:, 0]])
+    return _PairSample.of_list(pairs[keep], model.shape_world.numpy(), model.world_count)
 
 
 def _shape_pair_list_sample(model: Model | ModelView, pairs: wp.array[wp.vec2i] | np.ndarray) -> _PairSample:
