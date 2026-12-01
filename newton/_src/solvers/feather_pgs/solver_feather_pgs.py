@@ -396,8 +396,9 @@ class SolverFeatherPGS(SolverBase):
                 numerically useful in the float32 solve. Defaults to 0.0.
             dense_max_constraints (int, optional): The dense (articulation) contact constraint rows a world
                 starts with. Free rigid body contacts are held by mf_max_constraints. A step outside capture whose
-                world asks for more grows it and repeats, dropping nothing; under capture, where the worlds' next ask
-                is predicted past it, it grows at the next service (:meth:`serve_rows`). Defaults to 32.
+                world asks for more grows it and repeats, dropping nothing; under capture it grows at the next service
+                (:meth:`serve_rows`) where the forecast of the worlds' next ask passes it, before a replay drops, or
+                where a replay's ask jumped past the forecast and dropped rows. Defaults to 32.
             pgs_warmstart (bool, optional): Re-use dense and matrix-free contact normal
                 impulses from the previous frame. Contact normal rows carry by contact identity
                 through the collision pipeline's ``rigid_contact_match_index``; a non-``None``
@@ -639,15 +640,18 @@ class SolverFeatherPGS(SolverBase):
 
         Inside capture no step can stop: a replay whose world asked past a capacity dropped the rows past it, latched
         the world's status and counted the pass in pinned memory the host reads without synchronizing (so it lags the
-        replays in flight), beside the most rows any world asked for of each class. Here the class grows
-        (:meth:`.step_plan.Capacities.grown`) to that ask plus its largest rise from one service to the next seen so
-        far (between services that both saw rows asked) over the replays the host runs ahead of the device
-        (:data:`~newton._src.core.contact_pool.FORECAST_QUEUE`) and the next, and the step is planned anew at the grown
-        capacities: one re-specialisation of the kernels the capacities size, after the device finishes the replays in
-        flight. The new plan keeps what a step keeps for the next (the friction anchors, the warm start's carry, the
-        status) and takes the next step's contacts as a new frame. The world's latch and the capacity status stay set
-        until reset (:meth:`check_constraint_capacity`), and the service warns. A world whose rows fit its capacity
-        never grows it: its steps stay the same, bit for bit.
+        replays in flight), beside the most rows any world asked for of each class. The forecast of the next ask is
+        that ask plus its largest rise from one service to the next seen so far (between services that both saw rows
+        asked) over the replays the host runs ahead of the device
+        (:data:`~newton._src.core.contact_pool.FORECAST_QUEUE`) and the next. Where it passes a class's capacity, the
+        class grows to it (:meth:`.step_plan.Capacities.grown`) and the step is planned anew at the grown capacities:
+        one re-specialisation of the kernels the capacities size, after the device finishes the replays in flight. So a
+        steady rise grows before any replay drops a row; a jump past the forecast (the first rows a spawn asks for)
+        still drops one replay's rows, latches and grows. The new plan keeps what a step keeps for the next (the
+        friction anchors, the warm start's carry, the status) and takes the next step's contacts as a new frame. A
+        world's latch and the capacity status stay set until reset (:meth:`check_constraint_capacity`), and the service
+        warns of the drop. A world whose forecast fits its capacity never grows it: its steps stay the same, bit for
+        bit.
         """
         if capturing(self.model.device):
             return False
@@ -656,12 +660,11 @@ class SolverFeatherPGS(SolverBase):
         return replanned
 
     def _grow_rows(self, asked: tuple[int, int] = (0, 0)) -> bool:
-        """Plan the step anew at the row capacities the asks need, where a replay dropped rows (:meth:`serve_rows`) or
-        a step outside capture saw a world ask for ``asked`` past them (:class:`.placement.RowsDropped`); return
-        whether it did."""
+        """Plan the step anew at the row capacities the forecast of the asks needs, where it passes them: the asks the
+        replays recorded (:meth:`serve_rows`) or a step outside capture saw (``asked``, :class:`.placement.RowsDropped`);
+        return whether it did."""
         placement = self.placement
         dropped, *recorded = placement.rows_asked()
-        past = dropped > 0 or any(asked)
         asked = [max(int(rows), int(seen)) for rows, seen in zip(recorded, asked, strict=True)]
         for row_class, rows in enumerate(asked):
             # A rise between two services that both saw rows asked: the first asks arrive from none (a spawn), which
@@ -673,8 +676,6 @@ class SolverFeatherPGS(SolverBase):
         # over every one of them before it.
         ahead = FORECAST_QUEUE + 1
         need = tuple(rows + ahead * rise for rows, rise in zip(asked, self._rows_rise, strict=True))
-        if not past:
-            return False
         options = self.spec.capacities.grown(self.options, need)
         if options is None:
             return False

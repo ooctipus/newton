@@ -467,14 +467,16 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
         solver.check_constraint_capacity()
 
     @staticmethod
-    def _limbs(count, device):
-        """``count`` boxes on ball joints (:meth:`_box_on_ball`), side by side in one world, 1 m above the floor."""
+    def _limbs(count, device, heights=None):
+        """``count`` boxes on ball joints (:meth:`_box_on_ball`), side by side in one world, at ``heights`` above the
+        floor (1 m each by default)."""
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         for i in range(count):
-            anchor = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.6 * i, 1.0), wp.quat_identity()))
+            z = 1.0 if heights is None else float(heights[i])
+            anchor = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.6 * i, z), wp.quat_identity()))
             builder.add_shape_box(anchor, hx=0.2, hy=0.2, hz=0.05)
-            limb = builder.add_link(xform=wp.transform(wp.vec3(0.3, 0.6 * i, 1.0), wp.quat_identity()))
+            limb = builder.add_link(xform=wp.transform(wp.vec3(0.3, 0.6 * i, z), wp.quat_identity()))
             builder.add_shape_box(limb, hx=0.1, hy=0.2, hz=0.05)
             free = builder.add_joint_free(anchor)
             ball = builder.add_joint_ball(
@@ -525,6 +527,60 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
         self.assertGreater(kept, placement.dense_max_constraints - 4)
         self.assertLessEqual(kept, placement.dense_max_constraints)
         self.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
+
+    @unittest.skipUnless(wp.is_cuda_available(), "graph replays are CUDA's")
+    def test_a_steady_rise_grows_before_a_replay_drops(self):
+        """Boxes on ball joints landing one a step raise a world's dense rows every replay: the service grows the
+        capacity where the forecast of the next ask (the ask plus its largest rise over the replays ahead) passes it,
+        so no replay drops a row (the drop record stays at zero) and the pile ends finite; at a capacity that holds the
+        forecast the service never re-plans."""
+        device = wp.get_cuda_device()
+        dt = 1.0 / 200.0
+        # The k-th pair lands about k steps after the first: a fall of 0.1 s plus k steps, its boxes 5 cm thick.
+        heights = [0.05 + 0.5 * 9.81 * (0.1 + k * dt) ** 2 for k in range(24)]
+
+        def run(capacity):
+            model = self._limbs(len(heights), device, heights)
+            solver = SolverFeatherPGS(model, dense_max_constraints=capacity)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states, control = (model.state(), model.state()), model.control()
+
+            def step(source, target):
+                pipeline.collide(states[source], contacts)
+                solver.step(states[source], states[target], control, contacts, dt)
+
+            def capture():
+                graphs = []
+                for source in (0, 1):
+                    with wp.ScopedCapture(device) as scope:
+                        step(source, 1 - source)
+                    graphs.append(scope.graph)
+                return graphs
+
+            # Two eager steps load every kernel before the boxes reach the floor.
+            for k in range(2):
+                step(k % 2, 1 - k % 2)
+            graphs, growths, asked = capture(), 0, 0
+            for k in range(80):
+                wp.capture_launch(graphs[k % 2])
+                wp.synchronize_device(device)
+                dropped, dense, _free = solver.placement.rows_asked()
+                self.assertEqual(dropped, 0, f"replay {k} dropped rows")
+                asked = max(asked, dense)
+                if solver.serve_rows():
+                    growths += 1
+                    graphs = capture()
+            self.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
+            return solver, growths, asked
+
+        solver, growths, asked = run(48)
+        self.assertGreater(asked, 48)
+        self.assertGreater(growths, 0)
+        self.assertGreaterEqual(solver.placement.dense_max_constraints, asked)
+        solver.check_constraint_capacity()
+        _held, growths, _asked = run(4096)
+        self.assertEqual(growths, 0)
 
     @staticmethod
     def _box_stack(levels=4):
