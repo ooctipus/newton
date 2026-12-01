@@ -19,27 +19,20 @@ import warp as wp
 
 from ..core.types import Devicelike
 from .broad_phase_common import (
+    NO_FORECAST,
     ShapeForecast,
     binary_search,
-    check_aabb_overlap_moving,
-    forecast_count,
     forecast_flush,
-    is_pair_excluded,
-    is_shape_pair_immovable_filtered,
-    is_shape_pair_same_body_filtered,
     precompute_world_map,
+    process_candidate_pair,
     test_group_pair,
     test_world_and_group_pair,
-    write_pair,
 )
 
 wp.set_module_options({"enable_backward": False})
 
 
 SAPSortMode = Literal["segmented", "tile", "auto"]
-
-_NO_FORECAST = ShapeForecast()
-"""A forecast with no arrays: the pass forecasts nothing."""
 
 
 def _normalize_sort_mode(mode: str) -> SAPSortMode:
@@ -279,66 +272,6 @@ def _sap_range_kernel(
 
 
 @wp.func
-def _process_single_sap_pair(
-    pair: wp.vec2i,
-    shape_bounding_box_lower: wp.array[wp.vec3],
-    shape_bounding_box_upper: wp.array[wp.vec3],
-    shape_gap: wp.array[float],  # Optional per-shape effective gaps (can be empty if AABBs pre-expanded)
-    shape_displacement: wp.array[wp.vec3],  # Optional displacement over the collision-update interval [m]
-    candidate_pair: wp.array[wp.vec2i],
-    candidate_pair_count: wp.array[int],  # Size one array
-    max_candidate_pair: int,
-    filter_pairs: wp.array[wp.vec2i],  # Sorted excluded pairs (empty if none)
-    num_filter_pairs: int,
-    shape_body: wp.array[int],
-    body_flags: wp.array[int],
-    include_static_kinematic_pairs: bool,
-    forecast: ShapeForecast,
-) -> wp.vec2l:
-    shape1 = pair[0]
-    shape2 = pair[1]
-
-    # Skip explicitly excluded pairs (e.g. shape_collision_filter_pairs)
-    if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
-        return wp.vec2l()
-
-    # The forecast sees the pairs the sweep visits: those whose projections overlap on its axis.
-    forecast_contacts = forecast_count(
-        forecast,
-        shape1,
-        shape2,
-        shape_bounding_box_lower,
-        shape_bounding_box_upper,
-        shape_body,
-        body_flags,
-        include_static_kinematic_pairs,
-    )
-
-    # Check if margins are provided (empty array means AABBs are pre-expanded)
-    gap1 = 0.0
-    gap2 = 0.0
-    if shape_gap.shape[0] > 0:
-        gap1 = shape_gap[shape1]
-        gap2 = shape_gap[shape2]
-
-    if check_aabb_overlap_moving(
-        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
-    ):
-        # Only overlapping pairs gather their bodies for the same-body and immovable tests.
-        if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
-            return forecast_contacts
-        if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
-            return forecast_contacts
-        write_pair(
-            pair,
-            candidate_pair,
-            candidate_pair_count,
-            max_candidate_pair,
-        )
-    return forecast_contacts
-
-
-@wp.func
 def _process_sap_work_package(
     flat_id: int,
     workid: int,
@@ -423,7 +356,7 @@ def _process_sap_work_package(
             process_pair = test_world_and_group_pair(world1, world2, col_group1, col_group2)
 
     if process_pair:
-        return _process_single_sap_pair(
+        return process_candidate_pair(
             wp.vec2i(shape1, shape2),
             shape_bounding_box_lower,
             shape_bounding_box_upper,
@@ -922,7 +855,7 @@ class BroadPhaseSAP:
                 candidate_pair,
                 candidate_pair_count,
                 max_candidate_pair,
-                _NO_FORECAST if forecast is None else forecast,
+                NO_FORECAST if forecast is None else forecast,
             ],
             device=device,
             record_tape=False,

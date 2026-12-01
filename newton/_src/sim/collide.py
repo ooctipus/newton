@@ -26,12 +26,14 @@ from ..geometry.broad_phase_common import (
     FORECAST_REDUCED,
     FORECAST_SLOTS_SHIFT,
     FORECAST_TERRAIN,
+    NO_FORECAST,
     ShapeForecast,
     forecast_shape,
     forecasting,
 )
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseExplicitTemplates
 from ..geometry.broad_phase_sap import BroadPhaseSAP
+from ..geometry.broad_phase_tree import BroadPhaseTree
 from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
@@ -318,10 +320,6 @@ class ContactWriterData:
     shape_angular_velocity: wp.array[wp.vec3]
     collision_update_dt: float
     max_speculative_extension: float
-
-
-_NO_FORECAST = ShapeForecast()
-"""A forecast with no arrays: the pass forecasts nothing."""
 
 
 @wp.func
@@ -3087,7 +3085,13 @@ class CollisionPipeline:
             elif self.broad_phase_mode == "sap":
                 if shape_world is None:
                     raise ValueError("model.shape_world is required for broad_phase=SAP")
-                self.broad_phase = BroadPhaseSAP(shape_world, shape_flags=shape_flags, sort_type="auto", device=device)
+                # A world of many shapes takes the tree, the rest the sweep and prune (the measured crossover).
+                if BroadPhaseTree.serves(shape_world, shape_flags):
+                    self.broad_phase = BroadPhaseTree(model.shape_type, shape_flags, device=device)
+                else:
+                    self.broad_phase = BroadPhaseSAP(
+                        shape_world, shape_flags=shape_flags, sort_type="auto", device=device
+                    )
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)
@@ -5312,7 +5316,7 @@ class CollisionPipeline:
                 self.broad_phase_pair_count,
                 contacts.contact_counters.shape[0],
                 body_qd,
-                _NO_FORECAST if forecast is None else forecast,
+                NO_FORECAST if forecast is None else forecast,
             ],
             outputs=[
                 self.narrow_phase.shape_aabb_lower,
@@ -5378,7 +5382,7 @@ class CollisionPipeline:
                 **speculative_kwargs,
                 forecast=forecast,
             )
-        elif isinstance(self.broad_phase, BroadPhaseSAP):
+        elif isinstance(self.broad_phase, BroadPhaseSAP | BroadPhaseTree):
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,

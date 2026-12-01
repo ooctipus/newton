@@ -30,6 +30,7 @@ from .broad_phase_common import (
     FORECAST_REDUCED,
     FORECAST_SLOTS_SHIFT,
     FORECAST_TERRAIN,
+    NO_FORECAST,
     ShapeForecast,
     check_aabb_overlap_moving,
     forecast_count,
@@ -45,8 +46,6 @@ from .broad_phase_common import (
 
 _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD = 20_000
 _EXPLICIT_LARGE_PAIR_COUNT_TOTAL = 100_000_000
-_NO_FORECAST = ShapeForecast()
-"""A forecast with no arrays: the pass forecasts nothing."""
 
 
 @wp.kernel(enable_backward=False)
@@ -1019,7 +1018,7 @@ class BroadPhaseAllPairs:
                 candidate_pair,
                 candidate_pair_count,
                 max_candidate_pair,
-                _NO_FORECAST if forecast is None else forecast,
+                NO_FORECAST if forecast is None else forecast,
             ],
             device=device,
             record_tape=False,

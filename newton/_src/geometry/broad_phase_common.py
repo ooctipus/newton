@@ -286,6 +286,10 @@ class ShapeForecast:
     """The most contacts a hydroelastic pair makes."""
 
 
+NO_FORECAST = ShapeForecast()
+"""A forecast with no arrays: the pass forecasts nothing."""
+
+
 @wp.func
 def forecasting(forecast: ShapeForecast) -> bool:
     """Whether this pass forecasts: the pool's flag says so (a forecast without arrays forecasts nothing)."""
@@ -482,6 +486,69 @@ def forecast_flush(forecast: ShapeForecast, thread: int, contacts: wp.vec2l):
     if forecasting(forecast):
         _forecast_flush(forecast.slots, thread, contacts[0], 0)
         _forecast_flush(forecast.slots, thread, contacts[1], 1)
+
+
+@wp.func
+def process_candidate_pair(
+    pair: wp.vec2i,
+    shape_bounding_box_lower: wp.array[wp.vec3],
+    shape_bounding_box_upper: wp.array[wp.vec3],
+    shape_gap: wp.array[float],  # Optional per-shape effective gaps (can be empty if AABBs pre-expanded)
+    shape_displacement: wp.array[wp.vec3],  # Optional displacement over the collision-update interval [m]
+    candidate_pair: wp.array[wp.vec2i],
+    candidate_pair_count: wp.array[int],  # Size one array
+    max_candidate_pair: int,
+    filter_pairs: wp.array[wp.vec2i],  # Sorted excluded pairs (empty if none)
+    num_filter_pairs: int,
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+    forecast: ShapeForecast,
+) -> wp.vec2l:
+    """A broad phase's test of a candidate pair (every broad phase that searches the shapes' boxes: the sweep and
+    prune, the tree): the excluded pairs, the pair's forecast contacts, the exact moving overlap, the same-body and
+    immovable pairs; an overlapping pair that passes is written. Returns the pair's forecast contacts."""
+    shape1 = pair[0]
+    shape2 = pair[1]
+
+    # Skip explicitly excluded pairs (e.g. shape_collision_filter_pairs)
+    if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
+        return wp.vec2l()
+
+    # The forecast sees the pairs the sweep visits: those whose projections overlap on its axis.
+    forecast_contacts = forecast_count(
+        forecast,
+        shape1,
+        shape2,
+        shape_bounding_box_lower,
+        shape_bounding_box_upper,
+        shape_body,
+        body_flags,
+        include_static_kinematic_pairs,
+    )
+
+    # Check if margins are provided (empty array means AABBs are pre-expanded)
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+
+    if check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        # Only overlapping pairs gather their bodies for the same-body and immovable tests.
+        if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
+            return forecast_contacts
+        if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
+            return forecast_contacts
+        write_pair(
+            pair,
+            candidate_pair,
+            candidate_pair_count,
+            max_candidate_pair,
+        )
+    return forecast_contacts
 
 
 # Collision filtering

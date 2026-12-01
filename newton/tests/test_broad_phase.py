@@ -12,7 +12,9 @@ import warp as wp
 from newton import NewtonWarning
 from newton._src.geometry import broad_phase_nxn
 from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
+from newton._src.geometry.broad_phase_tree import TREE_SHAPES, BroadPhaseTree
 from newton._src.geometry.flags import ShapeFlags
+from newton._src.geometry.types import GeoType
 from newton._src.sim.shape_contact_pairs import _PairSample
 from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
 from newton.tests.unittest_utils import get_test_devices
@@ -486,6 +488,7 @@ class TestBroadPhase(unittest.TestCase):
         for broad_phase in (
             BroadPhaseAllPairs(shape_world, device=device),
             BroadPhaseSAP(shape_world, device=device),
+            BroadPhaseTree(np.full(2, int(GeoType.BOX)), np.full(2, int(ShapeFlags.COLLIDE_SHAPES)), device=device),
             BroadPhaseExplicit(),
         ):
             with self.subTest(broad_phase=type(broad_phase).__name__):
@@ -2536,6 +2539,109 @@ class TestBroadPhase(unittest.TestCase):
 
         self.assertTrue(has_sphere_b_ground, "SAP: Sphere B (large margin) should overlap ground")
         self.assertFalse(has_sphere_a_ground, "SAP: Sphere A (small margin) should NOT overlap ground")
+
+    @staticmethod
+    def _scattered_shapes(count, device, seed=7):
+        """``count`` boxes of random sizes in three worlds and the global one, random collision groups, the first a
+        plane (an unbounded box), and random displacements: the bounds, groups, worlds, types and displacements."""
+        rng = np.random.default_rng(seed)
+        centers = rng.random((count, 3)) * 10.0
+        half = 0.05 + rng.random((count, 3)) * 0.3
+        lower, upper = centers - half, centers + half
+        lower[0], upper[0] = (-1.0e6, -1.0e6, -1.0), (1.0e6, 1.0e6, 0.0)
+        world = rng.integers(-1, 3, size=count).astype(np.int32)
+        group = rng.choice(np.array([-1, 1, 2], dtype=np.int32), size=count)
+        types = np.full(count, int(GeoType.BOX), dtype=np.int32)
+        types[0] = int(GeoType.PLANE)
+        world[0] = -1
+        displacement = (rng.random((count, 3)) - 0.5) * 1.5
+        displacement[0] = 0.0
+        arrays = [wp.array(a, dtype=wp.vec3, device=device) for a in (lower, upper)]
+        return (
+            *arrays,
+            wp.array(group, device=device),
+            wp.array(world, device=device),
+            types,
+            wp.array(displacement, dtype=wp.vec3, device=device),
+        )
+
+    @staticmethod
+    def _pair_set(broad_phase, lower, upper, group, world, displacement=None, limit=None):
+        count = lower.shape[0]
+        pairs = wp.zeros(count * 64, dtype=wp.vec2i, device=lower.device)
+        found = wp.zeros(1, dtype=wp.int32, device=lower.device)
+        capped = {} if limit is None else {"sort_axis_displacement_limit": limit}
+        broad_phase.launch(
+            lower,
+            upper,
+            None,
+            group,
+            world,
+            count,
+            pairs,
+            found,
+            lower.device,
+            shape_displacement=displacement,
+            **capped,
+        )
+        n = int(found.numpy()[0])
+        assert n <= pairs.shape[0]
+        return {tuple(sorted(p)) for p in pairs.numpy()[:n].tolist()}
+
+    def test_tree_finds_every_overlapping_pair(self):
+        """The tree finds exactly the pairs the all-pairs test finds, on boxes at rest (the sweep and prune's too) and
+        on moving boxes, where it holds every pair the sweep and prune finds, with its sort-axis cap or without, and
+        the pairs whose swept boxes overlap though their sweeps' projections on its axis do not."""
+        device = wp.get_device()
+        lower, upper, group, world, types, displacement = self._scattered_shapes(3000, device)
+        flags = np.full(types.shape[0], int(ShapeFlags.COLLIDE_SHAPES), dtype=np.int32)
+        tree = BroadPhaseTree(types, flags, device=device)
+        sap = BroadPhaseSAP(world, shape_flags=flags, sort_type="auto", device=device)
+        every = BroadPhaseAllPairs(world, shape_flags=flags, device=device)
+        at_rest = self._pair_set(tree, lower, upper, group, world)
+        self.assertGreater(len(at_rest), 500)
+        self.assertEqual(at_rest, self._pair_set(every, lower, upper, group, world))
+        self.assertEqual(at_rest, self._pair_set(sap, lower, upper, group, world))
+        moving = self._pair_set(tree, lower, upper, group, world, displacement)
+        self.assertEqual(moving, self._pair_set(every, lower, upper, group, world, displacement))
+        swept = self._pair_set(sap, lower, upper, group, world, displacement)
+        capped = self._pair_set(sap, lower, upper, group, world, displacement, limit=0.1)
+        self.assertTrue(capped < swept < moving)
+        self.assertEqual(moving, self._pair_set(tree, lower, upper, group, world, displacement, limit=0.1))
+
+    @unittest.skipUnless(wp.is_cuda_available(), "graphs are CUDA's")
+    def test_tree_in_a_graph_finds_the_eager_pairs(self):
+        """The tree is rebuilt in place inside a captured graph: a replay over moved boxes finds the pairs an eager
+        pass over them finds."""
+        device = wp.get_cuda_device()
+        lower, upper, group, world, types, displacement = self._scattered_shapes(3000, device)
+        flags = np.full(types.shape[0], int(ShapeFlags.COLLIDE_SHAPES), dtype=np.int32)
+        tree = BroadPhaseTree(types, flags, device=device)
+        pairs = wp.zeros(3000 * 64, dtype=wp.vec2i, device=device)
+        found = wp.zeros(1, dtype=wp.int32, device=device)
+        with wp.ScopedCapture(device) as capture:
+            tree.launch(lower, upper, None, group, world, 3000, pairs, found, device, shape_displacement=displacement)
+        before = self._pair_set(tree, lower, upper, group, world, displacement)
+        # The boxes draw together: their pairs change.
+        lower.assign(lower.numpy() * 0.8)
+        upper.assign(upper.numpy() * 0.8)
+        wp.capture_launch(capture.graph)
+        replayed = {tuple(sorted(p)) for p in pairs.numpy()[: int(found.numpy()[0])].tolist()}
+        self.assertNotEqual(replayed, before)
+        self.assertEqual(replayed, self._pair_set(tree, lower, upper, group, world, displacement))
+
+    def test_tree_serves_large_worlds(self):
+        """The tree serves a model whose largest world's colliding shapes, global ones included, reach the measured
+        crossover; many small worlds and the shapes that do not collide keep the sweep and prune."""
+        collide = int(ShapeFlags.COLLIDE_SHAPES)
+        world = np.zeros(TREE_SHAPES, dtype=np.int32)
+        flags = np.full(TREE_SHAPES, collide, dtype=np.int32)
+        self.assertTrue(BroadPhaseTree.serves(world, flags))
+        world[:10] = -1
+        self.assertTrue(BroadPhaseTree.serves(world, flags))
+        flags[:10] = 0
+        self.assertFalse(BroadPhaseTree.serves(world, flags))
+        self.assertFalse(BroadPhaseTree.serves(np.arange(TREE_SHAPES, dtype=np.int32) % 64, None))
 
 
 if __name__ == "__main__":
