@@ -6,6 +6,7 @@
 import contextlib
 import dataclasses
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,6 +14,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_law_harness import (
     allocate_contacts,
@@ -464,6 +466,60 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
             solver.check_constraint_capacity()
         self.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
         solver.reset(model.state())
+        solver.check_constraint_capacity()
+
+    @unittest.skipUnless(wp.is_cuda_available(), "graph replays are CUDA's")
+    def test_a_kept_graph_after_a_growth_reports_every_replay(self):
+        """A graph kept across a growth replays the retired plan, which drops rows as before: every service after such
+        a replay warns and the worlds' status latches, until the application recaptures; then no service warns."""
+        device = wp.get_cuda_device()
+        model = self._box_on_ball(device, height=1.0)
+        solver = SolverFeatherPGS(model, dense_max_constraints=1)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        states, control = (model.state(), model.state()), model.control()
+
+        def step(source, target):
+            pipeline.collide(states[source], contacts)
+            solver.step(states[source], states[target], control, contacts, 1.0 / 200.0)
+
+        def capture():
+            graphs = []
+            for source in (0, 1):
+                with wp.ScopedCapture(device) as scope:
+                    step(source, 1 - source)
+                graphs.append(scope.graph)
+            return graphs
+
+        def replay(graphs, k):
+            wp.capture_launch(graphs[k % 2])
+            wp.synchronize_device(device)
+
+        # Eager steps high in the air load every kernel; the replays then drop the box to the floor, past one row.
+        for k in range(10):
+            step(k % 2, 1 - k % 2)
+        graphs = capture()
+        k = 0
+        while not solver.serve_rows():
+            replay(graphs, k)
+            k += 1
+            self.assertLess(k, 200, "the box on the floor asks past one row")
+        solver.reset(model.state())
+        solver.check_constraint_capacity()
+        # The application keeps its graphs: each replay of the retired plan drops and every service reports it.
+        for k in range(4):
+            replay(graphs, k)
+            with self.assertWarnsRegex(NewtonWarning, "still replays the old plan"):
+                solver.serve_rows()
+        with self.assertRaisesRegex(RuntimeError, "capacity exceeded"):
+            solver.check_constraint_capacity()
+        solver.reset(model.state())
+        graphs = capture()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for k in range(4):
+                replay(graphs, k)
+                self.assertFalse(solver.serve_rows())
         solver.check_constraint_capacity()
 
     @staticmethod

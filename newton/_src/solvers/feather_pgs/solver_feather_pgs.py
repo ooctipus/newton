@@ -483,7 +483,8 @@ class SolverFeatherPGS(SolverBase):
         self._bind_contact_material(None)
         self._allocate_common_buffers(model)
         self._pins, self._requested_options, self._replanned, self._walking = pins, requested_options, False, None
-        self._retired_plan = None
+        # The plan a growth retired, its placement and the passes it had dropped (serve_rows), until the next step.
+        self._retired = None
         # The rows any world asked for at the last service and their largest rise from one service to the next, a
         # class: the next ask is predicted as the one plus the other (serve_rows).
         self._rows_seen, self._rows_rise = [0, 0], [0, 0]
@@ -655,6 +656,21 @@ class SolverFeatherPGS(SolverBase):
         """
         if capturing(self.model.device):
             return False
+        if self._retired is not None:
+            # No step since a growth: a graph the application kept replays the retired plan. Its drops are reported
+            # every service and latch the worlds' status until it recaptures.
+            plan, retired, dropped = self._retired
+            passes = retired.rows_asked()[0]
+            if passes > dropped:
+                self._retired = (plan, retired, passes)
+                for name in ("constraint_capacity_status", "constraint_overflow"):
+                    getattr(self.placement, name).assign(getattr(retired, name))
+                warnings.warn(
+                    f"FeatherPGS: a graph captured before the row capacities grew still replays the old plan, which "
+                    f"dropped rows in {passes - dropped} more pass(es); recapture it (serve_rows returned True)",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
         self._grow_rows()
         replanned, self._replanned = self._replanned, False
         return replanned
@@ -690,10 +706,10 @@ class SolverFeatherPGS(SolverBase):
             )
         # The replays in flight read the old plan: it is planned anew once they finish. Retired, the old placement no
         # longer answers the contact pool (its patch phi, its arena), and the old plan stays alive until the next step
-        # is planned (a graph an application kept replays it, dropping as before, until it is recaptured).
+        # (a graph an application kept replays it, dropping as before, which the service reports until it recaptures).
         wp.synchronize_device(self.model.device)
         placement.retired = True
-        self._retired_plan = self._plan
+        self._retired = (self._plan, placement, placement.rows_asked()[0])
         self.options = options
         self._plan_rows(Capacities.build(options, self.forest, self.laws.link_rows_per_world))
         self.placement.carry(placement)
@@ -1023,7 +1039,7 @@ class SolverFeatherPGS(SolverBase):
             raise ValueError("FeatherPGS has no gradients: step states built with requires_grad=False.")
         self.validate_observables(observables, contacts)
         # A step of the current plan: no graph replays a retired one from here (:meth:`_grow_rows`).
-        self._retired_plan = None
+        self._retired = None
         while True:
             try:
                 self._plan.run(Step(state_in, state_out, control, contacts, dt, collide_done_event, self._step))
