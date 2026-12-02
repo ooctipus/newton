@@ -40,7 +40,7 @@ from .region_sweep import (
 )
 from .response_operator import Lanes, SparseFactor, Velocity
 from .row_inputs import RowArgument
-from .row_laws import ROW_CONTACT, ROW_FRICTION
+from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_LINK, ROW_MIMIC, ROW_TORSION
 from .row_metadata import record_word, record_words
 from .row_records import line_size
 from .solve_policy import QUIET_LITERAL, block_argmax, sweep_exit
@@ -288,33 +288,17 @@ ROW_PLACES = (
 """Every placement of the sweep's row operands (the census's axis)."""
 
 
-RUN_AHEAD_WORDS = (
-    ("i + 1", 1),
-    ("tangent", 1),
-    ("i + 2", 2),
-    ("sibling", 2),
-    ("(i) + 3", 3),
-    ("(i) + 4", 4),
-    ("(i) + 5", 5),
-    ("(i) + 6", 6),
-)
-"""The kind and parent words a grouped run's visit reads past its own row (:attr:`.sweep.WorldRows.ahead`): a contact
-unit's test of its pair (``i + 1``, ``i + 2``, the unit's ``tangent`` and ``sibling``) and of a spin row (``i + 3``),
-and a patch ring's (:func:`.sweep.patch_run`) of its normals and its anchor's spin row (to ``i + 6``)."""
+GROUP_KINDS = (ROW_CONTACT, ROW_FRICTION, ROW_TORSION)
+"""The kinds of a grouped world's group rows: its contact rows. The claim takes a world whose groups hold every row past
+its topology rows (:func:`.sweep_levels.claim_worlds`), and a group's rows are its body pairs' contacts
+(:class:`.row_slots.RowGroups`)."""
 
-RUN_PATCH_NORMALS = 5
-"""The normals of a patch ring a grouped run's visit takes whole (:attr:`.sweep.WorldRows.patch`,
-:func:`.sweep.patch_run`), their operands in registers; a longer ring's rows are visited one at a time and its pair
-walks it. A hardware choice that changes no result: either way each row takes the same step in the same order."""
+TOPOLOGY_KINDS = (ROW_JOINT_LIMIT, ROW_MIMIC, ROW_LINK)
+"""The kinds of a grouped world's topology rows, the rows before its groups (:data:`GROUP_KINDS`)."""
 
-WINDOW_AHEAD = max(*(k for _, k in RUN_AHEAD_WORDS), RUN_PATCH_NORMALS + 2)
-"""The rows past a group's last whose words a grouped run's visits read: :data:`RUN_AHEAD_WORDS` (to ``i + 6``) and a
-patch ring's anchor's pair and spin row (to ``patch_head + RUN_PATCH_NORMALS + 2``, :func:`.sweep.patch_run`). A
-warp's window (:func:`row_window`) holds them with the group's rows."""
-
-RUN_AHEAD_ENTRIES = (("i", 0), ("(parent + 2)", 1), ("spin", 2), ("tangent", 1), ("sibling", 2))
-"""The rows whose entries a grouped run's visit reads (:attr:`.response_operator.SparseFactor.ahead`): the visited
-row, a first tangent's sibling and spin row (rows ``i + 1`` and ``i + 2`` at its visit), a unit's pair."""
+WINDOW_AHEAD = 3
+"""The rows past a group's last whose words a grouped run's visits read: a contact unit's test of its pair and of a
+spin row (rows ``i + 1`` to ``i + 3``). A warp's window (:func:`row_window`) holds them with the group's rows."""
 
 
 def packed_operator(
@@ -2410,7 +2394,8 @@ def group_rows(
     """A grouped world's dense rows (:class:`.row_slots.RowGroups`) by its block: the rows before its first group (the
     topology's: limits, links, mimics) in order on the first warp, then its colors in turn, a color's groups a warp
     each, its rows in order (``loop(begin, end, pad)``: the rows ``[begin, end)``), a barrier after each. A color's
-    groups share no tree, so they write no coordinate another reads: the colors' order is the sweep's.
+    groups share no tree, so they write no coordinate another reads: the colors' order is the sweep's. A group's rows
+    are contact rows (:data:`GROUP_KINDS`, ``loop(..., group=True)``), the topology rows' any kind.
 
     Over a world's ``group`` of blocks (:func:`worlds`' ranks) the world's block (rank 0) runs the topology rows, then
     opens the sweep (its job words, :data:`WIDE_JOB`), which the other blocks take, the world's end last. The world's
@@ -2432,7 +2417,7 @@ def group_rows(
     }}
     __syncthreads();"""
     if not group:
-        run = loop("row_begin", "row_end", inner + "    ")
+        run = loop("row_begin", "row_end", inner + "    ", group=True)
         colors = f"""    for (int color = 0; color < group_colors; ++color) {{
         const int color_first = group_offsets[color], color_end = group_offsets[color + 1];
         for (int row_group = color_first + warp; row_group < color_end; row_group += {GROUP_WARPS}) {{
@@ -2460,7 +2445,7 @@ __syncwarp();
 """
     posts = tuple((f"leave_{s}", f"&tree_run[tree_{s}]", f"stamp | (before_{s} + 1)") for s in "ab")
     start = f"{indent(window, inner)}\n" if window else ""
-    run = loop("row_begin", "row_end", inner + "    ", ready, windowed=bool(window))
+    run = loop("row_begin", "row_end", inner + "    ", ready, windowed=bool(window), group=True)
     meet = GROUP_BARRIER.format(vote="__syncthreads_or(iteration_changed != 0)")
     colors = f"""    for (;;) {{
     // The world's block opens the sweep (its topology rows ran); the others take it, or the world's end.
@@ -2916,26 +2901,32 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         pad="        ",
     )
     if grouped:
-        # A run of the world's rows: the topology rows on the first warp, then each group's on its warp. Where the
-        # velocity lies in global memory and the records stream, a run's visits carry the velocity they kept
-        # (Velocity.carried) and load the next visit's operands while a visit runs (RUN_AHEAD).
-        run_rows, run_op = dense, dense_op
+        # A run of the world's rows in plain slot order, a visit loading its own record (the block's other warps hide a
+        # warp's latency): the topology rows on the first warp, then each group's contact rows on its warp, every row
+        # by its kind's step (TOPOLOGY_KINDS, GROUP_KINDS). Where the velocity lies in global memory, a group's visits
+        # carry the velocity they kept (Velocity.carried); the topology rows' run, a few rows of their own supports,
+        # carries none (its carried state would hold registers across the groups' runs).
+        run_rows, group_op = dataclasses.replace(dense, pipelined=False), dense_op
         if dense_op.keeps_velocity and dense_op.key is not None:
-            run_rows = dataclasses.replace(dense, ahead=RUN_AHEAD_WORDS, patch=RUN_PATCH_NORMALS)
-            velocity = dataclasses.replace(dense_op.velocity, carried=True)
-            run_op = dataclasses.replace(dense_op, velocity=velocity, ahead=RUN_AHEAD_ENTRIES)
+            group_op = dataclasses.replace(dense_op, velocity=dataclasses.replace(dense_op.velocity, carried=True))
             if sweep.contact_units:
-                units = unit_text(run_rows, run_op)
+                units = unit_text(run_rows, group_op)
         # Over a world's group of blocks each group's rows at its warp's window where the stage holds the windows
         # (row_window); the topology rows at their place.
         windowed_rows = dataclasses.replace(run_rows, window=True) if sweep.windowed else run_rows
-        windowed_op = dataclasses.replace(run_op, factor=window_entries(max_row_dofs)) if sweep.windowed else run_op
+        windowed_op = dataclasses.replace(group_op, factor=window_entries(max_row_dofs)) if sweep.windowed else group_op
         windowed_units = unit_text(windowed_rows, windowed_op) if sweep.windowed and sweep.contact_units else units
 
-        def run_loop(begin: str, end: str, pad: str, ready: str = "", windowed: bool = False) -> str:
+        def run_loop(
+            begin: str, end: str, pad: str, ready: str = "", windowed: bool = False, group: bool = False
+        ) -> str:
+            if not group:
+                return rows_block(
+                    run_rows, dense_op, laws, end=end, begin=begin, ready=ready, kinds=TOPOLOGY_KINDS, pad=pad
+                )
             return rows_block(
                 windowed_rows if windowed else run_rows,
-                windowed_op if windowed else run_op,
+                windowed_op if windowed else group_op,
                 laws,
                 metric=metric,
                 formed=dense_record,
@@ -2943,6 +2934,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
                 end=end,
                 begin=begin,
                 ready=ready,
+                kinds=GROUP_KINDS,
                 pad=pad,
             )
 

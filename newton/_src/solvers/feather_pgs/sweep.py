@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import re
 from collections.abc import Callable, Sequence
 from typing import ClassVar, Protocol
 
@@ -139,13 +138,10 @@ class WorldRows:
     capacity."""
     floor: int = 0
     """The dense rows of the worlds an earlier launch's head holds (:attr:`.sweep_routes.RowPlaces.dense_floor`)."""
-    ahead: tuple[tuple[str, int], ...] = ()
-    """Rows a visit reads the kind and parent word of (their expressions, each with its offset ``k`` from the visited
-    row ``i``) that its run loaded while the visit before ran (:func:`_visit_pipeline`): a read of one takes the
-    run's register ``held_w{k}``, the word its load would read."""
-    patch: int = 0
-    """The normals of a patch ring a run's visit takes together (:func:`patch_run`): a ring that opens at the visited
-    row and closes within them is visited whole, its rows' operands loaded at once; ``0``: a visit a row."""
+    pipelined: bool = True
+    """Streamed records load a row ahead, with the impulses the next visit reads (:func:`_visit_pipeline`); without it
+    the rows run in plain slot order, each visit loading its own record (:func:`_plain_run`: a grouped run, whose
+    warp's latency the block's other warps hide, :func:`.sweep_routes.group_rows`)."""
     fenced: bool = False
     """In place (``stream``), each row's impulse is stored only by the warp whose run holds the row, and the runs' fences
     (or the block's barriers) order every other reader: reads go through a cached view (:attr:`readings`), stores
@@ -257,9 +253,6 @@ class WorldRows:
         """Word ``word`` of row ``row``'s record: a staged row's from the stage, the visited row's from its registers."""
         if not self.record:
             return f"s_rec_dense[{self.staged_words.index(word) * self.staged_rows} + ({row})]"
-        held = dict(self.ahead).get(row) if word == 3 else None
-        if held is not None:
-            return f"held_w{held}"
         if row == self.VISITED:
             if word >= self.words:
                 raise ValueError(f"a record of {self.words} words has no word {word}")
@@ -881,9 +874,6 @@ class RowContext:
     root: Callable[[str], str] | None = None
     """A row's bound of ``sqrt(A_ii)`` as its streamed record holds it (:meth:`WorldRows.idle_root`); ``None``: the
     growth forms it from the row's diagonal."""
-    kept_record: str | None = None
-    """Where it holds, a first tangent's record is the run's registers (``ring_m0`` to ``ring_m3``: the record of the
-    patch ring its visit took whole, :func:`patch_run`), not loaded at its visit; ``None``: always loaded."""
     pair_residual: bool = False
     """A friction pair reduces its first tangent's residual again with the pair's terms
     (:func:`_pair_terms` with ``own``) and solves on it in place of the row's: the free-body loop's
@@ -1405,15 +1395,6 @@ def _record_loads(ctx: RowContext, kind: str, pad: str, *, torsion: bool) -> str
         f"    {m1} = friction_record[1];",
         *(spin if torsion else ()),
     ]
-    if ctx.kept_record is not None:
-        kept = "    " + " ".join(f"{m} = ring_m{k};" for k, m in enumerate(FORMED_RECORD))
-        loads = [
-            f"    if ({ctx.kept_record}) {{",
-            f"    {kept}",
-            "    } else {",
-            *indent("\n".join(loads), "    ").split("\n"),
-            "    }",
-        ]
     lines = [f"float4 {m0}, {m1}, {m2}, {m3};", f"if ({kind} == {ROW_FRICTION}) {{", *loads, "}"]
     return indent("\n".join(lines), pad)
 
@@ -2525,19 +2506,11 @@ of rows ``i - 1`` (a first tangent's normal, its patch ring's first), ``i``, ``i
 second tangent, for its zero pair's test, and spin row)."""
 
 
-def _visit_load(rows: WorldRows, row: str, begin: str, end: str, torsion: bool, indent: str, op=None) -> str:
+def _visit_load(rows: WorldRows, row: str, begin: str, end: str, torsion: bool, indent: str) -> str:
     """Load what row ``row``'s visit reads first into the pipeline's registers: its record (``pre_a``, ``pre_b``), the
     impulses of :data:`HELD` that lie in ``[begin, end)`` (``pre_held_*``), and under ``torsion`` the kind word of row
-    ``row + 2``, a first tangent's spin row if it has one (``pre_probe``). A run that loads its visits' operands ahead
-    loads the kind words of :attr:`WorldRows.ahead` (``pre_w{k}``) and the entries of ``op``'s rows
-    (:attr:`.response_operator.SparseFactor.ahead`), each where it lies in the class's rows, as the visit reads it."""
+    ``row + 2``, a first tangent's spin row if it has one (``pre_probe``)."""
     lines = [rows.load_record(tuple(f"pre_{name[-1]}" for name in rows.registers), row, indent)]
-    count = "mf_contact_end" if rows.free else "m_dense"
-    for k in sorted({k for _, k in rows.ahead}):
-        at = f"({row}) + {k}"
-        lines.append(f"{indent}pre_w{k} = {at} < ({count}) ? {rows.word(at, 3)} : 0;")
-    if op is not None and getattr(op, "ahead", ()):
-        lines.append(op.ahead_load(row, count, indent))
     rows_held = (
         (f"({row}) - 1", f"({row}) > ({begin})"),
         (row, ""),
@@ -2552,7 +2525,7 @@ def _visit_load(rows: WorldRows, row: str, begin: str, end: str, torsion: bool, 
     return "\n".join(lines)
 
 
-def _visit_pipeline(rows: WorldRows, end: str, begin: str, torsion: bool, op=None) -> Pipelined:
+def _visit_pipeline(rows: WorldRows, end: str, begin: str, torsion: bool) -> Pipelined:
     """A dense class's rows ``[begin, end)`` in slot order, stepping from row to row the visits read (a first
     tangent's second tangent and spin row are its visit's), each row's record and the impulses its visit reads
     (:func:`_visit_load`) loaded while the row before it is visited.
@@ -2560,18 +2533,11 @@ def _visit_pipeline(rows: WorldRows, end: str, begin: str, torsion: bool, op=Non
     A row's visit stores only its own impulses (its pair's and spin row's with a first tangent), all before the next
     row, so the loaded impulses are those a load at the next row's visit reads, but one: the next row's normal
     ``i - 1`` (its patch ring's first) when it is the row just visited, which the visit's store sets
-    (:func:`row_step`). The visits read the same values in the same order: a move. A run on ``op`` that carries its
-    velocity (:attr:`.response_operator.Velocity.carried`) declares it, and one that loads its visits' operands ahead
-    (:attr:`WorldRows.ahead`, :attr:`.response_operator.SparseFactor.ahead`) loads them with the record."""
-    ahead = op is not None and bool(getattr(op, "ahead", ()))
-    words = sorted({k for _, k in rows.ahead})
+    (:func:`row_step`). The visits read the same values in the same order: a move."""
 
     def consume(row: str, indent: str) -> str:
         lines = [f"{indent}const int4 {name} = pre_{name[-1]};" for name in rows.registers]
         lines += [f"{indent}const float {name} = pre_{name};" for name in HELD]
-        lines += [f"{indent}const int held_w{k} = pre_w{k};" for k in words]
-        if ahead:
-            lines.append(op.ahead_take(indent))
         spin = ""
         if torsion:
             lines.append(f"{indent}const int held_probe = pre_probe;")
@@ -2583,7 +2549,7 @@ def _visit_pipeline(rows: WorldRows, end: str, begin: str, torsion: bool, op=Non
         lines += [
             f"{indent}pipe_next = {kind} == {ROW_FRICTION} && {row} == {parent} + 1 ? {row} + 2{spin} : {row} + 1;",
             f"{indent}if (pipe_next < {end}) {{",
-            _visit_load(rows, "pipe_next", begin, end, torsion, indent + "    ", op),
+            _visit_load(rows, "pipe_next", begin, end, torsion, indent + "    "),
             f"{indent}}}",
         ]
         return "\n".join(lines)
@@ -2594,21 +2560,13 @@ def _visit_pipeline(rows: WorldRows, end: str, begin: str, torsion: bool, op=Non
         # A contact unit consumes its pair (unit_visit): the loop steps past it, the row after it loaded instead.
         taken = (
             f"{pad}const auto UNIT_TAKEN = [&](const int next) {{\n{pad}    pipe_next = next;\n"
-            f"{pad}    if (next < {end}) {{\n{_visit_load(rows, 'next', begin, end, torsion, pad + '        ', op)}\n"
+            f"{pad}    if (next < {end}) {{\n{_visit_load(rows, 'next', begin, end, torsion, pad + '        ')}\n"
             f"{pad}    }}\n{pad}}};\n"
         )
-        state = [op.carry_state(pad)] if op is not None and op.carries else []
-        state += [f"{pad}int {', '.join(f'pre_w{k} = 0' for k in words)};"] if words else []
-        state += [op.ahead_state(pad)] if ahead else []
-        if rows.patch:
-            # The pooled load of the patch ring a visit took whole, at its anchor (patch_run).
-            state += [f"{pad}int ring_row = -1;", f"{pad}float ring_value = 0.0f;"]
-            state += [f"{pad}float4 {', '.join(f'ring_m{k}' for k in range(len(FORMED_RECORD)))};"]
-        declared = "".join(f"{line}\n" for line in state)
         return (
             f"{pad}int4 {', '.join(f'pre_{name[-1]}' for name in rows.registers)};\n{pad}float {held};\n{probe}"
-            f"{declared}{pad}int pipe_next = {begin};\n{taken}"
-            f"{pad}if ({end} > {begin}) {{\n{_visit_load(rows, begin, begin, end, torsion, pad + '    ', op)}\n{pad}}}"
+            f"{pad}int pipe_next = {begin};\n{taken}"
+            f"{pad}if ({end} > {begin}) {{\n{_visit_load(rows, begin, begin, end, torsion, pad + '    ')}\n{pad}}}"
         )
 
     return Pipelined(end, prologue, consume, begin, step="i = pipe_next")
@@ -2629,8 +2587,7 @@ def row_step(
     formed: Callable[[str], str] | None = None,
     reach: str | None = None,
     pipelined: bool = False,
-    keep: str | None = None,
-    admitted: bool = False,
+    block: bool = False,
     pad: str = "            ",
 ) -> str:
     """Row ``i``'s step in a row loop over a store's rows ``[0, end)``: its kind read from the store, the schedule's
@@ -2652,11 +2609,11 @@ def row_step(
       sparse-diagonal sweep's chains);
     - ``pipelined``: the loop loaded the row's impulses, its patch ring's first and its spin row's kind while the row
       before it was visited (:func:`_visit_pipeline`, :data:`HELD`); a store of the row before the next one's (its
-      normal) sets that row's loaded impulse, and ``keep`` names a register the visited row's store sets too (a patch
-      ring's normal, :func:`patch_run`). A run that takes its patch rings whole (:attr:`WorldRows.patch`) pools a
-      ring its visit closed from the visit's registers (``ring_row``, ``ring_value``), not by its walk: the same
-      values in the same order;
-    - ``admitted``: the schedule tested the row's diagonal already (a patch ring taken whole), so the visit does not.
+      normal) sets that row's loaded impulse;
+    - ``block``: a first tangent's visit (``kind`` friction) reads its block's impulses, its row's, its pair's second
+      tangent's and its spin row's, at its admission, ahead of its ring's walk, where its zero pair's test and law
+      read them as the pipelined visit's (``held_row``, ``held_sib``, ``held_spin``), and steps its run past the block
+      (``visit_next``: the plain run, :func:`_plain_run`).
 
     A spin row is skipped first (solved with its pair, here or in the triple phase), then ``admission``, the
     schedule's own skips; with ``reach`` (the live order's bound of the
@@ -2678,23 +2635,28 @@ def row_step(
         loaded = {"i": "held_row", "i + 1": "held_sib", "spin": "held_spin"}
 
         def store(row: str, value: str) -> str:
-            kept = f" {keep} = {value};" if keep is not None and row == "i" else ""
-            return f"{{ {rows.store(row, value)} if (({row}) == pipe_next - 1) pre_held_parent = {value};{kept} }}"
-
-        def ring_load(parent: str, load: str | None = None) -> str:
-            walk = rows.ring_load(parent, load or "held_parent")
-            return f"({parent} == ring_row ? ring_value : {walk})" if rows.patch else walk
+            return f"{{ {rows.store(row, value)} if (({row}) == pipe_next - 1) pre_held_parent = {value}; }}"
 
         # A visited first tangent's normal is row i - 1, and its spin row, if any, row i + 2.
         ctx = dataclasses.replace(
             ctx,
             load=lambda row: loaded.get(row) or rows.load(row),
             store=store,
-            ring_load=ring_load,
-            kept_record="parent == ring_row" if rows.patch and formed is not None else None,
+            ring_load=lambda parent, load=None: rows.ring_load(parent, load or "held_parent"),
             spin_row=lambda parent: f"(i + 2 < ({end}) && (held_probe & 0xFFFF) == {ROW_TORSION} ? i + 2 : -1)",
         )
     hold = {}
+    if block:
+        if kind != ROW_FRICTION or pipelined or held:
+            raise ValueError("a first tangent's visit of a plain run holds its block's impulses")
+        loaded = {"i": "held_row", "i + 1": "held_sib", "spin": "held_spin"}
+        ctx = dataclasses.replace(ctx, load=lambda row: loaded.get(row) or rows.load(row))
+        spin = f"spin >= 0 ? {rows.load('spin')} : 0.0f" if laws.torsion else "0.0f"
+        after = "(spin >= 0 ? spin : parent + 2) + 1" if laws.torsion else "parent + 3"
+        hold = {
+            "hold": f"visit_next = {after};\n"
+            f"const float held_row = {rows.load('i')}, held_sib = {rows.load('i + 1')}, held_spin = {spin};"
+        }
     if held:
         registers = {"i": "row_impulse", "sib": "pair_impulse"}
         ctx = dataclasses.replace(ctx, load=lambda row: registers.get(row) or rows.load(row))
@@ -2709,174 +2671,13 @@ def row_step(
         ctx,
         dataclasses.replace(laws, torsion=False) if triple_phase else laws,
         parent=rows.parent("i") if parent is None else parent,
-        check=None if admitted else "denom",
+        check="denom",
         declare=f"float denom = {rows.diag('i')};",
         keep_next="pair_impulse" if held else None,
         pad=pad,
         **hold,
     )
     return indent("\n".join(line for line in head if line), pad) + "\n" + visit
-
-
-def patch_run(rows: WorldRows, op, laws: RowLaws, step: dict, *, end: str, pad: str) -> str:
-    """A patch ring's normals in one visit of a pipelined run (:func:`_visit_pipeline`) whose rows take their patch
-    rings whole (:attr:`WorldRows.patch`): a contact normal whose ring opens at the next row (its parent word) finds
-    the ring's anchor from the words the run loaded ahead (each normal's parent the next row's, the anchor's the
-    visited row), loads the records, impulses and ``Z`` entries of the ring's other normals at once, steps itself,
-    and where the ring closes within the window and its anchor's pair has a spin row (so no contact unit takes the
-    anchor, :func:`unit_visit`) steps the ring's other normals in turn, each by the normal's row step on its rows' registers (:func:`row_step`: the text, arithmetic and
-    order of a visit a row), then pools the ring's load at its anchor in ring order (``ring_row``, ``ring_value``) for
-    its pair's visit, which the run loads next (``UNIT_TAKEN``) with the anchor's record. A ring is taken whole where
-    its normals share the visited normal's support (their records' key words) and every diagonal is positive: the
-    later normals step on the support and velocity the first one's visit carries (:attr:`Velocity.kept`), with no key
-    test, lookup or diagonal test of their own. Any other ring steps on a row a visit. Bit for bit the visits a row:
-    what it removes is a load's wait, a support's test and a diagonal's test a normal and the pair's walk of the ring."""
-    window = rows.patch
-    words = {k for _, k in rows.ahead}
-    held_z = {k for _, k in op.ahead}
-    held_impulse = {1: "held_sib", 2: "held_spin"}
-    contact = ROW_CONTACT
-
-    def word(r: int) -> str:
-        return f"held_w{r}" if r in words else (f"patch_a{r}.w" if r < window else f"patch_w{r}")
-
-    def parent(r: int) -> str:
-        """Normal ``r``'s parent: its kind word's high half, or a split record's parent word (read where the test
-        reaches it)."""
-        return rows.word(f"patch_head + {r}", rows.parent_word) if rows.split else f"({rows.parent_of(word(r))})"
-
-    def quads(r: int) -> tuple[str, ...]:
-        """Normal ``r``'s record registers, a quad each, as the visited row's (:attr:`WorldRows.registers`)."""
-        return tuple(f"patch_{name[-1]}{r}" for name in rows.registers)
-
-    # A ring's later normals step on the support its first normal's visit carries (Velocity.kept), their diagonals
-    # tested where the ring is taken whole (``one``).
-    kept_op = dataclasses.replace(op, velocity=dataclasses.replace(op.velocity, kept=True))
-
-    def registered(expression: str, r: int) -> str:
-        """``expression`` of the visited row's record registers as normal ``r``'s registers hold it."""
-        for name in rows.registers:
-            expression = re.sub(rf"\b{name}\b", f"patch_{name[-1]}{r}", expression)
-        return expression
-
-    def one(r: int) -> str:
-        """Whether the ring of normals ``0..r`` is on the visited normal's support and every diagonal passes the visit's
-        test (not at or below zero)."""
-        terms = [f"!({rows.diag('i')} <= 0.0f)"]
-        for m in range(1, r + 1):
-            terms += [f"{registered(key, m)} == {key}" for key in op.key("i")]
-            terms.append(f"!({registered(rows.diag('i'), m)} <= 0.0f)")
-        return " && ".join(terms)
-
-    def normal(r: int) -> str:
-        visit = row_step(
-            rows,
-            kept_op if r else op,
-            laws,
-            **step,
-            kind=contact,
-            pipelined=True,
-            keep=f"patch_new{r}",
-            admitted=bool(r),
-            pad="    ",
-        )
-        z = f"held_z{r}[q]" if r in held_z else f"patch_z{r}[q]"
-        impulse = held_impulse.get(r, f"patch_impulse{r}")
-        bind = (
-            [
-                f"const int i = patch_head + {r};",
-                f"const int4 {', '.join(f'{name} = {quad}' for name, quad in zip(rows.registers, quads(r), strict=True))};",
-                f"const float held_row = {impulse};",
-                f"float held_z0[{op.entries}];",
-                op.entries_loop(f"held_z0[q] = {z};", "", entry=False),
-            ]
-            if r
-            else []
-        )
-        body = [*bind, f"patch_new{r} = held_row;"]
-        body += ["for (int once = 0; once < 1; ++once) {", visit, "}"]
-        return "{\n" + indent("\n".join(body), "    ") + "\n}"
-
-    # The ring's anchor: the first row of the window whose parent is the visited row, each before it the next's.
-    lines = ["const int patch_head = i;", "int patch_anchor = 0;", "bool patch_open = true;"]
-    for r in range(1, window):
-        w = word(r)
-        member = f"patch_head + {r} < ({end}) && ({w} & 0xFFFF) == {contact}"
-        lines += [
-            "if (patch_open) {",
-            f"    if ({member} && {parent(r)} == patch_head) {{",
-            f"        patch_anchor = {r};",
-            "        patch_open = false;",
-            f"    }} else if (!({member} && {parent(r)} == patch_head + {r + 1})) {{",
-            "        patch_open = false;",
-            "    }",
-            "}",
-        ]
-    # The ring's other normals' operands: the next row's record the run loaded for it (the visited normal's next is
-    # its next row), the others' loaded here, each where the ring holds it.
-    loaded = ", ".join(f"patch_{name[-1]}1 = pre_{name[-1]}" for name in rows.registers)
-    lines.append(f"const int4 {loaded};")
-    for r in range(2, window):
-        at = f"patch_head + {r}"
-        empty = ("make_int4(0, 0, 0, -1)", *("make_int4(0, 0, 0, 0)" for _ in quads(r)[1:]))
-        lines.append(f"int4 {', '.join(f'{quad} = {value}' for quad, value in zip(quads(r), empty, strict=True))};")
-        if r not in held_impulse:
-            lines.append(f"float patch_impulse{r} = 0.0f;")
-        if r not in held_z:
-            lines.append(f"float patch_z{r}[{op.entries}] = {{{', '.join('0.0f' for _ in range(op.entries))}}};")
-        lines.append(f"if ({r} <= patch_anchor) {{")
-        lines.append(rows.load_record(quads(r), at, "    "))
-        if r not in held_impulse:
-            lines.append(f"    patch_impulse{r} = {rows.peek(at)};")
-        if r not in held_z:
-            guard = f"entry < {op.width} ? " if op.lanes.parallel else ""
-            load = f"patch_z{r}[q] = {guard}{op.factor(f'({at})', 'entry')}{' : 0.0f' if guard else ''};"
-            lines.append(op.entries_loop(load, "    "))
-        lines.append("}")
-    # The kind words of the rows an anchor's spin row can take that the run did not load ahead.
-    for r in range(window, window + 3):
-        if r not in words:
-            lines.append(
-                f"const int patch_w{r} = patch_anchor + 3 == {r} && patch_head + {r} < ({end}) ? "
-                f"{rows.word(f'patch_head + {r}', 3)} : -1;"
-            )
-    lines += [f"float {', '.join(f'patch_new{r} = 0.0f' for r in range(window))};"]
-    # A ring whose anchor's pair has a spin row: no contact unit takes its anchor (unit_visit), so its rows are the
-    # visits a row of normals, then the pair's triple. Its pair's operands and its anchor's record load as soon as the
-    # anchor is known: before the visited normal where the run loaded the words that tell it, else after.
-    taken = ["UNIT_TAKEN(patch_head + patch_anchor + 1);"]
-    if step.get("formed") is not None:
-        # The anchor's record for its pair's visit (RowContext.kept_record).
-        record = step["formed"]("(patch_head + patch_anchor)")
-        taken += [f"const float4* const ring_record = reinterpret_cast<const float4*>({record});"]
-        taken += [f"ring_m{k} = ring_record[{k}];" for k in range(len(FORMED_RECORD))]
-    early = [r for r in range(1, window) if r + 3 in words]
-    late = [r for r in range(1, window) if r + 3 not in words]
-
-    def triple(anchors: list[int], flag: str) -> list[str]:
-        return [f"bool {flag} = false;"] + [
-            f"if (patch_anchor == {r} && patch_head + {r + 3} < ({end}) && ({word(r + 3)} & 0xFFFF) == {ROW_TORSION}"
-            f" && {one(r)}) {flag} = true;"
-            for r in anchors
-        ]
-
-    lines += triple(early, "patch_triple")
-    lines += ["if (patch_triple) {", indent("\n".join(taken), "    "), "}"]
-    # The visited normal, while the window's loads are in flight.
-    lines.append(normal(0))
-    if late:
-        lines += triple(late, "patch_late")
-        lines += ["if (patch_late) {", indent("\n".join([*taken, "patch_triple = true;"]), "    "), "}"]
-    ring = [f"float ring = patch_new{window - 1};"]
-    ring += [f"if (patch_anchor == {r}) ring = patch_new{r};" for r in range(1, window - 1)]
-    ring += [f"if ({m} < patch_anchor) ring += patch_new{m};" for m in range(window - 1)]
-    ring += ["ring_row = patch_head + patch_anchor;", "ring_value = ring;"]
-    closed = [f"if ({r} <= patch_anchor) {{\n{indent(normal(r), '    ')}\n}}" for r in range(1, window)]
-    closed += ring
-    lines += ["if (patch_triple) {", indent("\n".join(closed), "    "), "}", "SYNC();", "continue;"]
-    head = f"{rows.kind('i')} == {contact} && {rows.parent('i')} == i + 1 && i + 1 < ({end})"
-    text = f"// A patch ring that opens here: its normals in this visit (patch_run).\nif ({head}) {{\n"
-    return indent(text + indent("\n".join(lines), "    ") + "\n}", pad)
 
 
 def _unit_hooks(rows: WorldRows) -> str:
@@ -2901,14 +2702,15 @@ def rows_block(
     live: tuple[Velocity, str] | None = None,
     begin: str = "0",
     ready: str = "",
+    kinds: tuple[int, ...] = (),
     pad: str = "        ",
 ) -> str:
     """The Gauss-Seidel loop over a world's rows of one class ``[begin, end)`` in slot order (:class:`WorldRows`): the
     dense rows on packed rows (:class:`.response_operator.SparseFactor`, to ``m_dense``), each by the row step
     (:func:`row_step`), the free bodies' on their ``Z`` (:func:`.sweep_routes.free_body_rows`, to
-    ``mf_contact_end``). Where the rows' records stream, the loop is software-pipelined: each row's record (and, for
-    the free bodies' operator, this lane's entry of its ``Z``) loads a row ahead (``pre_a``, ``pre_b``, ``pre_z``), and
-    the visit takes them as ``rec_a``, ``rec_b`` and ``cur_z``.
+    ``mf_contact_end``). Where the rows' records stream, the loop is software-pipelined (:attr:`WorldRows.pipelined`):
+    each row's record (and, for the free bodies' operator, this lane's entry of its ``Z``) loads a row ahead
+    (``pre_a``, ``pre_b``, ``pre_z``), and the visit takes them as ``rec_a``, ``rec_b`` and ``cur_z``.
 
     ``admission`` holds the block's own skips, run after the row's kind is read. A dense friction pair's second
     tangent shares its first tangent's entries: the first tangent's residual reduces the pair's terms with its own
@@ -2922,9 +2724,10 @@ def rows_block(
     rows read, its coordinates' count and the kinds ``admission`` passes): the dense rows step to the rows that can act
     (:class:`LiveOrder`), on a
     bound of the velocity formed at the loop's start (:func:`idle_reach`) and grown at each of its applies, which are
-    the only ones inside it. ``ready``: what a pipelined run of dense rows waits for once its first row's operands are
-    loading, before its first visit (native lines at the loop's indent; a grouped run's trees,
-    :func:`.sweep_routes.group_rows`).
+    the only ones inside it. ``ready``: what a run of dense rows whose records stream waits for before its first visit,
+    once a pipelined run's first row's operands are loading (native lines at the loop's indent; a grouped run's trees,
+    :func:`.sweep_routes.group_rows`). ``kinds``: the row kinds the rows hold, where the data bounds them (a grouped
+    world's groups hold its contact rows), each visited by its own kind's step (:func:`_plain_run`); empty: any kind.
     """
     inner = pad + "    "
     if end is None:
@@ -2937,7 +2740,7 @@ def rows_block(
     if begin != "0" and (live is not None or selected or rows.free):
         raise ValueError("a run of rows from a row past the first is a dense loop in slot order")
     if ready and (live is not None or selected or rows.free or not rows.record):
-        raise ValueError("a run waits once its first row's operands are loading: a pipelined run of dense rows")
+        raise ValueError("a run waits before its first visit: a run of dense rows whose records stream")
     if live is not None:
         order = LiveOrder(end, rows, "idle_reach", laws.torsion)
         visit = row_step(rows, op, laws, **step, reach="idle_reach", pad=order.inner(pad + "    "))
@@ -2950,13 +2753,15 @@ def rows_block(
         visit = f"{indent(unit, inner)}\n{visit}" if unit else visit
         visit = f"{inner}{_unit_hooks(rows)}\n{visit}" if unit else visit
         return order.wrap(indent(rows.visit("i"), inner) + "\n" + visit if rows.record else visit, pad)
+    if not rows.free and not rows.pipelined:
+        return _plain_run(rows, op, laws, step, unit=unit, kinds=kinds, begin=begin, ready=ready, pad=pad)
+    if kinds:
+        raise ValueError("a loop visits its rows by their kinds in plain slot order (WorldRows.pipelined)")
     if not rows.free:
         visit = row_step(rows, op, laws, **step, pipelined=rows.record, pad=inner)
-        if rows.patch:
-            visit = f"{patch_run(rows, op, laws, step, end=end, pad=inner)}\n{visit}"
         visit = f"{indent(unit, inner)}\n{visit}" if unit else visit
         if rows.record:
-            pipeline = _visit_pipeline(rows, end, begin, laws.torsion, op)
+            pipeline = _visit_pipeline(rows, end, begin, laws.torsion)
             return f"{pad}{{\n{pipeline.wrap(visit, pad, indent(ready, pad))}\n{pad}}}"
         visit = f"{inner}{_unit_hooks(rows)}\n{visit}" if unit else visit
         return SlotOrder(end, begin).wrap(visit, pad)
@@ -2986,6 +2791,56 @@ def rows_block(
         row_visit(ctx, laws, parent=rows.visited_parent(), check="mf_diag", declare="", pad=inner),
     ]
     return f"{pad}{{\n{_record_pipeline(rows, op, end).wrap(chr(10).join(line for line in body if line), pad)}\n{pad}}}"
+
+
+def _plain_run(
+    rows: WorldRows,
+    op,
+    laws: RowLaws,
+    step: dict,
+    *,
+    unit: str,
+    kinds: tuple[int, ...],
+    begin: str,
+    ready: str,
+    pad: str,
+) -> str:
+    """A run of a class's dense rows ``[begin, end)`` in plain slot order (:attr:`WorldRows.pipelined` false), its rows
+    of the ``kinds`` the data bounds them to: each visit loads its own record and is its row's kind's step
+    (:func:`row_step` of a known kind: a contact normal's or a topology row's law, a friction pair's or triple's at its
+    first tangent, whose block's impulses it reads first; a spin row is its pair's), and the run steps past the rows a
+    visit takes (a contact unit's pair, ``UNIT_TAKEN``; a first tangent's block, :func:`row_step`'s ``block``). A run
+    that carries its velocity (:attr:`.response_operator.Velocity.carried`) reads each visit's support once at its top
+    (:meth:`.response_operator.SparseFactor.visit_support`), its carried velocity empty at the start. ``ready`` is
+    waited for before the first visit. Each visit reads and writes what the row-by-row step does, in the same order: a
+    move."""
+    if not kinds:
+        raise ValueError("a plain run visits its rows by their kinds")
+    inner = pad + "    "
+    top = [rows.visit("i").rstrip("\n")] if rows.record else []
+    top.append("visit_next = i + 1;")
+    if op.carries:
+        top.append(op.visit_support("i", ""))
+    if unit:
+        impulse = rows.load("i + k")
+        top.append(
+            "const auto UNIT_TAKEN = [&](const int row) { visit_next = row; }; "
+            f"const auto UNIT_IMPULSE = [&](const int k) {{ return {impulse}; }};"
+        )
+    first_tangent = {"parent": rows.parent("i"), "block": True}
+    steps = {
+        k: row_step(rows, op, laws, **step, kind=k, **(first_tangent if k == ROW_FRICTION else {}), pad=inner + "    ")
+        for k in kinds
+        if k != ROW_TORSION
+    }
+    branches = " else ".join(f"if (row_kind == {k}) {{\n{text}\n{inner}}}" for k, text in steps.items())
+    visit = f"{inner}const int row_kind = {rows.kind('i')};\n{inner}{branches}"
+    visit = f"{indent(unit, inner)}\n{visit}" if unit else visit
+    body = indent("\n".join(top), inner) + "\n" + visit
+    carry = f"{op.carry_state(pad)}\n" if op.carries else ""
+    end = step["end"]
+    loop = f"{pad}for (int i = {begin}, visit_next = {begin}; i < {end}; i = visit_next) {{\n{body}\n{pad}}}"
+    return f"{pad}{{\n{carry}{indent(ready, pad)}{loop}\n{pad}}}"
 
 
 def triple_phase(

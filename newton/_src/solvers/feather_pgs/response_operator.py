@@ -110,9 +110,6 @@ class Velocity:
     stored and their coordinates (``carry_v``, ``carry_i``) with its support's key (``carry_key``), and a visit on the
     same support reads them there instead of its coordinates' and velocity's round trips (the values its loads would
     read: only the run's own applies write them). The run declares them (:meth:`SparseFactor.carry_state`)."""
-    kept: bool = False
-    """A carried velocity a visit takes without testing its key: the visit before it on the run was on its support (a
-    patch ring's later normals, which the run takes whole only on one support, :func:`.sweep.patch_run`)."""
 
     def at(self, index: str) -> str:
         return f"{self.array}[{index}]"
@@ -321,10 +318,6 @@ class SparseFactor(ResponseOperator):
     key: Callable[[str], tuple[str, ...]] | None = None
     """The words of row ``row`` that its coordinates ``index(row, entry)`` are a function of: rows of equal keys have
     one support (a carried velocity's test, :attr:`Velocity.carried`)."""
-    ahead: tuple[tuple[str, int], ...] = ()
-    """Rows a visit reads (their expressions, each with its offset ``k`` from the visited row ``i``) whose entries its
-    run loaded while the visit before ran: a read of one takes this lane's register ``held_z{k}[q]`` (the run's,
-    :meth:`ahead_state`), the value its load would read."""
 
     @property
     def width(self) -> int:
@@ -341,36 +334,10 @@ class SparseFactor(ResponseOperator):
         return entry if self.dense else self.index(_operand(row), entry)
 
     def element(self, row: str, entry: str = "entry") -> str:
-        """Row ``row``'s value at entry ``entry`` (a row loaded ahead: its register, :attr:`ahead`)."""
+        """Row ``row``'s value at entry ``entry``."""
         if self.dense:
             return f"{self.local}[{_operand(row)} * {self.dense} + {entry}]"
-        held = dict(self.ahead).get(_operand(row))
-        if held is not None and entry == "entry":
-            return f"held_z{held}[q]"
         return self.factor(_operand(row), entry)
-
-    def ahead_state(self, indent: str) -> str:
-        """Declare the registers a run loads its next visit's entries into (:attr:`ahead`), zero."""
-        rows = sorted({k for _, k in self.ahead})
-        zero = ", ".join("0.0f" for _ in range(self.entries))
-        return "\n".join(f"{indent}float pre_z{k}[{self.entries}] = {{{zero}}};" for k in rows)
-
-    def ahead_take(self, indent: str) -> str:
-        """Take the visit's entries from the run's registers (:attr:`ahead`), before its next visit's load."""
-        rows = sorted({k for _, k in self.ahead})
-        lines = [f"{indent}float {', '.join(f'held_z{k}[{self.entries}]' for k in rows)};"]
-        body = "\n".join(f"held_z{k}[q] = pre_z{k}[q];" for k in rows)
-        return "\n".join(lines) + "\n" + self.entries_loop(body, indent, entry=False)
-
-    def ahead_load(self, row: str, count: str, indent: str) -> str:
-        """Load the entries of the rows :attr:`ahead` reads for a visit of row ``row`` of rows ``[0, count)``."""
-        rows = sorted({k for _, k in self.ahead})
-        guard = f" && entry < {self.width}" if self.lanes.parallel else ""
-        body = "\n".join(
-            f"pre_z{k}[q] = ({row}) + {k} < ({count}){guard} ? {self.factor(f'(({row}) + {k})', 'entry')} : 0.0f;"
-            for k in rows
-        )
-        return self.entries_loop(body, indent)
 
     def entries_loop(self, body: str, indent: str, *, entry: bool = True) -> str:
         """``body`` for each entry this lane owns, ``q`` ascending; ``entry`` declares the row entry."""
@@ -460,18 +427,20 @@ class SparseFactor(ResponseOperator):
             value = self.element(rows[name])
             body.append(f"const float {name}_value = {f'{condition} ? {value} : 0.0f' if condition else value};")
         carried = self.carries and keep_velocity and keep_support and reads
+        if carried and _operand(rows[names[0]]) != "i":
+            raise ValueError("a carrying run's visit reduces on its visited row's support, which it read at its top")
         if kept:
             body.append("const int index = indices[q];")
         else:
-            coordinate = self.guarded_coordinate(rows[names[0]], exists.get(names[0], ""))
-            # A visit on the support the run carries reads its coordinates and velocity there.
-            coordinate = f"carried ? carry_i[q] : ({coordinate})" if carried else coordinate
+            # A carrying run's visit reads the support it read at its top (visit_support).
+            coordinate = (
+                "support_i[q]" if carried else self.guarded_coordinate(rows[names[0]], exists.get(names[0], ""))
+            )
             body.append(f"const int index = {coordinate};")
             body += ["indices[q] = index;"] if keep_support else []
         body += [f"z_{name}[q] = index >= 0 ? {name}_value : 0.0f;" for name in loaded]
         # The sums take this lane's entries where the support has one; padding adds nothing.
-        velocity = self.velocity.at("index")
-        velocity = f"carried ? carry_v[q] : {velocity}" if carried else velocity
+        velocity = "support_v[q]" if carried else self.velocity.at("index")
         guarded = [f"const float velocity = {velocity};"] if reads else []
         if keep_velocity:
             guarded.append("velocities[q] = velocity;")
@@ -481,11 +450,6 @@ class SparseFactor(ResponseOperator):
             if f"{out}_terms" in outs:
                 guarded.append(f"{out}_terms += fabsf({product});")
         body += ["if (index >= 0) {", *("    " + line for line in guarded), "}"]
-        if carried:
-            same = " && ".join(f"carry_key[{k}] == {word}" for k, word in enumerate(self.key(rows[names[0]])))
-            lines.append(
-                "const bool carried = true;" if self.velocity.kept else f"const bool carried = carry_live && {same};"
-            )
         text = "\n".join(indent + line for line in lines) + "\n" + self.entries_loop("\n".join(body), indent)
         ladder = self.lanes.reduce(*(o for o in outs if not apart or o not in apart[1])) if reduce else ""
         if reduce and apart and self.lanes.parallel:
@@ -557,11 +521,26 @@ class SparseFactor(ResponseOperator):
             f"{indent}int carry_i[{self.entries}];\n{indent}float carry_v[{self.entries}];"
         )
 
+    def visit_support(self, row: str, indent: str) -> str:
+        """A carrying run's visit of row ``row`` (:attr:`Velocity.carried`): this lane's coordinates of its support and
+        their velocity, read once at the visit's top (``support_i``, ``support_v``): where its key is the last visit's,
+        the ones that visit carried, else at its coordinates. The visit's reductions read them there: no store comes
+        between, so they are the values their own loads would read, and the velocity's round trip leaves the chain."""
+        same = " && ".join(f"carry_key[{k}] == {word}" for k, word in enumerate(self.key(row)))
+        velocity = self.velocity.at("index")
+        body = (
+            f"const int index = carried ? carry_i[q] : ({self.guarded_coordinate(row)});\n"
+            "support_i[q] = index;\n"
+            f"support_v[q] = index >= 0 ? (carried ? carry_v[q] : {velocity}) : 0.0f;"
+        )
+        return (
+            f"{indent}const bool carried = carry_live && {same};\n"
+            f"{indent}int support_i[{self.entries}];\n{indent}float support_v[{self.entries}];\n"
+            + self.entries_loop(body, indent)
+        )
+
     def carry(self, row: str, indent: str) -> str:
-        """After a visit's applies, carry its kept velocity, coordinates and support key of row ``row`` (a visit on the
-        kept support, :attr:`Velocity.kept`, its velocity only)."""
-        if self.velocity.kept:
-            return self.entries_loop("if (indices[q] >= 0) carry_v[q] = velocities[q];", indent, entry=False)
+        """After a visit's applies, carry its kept velocity, coordinates and support key of row ``row``."""
         keys = "".join(f" carry_key[{k}] = {word};" for k, word in enumerate(self.key(row)))
         body = "carry_i[q] = indices[q];\nif (indices[q] >= 0) carry_v[q] = velocities[q];"
         return f"{indent}carry_live = true;{keys}\n" + self.entries_loop(body, indent, entry=False)
