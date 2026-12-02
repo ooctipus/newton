@@ -4,6 +4,7 @@
 """The row store's slots: each contact's admission and its rows' reservation, the contact runs that order a
 world's rows under sorted contacts, and the counts with their capacity status."""
 
+import math
 from functools import cache
 
 import numpy as np
@@ -490,8 +491,8 @@ class RowGroups:
     A group is up to :data:`GROUP_MEMBERS` body pairs of one list (with an immovable side, or the others) that touch
     the same trees, their rows together; its color the first-fit color with the largest groups first (their rows
     descending, a size's groups by their leaders, its first pairs, in the row order, the lists in turn): the least color
-    no group before it on one of its trees holds (:func:`color_largest_first`; groups re-form at every reservation,
-    so none keeps a last color as its tier). Groups
+    no group before it on one of its trees holds (:func:`_group_rows`; groups re-form at every reservation, so none
+    keeps a last color as its tier). Groups
     of one color share no tree, so a sweep steps them at once, a warp a group, their rows in order; the colors in
     turn. A world takes it at a reservation where its groups meet the rule (``min_units`` groups and ``need`` groups a
     color, the colored mapping's :class:`.sweep_units.ColoredRule`) and its colors fit a word: its contact rows are
@@ -501,12 +502,21 @@ class RowGroups:
     The tables a grouped world's sweep reads: its colors (``colors``, 0 where it is not grouped), each color's first
     group (``offsets``, the colors' count after), each group's first row (``rows``, its end after the last), rows of
     the line, and each group's places on its trees (``follows``: on its first tree, bits 0-7, and on its second, bits
-    8-15, the groups before it in the colors' order, plus 64 where one follows it), which a sweep runs it after. The reservation's scratch: each pair of the sequence's head, list, leader and place among its group's
-    (``pairs``), each leader's members' rows (``members``) and its color with its place in it (``places``), each
-    color's groups and rows (``totals``), a key table over the groups' trees and lists (``keys``, ``open``: the pairs
-    counted and the open group's leader), each tree's colors in use (``used``, zero between reservations), what the
-    warps' turns pass on (``turns``: the sequence's count and its leaders, :func:`_group_rows`), and the coloring's
-    scratch (``starts``, ``order``, ``cells``: :func:`color_largest_first`, the groups its vertices)."""
+    8-15, the groups before it in the colors' order, plus 64 where one follows it), which a sweep runs it after.
+
+    The reservation's scratch (:func:`_group_rows`, over the world's group of blocks): each pair of the sequence's
+    head, list, leader and place among its group's (``pairs``), each leader's members' rows (``members``) and its color
+    with its place in it (``places``), each color's groups and rows (``totals``); a key table over the groups' trees
+    and lists (``keys``, each key's pairs ``key_count`` and its bucket's first entry ``key_first``), each warp's range's
+    pairs (``ranges``), each pair's item, key, rank among its key's and rows (``sequence``), the keys' buckets
+    (``bucket``); the sizes present, then their ranks (``starts``), the keys' buckets in the sequence's order, then the
+    groups in the coloring's order (``order``), the counting sorts' rows of the blocks (``sorts``, a count and a weight
+    a key) and keys' totals, then first places (``bins``); each tree's places in the order (``tree_count``, zero between
+    reservations, ``tree_first``, ``tree_order``), each place's latest earlier place on each tree and whether it is the
+    tree's last (``after``), and its trees' colors in use after it (``masks``: zero until it takes its color, then its
+    own color with the earlier places' on the tree, never zero, so a mask is its own mark), each
+    tree's colors in use (``used``, zero between reservations), and the group's counters (``cells``: the buckets'
+    entries, the leaders, the largest size, the sizes, the trees' entries, the colors)."""
 
     slot: wp.array[int]
     colors: wp.array[int]
@@ -518,19 +528,31 @@ class RowGroups:
     places: wp.array2d[wp.vec4i]
     totals: wp.array2d[wp.vec2i]
     keys: wp.array2d[wp.int64]
-    open: wp.array2d[wp.vec2i]
-    used: wp.array[wp.int64]
-    turns: wp.array2d[int]
+    key_count: wp.array2d[int]
+    key_first: wp.array2d[int]
+    ranges: wp.array2d[int]
+    sequence: wp.array2d[wp.vec4i]
+    bucket: wp.array2d[int]
     starts: wp.array2d[int]
     order: wp.array2d[int]
+    sorts: wp.array2d[int]
+    bins: wp.array2d[wp.vec2i]
+    tree_count: wp.array[int]
+    tree_first: wp.array[int]
+    tree_order: wp.array2d[int]
+    after: wp.array2d[wp.vec4i]
+    masks: wp.array2d[wp.int64]
+    used: wp.array[wp.int64]
     cells: wp.array2d[int]
     min_units: int
     need: float
 
 
-def row_groups(slot, slots: int, rows: int, trees: int, min_units: int, need: float, device) -> RowGroups:
+def row_groups(slot, slots: int, rows: int, trees: int, group: int, min_units: int, need: float, device) -> RowGroups:
     """The tables of :class:`RowGroups` for ``slots`` worlds (``slot``: each world's, -1 for none) of ``rows`` dense
-    rows a line and ``trees`` trees, by the rule's ``min_units`` and ``need``; none for no slots."""
+    rows a line and ``trees`` trees, a world's reservation over a ``group`` of blocks (:func:`reserve_group`), by the
+    rule's ``min_units`` and ``need``; none for no slots. A counting sort's keys are the colors or the groups' sizes,
+    distinct sizes of rows that fit the line: at most the square root of twice its rows."""
     groups = RowGroups()
     groups.slot = wp.array(np.asarray(slot, dtype=np.int32), dtype=int, device=device)
     groups.colors = wp.zeros(slots, dtype=int, device=device)
@@ -542,12 +564,23 @@ def row_groups(slot, slots: int, rows: int, trees: int, min_units: int, need: fl
     groups.places = wp.zeros((slots, rows), dtype=wp.vec4i, device=device)
     groups.totals = wp.zeros((slots, int(GROUP_COLORS)), dtype=wp.vec2i, device=device)
     groups.keys = wp.zeros((slots, 2 * rows), dtype=wp.int64, device=device)
-    groups.open = wp.zeros((slots, 2 * rows), dtype=wp.vec2i, device=device)
-    groups.used = wp.zeros(trees, dtype=wp.int64, device=device)
-    groups.turns = wp.zeros((slots, 2), dtype=int, device=device)
+    groups.key_count = wp.zeros((slots, 2 * rows), dtype=int, device=device)
+    groups.key_first = wp.zeros((slots, 2 * rows), dtype=int, device=device)
+    groups.ranges = wp.zeros((slots, max(int(group), 1) * RESERVE_WARPS), dtype=int, device=device)
+    groups.sequence = wp.zeros((slots, rows), dtype=wp.vec4i, device=device)
+    groups.bucket = wp.zeros((slots, rows), dtype=int, device=device)
     groups.starts = wp.zeros((slots, rows + 1), dtype=int, device=device)
     groups.order = wp.zeros((slots, rows), dtype=int, device=device)
-    groups.cells = wp.zeros((slots, 2), dtype=int, device=device)
+    width = max(int(GROUP_COLORS), math.isqrt(2 * rows) + 2)
+    groups.sorts = wp.zeros((slots, 2 * max(int(group), 1) * width), dtype=int, device=device)
+    groups.bins = wp.zeros((slots, width), dtype=wp.vec2i, device=device)
+    groups.tree_count = wp.zeros(trees, dtype=int, device=device)
+    groups.tree_first = wp.zeros(trees, dtype=int, device=device)
+    groups.tree_order = wp.zeros((slots, 2 * rows), dtype=int, device=device)
+    groups.after = wp.zeros((slots, rows), dtype=wp.vec4i, device=device)
+    groups.masks = wp.zeros((slots, 2 * rows), dtype=wp.int64, device=device)
+    groups.used = wp.zeros(trees, dtype=wp.int64, device=device)
+    groups.cells = wp.zeros((slots, 8), dtype=int, device=device)
     groups.min_units = int(min_units)
     groups.need = float(need)
     return groups
@@ -751,8 +784,8 @@ def _island_ranks_before(
 
 @wp.func
 def _rank_blocks(pairs: int, spread: int, threads: int) -> int:
-    """The blocks of a world's group that rank its islands' pairs: as many as its pairs give a thread each (a block
-    more pays the ranks' meets)."""
+    """The blocks of a world's group that take its passes over its pairs (the islands' ranks, the grouped rows): as
+    many as its pairs give a thread each (a block more pays each pass's meet)."""
     return wp.min(spread, wp.max((pairs + threads - 1) // threads, 1))
 
 
@@ -1029,14 +1062,6 @@ def _tree_place(used: wp.int64, color: int) -> int:
     where a color above it follows."""
 
 
-@wp.func
-def _shares_tree(a: wp.vec2i, b: wp.vec2i) -> bool:
-    """Whether two pairs' sides (:func:`.row_records.row_sides`, the second -1 for none) share a tree."""
-    if a[0] == b[0] or a[0] == b[1]:
-        return True
-    return a[1] >= 0 and (a[1] == b[0] or a[1] == b[1])
-
-
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
     asm volatile("bar.sync %0, 64;" ::"r"(barrier) : "memory");
@@ -1068,407 +1093,6 @@ def _turn(warp: int, warps: int) -> int:
     return 1 + warp % warps
 
 
-@wp.func
-def color_largest_first(
-    vertices: wp.array[wp.vec4i],
-    count: int,
-    used: wp.array[wp.int64],
-    starts: wp.array[int],
-    order: wp.array[int],
-    cells: wp.array[int],
-    lanes: int,
-    lane: int,
-    warp: int,
-    warps: int,
-) -> int:
-    """Color a graph's vertices first-fit, the largest first; return the colors (every thread).
-
-    A vertex is ``vertices[v] = (color, side_a, side_b, size)`` for ``v < count`` (``size < 0``: not one): it holds
-    its two sides (``side_b`` -1 for none), indices of ``used``, each side's colors in use (bit ``c``: color ``c``;
-    the caller clears them after), and the routine writes its ``color``, the least color no vertex before it on one of
-    its sides holds, the vertices taken by their sizes descending, a size's in index order. A color of a sweep lasts
-    its longest vertex, so the large vertices share colors and the colors' series is short.
-
-    One rule for every vertex kind: the largest first, where a vertex that persists across colorings keeps its last
-    color as its tier (its order against the neighbours it keeps). A grouped world's groups (:func:`_group_rows`)
-    re-form from the sequence at every reservation, so none persists and the rule is this routine's first-fit, the
-    largest first; the tiers come with the first vertices that persist, a region route's body pairs.
-
-    Scratch: ``starts`` (a size's count, then its first place: the largest size plus one), ``order`` (the vertices in
-    that order: ``count``), ``cells`` (two: the largest size, the colors). Over ``warps`` warps of ``lanes`` lanes
-    (:func:`.device_preludes.lane_stride`: one on the CPU, where one thread runs the group): the counts take every
-    thread; the first warp orders (a batch of the index order at a time, a size's vertices in turn) and colors (a batch
-    of the order at a time, a vertex once no lower vertex of its batch on one of its sides waits).
-    """
-    threads = lanes * warps
-    if warp == 0 and lane == 0:
-        cells[0] = 0
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(lanes)
-    largest = int(0)
-    for v in range(warp * lanes + lane, count, threads):
-        largest = wp.max(largest, vertices[v][3])
-    largest = int(lane_maximum(float(largest), lanes))
-    if lane == 0:
-        wp.atomic_max(cells, 0, largest)
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(lanes)
-    largest = cells[0]
-    for b in range(warp * lanes + lane, largest + 1, threads):
-        starts[b] = 0
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(lanes)
-    for v in range(warp * lanes + lane, count, threads):
-        size = vertices[v][3]
-        if size >= 0:
-            wp.atomic_add(starts, size, 1)
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(lanes)
-    colors = int(0)
-    if warp == 0:
-        total = int(0)
-        if lane == 0:
-            for k in range(largest + 1):
-                b = largest - k
-                n = starts[b]
-                starts[b] = total
-                total += n
-        total = lane_read(total, 0, lanes)
-        lane_sync(lanes)
-        for base in range(0, count, lanes):
-            v = base + lane
-            size = int(-1 - lane)
-            if v < count:
-                if vertices[v][3] >= 0:
-                    size = vertices[v][3]
-            peers = lane_match(size, lanes)
-            at = int(0)
-            if size >= 0:
-                at = starts[size] + lane_below(peers, lanes)
-            lane_sync(lanes)
-            if size >= 0:
-                order[at] = v
-                if lane_last(peers, lanes) == lane:
-                    starts[size] = at + 1
-            lane_sync(lanes)
-        for base in range(0, total, lanes):
-            k = base + lane
-            v = int(-1)
-            waiting = False
-            vertex = wp.vec4i(0, -1, -1, 0)
-            if k < total:
-                v = order[k]
-                vertex = vertices[v]
-                waiting = True
-            sides = wp.vec2i(vertex[1], vertex[2])
-            # The batch's lower vertices that share a side with this one.
-            shares = wp.uint32(0)
-            for j in range(lanes):
-                other = wp.vec2i(lane_read(sides[0], j, lanes), lane_read(sides[1], j, lanes))
-                if j < lane and waiting and _shares_tree(sides, other):
-                    shares = shares | (wp.uint32(1) << wp.uint32(j))
-            lower = shares & lane_ballot(waiting, lanes)
-            while lane_any(waiting, lanes):
-                votes = lane_ballot(waiting, lanes)
-                if waiting and (votes & lower) == wp.uint32(0):
-                    held = used[sides[0]]
-                    if sides[1] >= 0:
-                        held = held | used[sides[1]]
-                    color = _first_free_color(held)
-                    if color < GROUP_COLORS:
-                        bit = wp.int64(1) << wp.int64(color)
-                        used[sides[0]] = used[sides[0]] | bit
-                        if sides[1] >= 0:
-                            used[sides[1]] = used[sides[1]] | bit
-                    vertices[v] = wp.vec4i(color, sides[0], sides[1], vertex[3])
-                    colors = wp.max(colors, color + 1)
-                    waiting = False
-                lane_sync(lanes)
-        colors = int(lane_maximum(float(colors), lanes))
-    if warps > 1:
-        if warp == 0 and lane == 0:
-            cells[1] = colors
-        lane_sync(threads)
-        colors = cells[1]
-    return colors
-
-
-@wp.func
-def _group_rows(
-    order: RowOrder,
-    groups: RowGroups,
-    slot: int,
-    first: int,
-    pairs: int,
-    rows: wp.vec4i,
-    line_first: int,
-    lanes: int,
-    lane: int,
-    warp: int,
-    warps: int,
-):
-    """Group the world's dense pairs, color the groups, and where the world takes the colors (:class:`RowGroups`)
-    place its dense contact rows color-major (each pair's ``rows_before``) and write its tables; else its colors
-    are 0 and the row order's places stand. ``line_first`` is the line's row of the world's first contact row.
-
-    One pass over the sequence a batch of the lanes at a time forms the groups; one colors them, the largest first
-    (:func:`color_largest_first`, the groups its vertices); one over the leaders counts each group's places on its
-    trees (its trees' colors below its own); one over the leaders places each group in its color and frees the trees'
-    colors; one over the pairs places their rows and the groups' places on their trees (``follows``).
-
-    Over ``warps`` warps of the block (warp ``warp``; one on the CPU, or where a warp is the world's), the warps take
-    the passes' batches in turn, warp ``w`` the batches ``w``, ``w + warps``, ...: a batch's own loads and its keys'
-    places (open addressing, whose places do not depend on the order keys arrive in) come before its turn; its turn
-    (the warp before it passed it, :func:`_turn_wait`) reads what the batches before it left (the sequence's count, the
-    open groups, the colors' totals), leaves its own, and passes it on. The batches take their turns in the sequence's
-    order, so every group and place is the one warp's. The leaders are a sum over the batches; the passes over the keys
-    and the pairs take every thread."""
-    capacity = groups.pairs.shape[1]
-    threads = lanes * warps
-    # A key a pair at most: twice the pairs' places, within the table's twice the rows a line.
-    keys = wp.min(2 * pairs, groups.keys.shape[1])
-    for h in range(warp * lanes + lane, keys, threads):
-        groups.keys[slot, h] = _NO_KEY
-        groups.open[slot, h] = wp.vec2i(0, -1)
-    if warps > 1:
-        if warp == 0 and lane == 0:
-            groups.turns[slot, 0] = 0
-            groups.turns[slot, 1] = 0
-        lane_sync(threads)
-    else:
-        lane_sync(RESERVE_LANES)
-    # The sequence: the pairs with dense rows, the list with an immovable side, then the others, each in the row order.
-    # Each pair's place among its key's (its trees and list) in the sequence, a group every GROUP_MEMBERS of them; each
-    # leader's first-fit color, a leader of the batch once no lower leader of the batch on one of its trees waits.
-    batches = (pairs + lanes - 1) // lanes
-    count = int(0)
-    leaders = int(0)
-    for g in range(warp, 2 * batches, warps):
-        half = g // batches
-        base = (g - half * batches) * lanes
-        lst = half * 2
-        q = base + lane
-        head = int(-1)
-        own = int(0)
-        key = wp.int64(-1)
-        sides = wp.vec2i(-1, -1)
-        if q < pairs:
-            j = order.row_pairs[first + q]
-            own = _pair_rows(order, first, pairs, rows, j)[lst]
-            if own > 0:
-                head = order.pairs[first + j]
-                sides = order.pair_sides[first + j]
-                key = (wp.int64(half) << wp.int64(62)) | (wp.int64(sides[0]) << wp.int64(31))
-                key = key | wp.int64(sides[1] + 1)
-        # Its key's place (claimed by every pair with rows: a pair past the capacity holds a place no read finds); a
-        # pair the full table holds no place for is past the capacity too, its rows the world's overflow.
-        place = int(-1 - lane)
-        if head >= 0:
-            place = _group_key_place(groups, slot, key, keys)
-        candidate = place >= 0
-        # The batch's turn: what the batches before it left.
-        if warps > 1:
-            if g > 0:
-                _turn_wait(_turn(warp, warps))
-            count = groups.turns[slot, 0]
-        s = count + lane_scan(wp.where(candidate, 1, 0), RESERVE_LANES)
-        active = candidate and s < capacity
-        peers = lane_match(wp.where(active, place, -1 - lane), RESERVE_LANES)
-        held = wp.vec2i(0, -1)
-        if active:
-            held = groups.open[slot, place]
-        rank = held[0] + lane_below(peers, RESERVE_LANES)
-        member = rank % GROUP_MEMBERS
-        # A member's leader: the open group's (counted before this batch) or a peer of this batch.
-        source = int(lane)
-        if active and member > 0 and rank - member >= held[0]:
-            skip = rank - member - held[0]
-            rest = wp.uint32(peers)
-            while skip > 0:
-                rest = rest & (rest - wp.uint32(1))
-                skip -= 1
-            source = lane_first(rest, RESERVE_LANES)
-        peer = lane_read(s, source, RESERVE_LANES)
-        leader = int(s)
-        if active and member > 0:
-            leader = wp.where(rank - member >= held[0], peer, held[1])
-        waiting = active and member == 0
-        lane_sync(RESERVE_LANES)
-        if active:
-            groups.pairs[slot, s] = wp.vec4i(head, lst, leader, member)
-            if lane_last(peers, RESERVE_LANES) == lane:
-                groups.open[slot, place] = wp.vec2i(rank + 1, leader)
-            if waiting:
-                groups.members[slot, GROUP_MEMBERS * s] = own
-                for m in range(1, GROUP_MEMBERS):
-                    groups.members[slot, GROUP_MEMBERS * s + m] = 0
-        lane_sync(RESERVE_LANES)
-        if active and member > 0:
-            groups.members[slot, GROUP_MEMBERS * leader + member] = own
-        if waiting:
-            # The leader's trees, until the coloring and the leaders' pass place it.
-            groups.places[slot, s] = wp.vec4i(-1, sides[0], sides[1], 0)
-        count += lane_sum(wp.where(active, 1, 0), RESERVE_LANES)
-        leaders += lane_sum(wp.where(active and member == 0, 1, 0), RESERVE_LANES)
-        if warps > 1:
-            if lane == 0:
-                groups.turns[slot, 0] = count
-            if g + 1 < 2 * batches:
-                _turn_pass(_turn(warp + 1, warps))
-    if warps > 1:
-        # The leaders over the warps; the count the last batch's.
-        if lane == 0:
-            wp.atomic_add(groups.turns, slot, 1, leaders)
-        lane_sync(threads)
-        count = groups.turns[slot, 0]
-        leaders = groups.turns[slot, 1]
-    count = wp.min(count, capacity)
-    # The groups as the coloring's vertices: each leader's place its trees and rows, every other pair's none.
-    if warps == 1:
-        lane_sync(RESERVE_LANES)
-    for s in range(warp * lanes + lane, count, threads):
-        vertex = wp.vec4i(-1, -1, -1, -1)
-        if groups.pairs[slot, s][3] == 0:
-            size = int(0)
-            for m in range(GROUP_MEMBERS):
-                size += groups.members[slot, GROUP_MEMBERS * s + m]
-            lead = groups.places[slot, s]
-            vertex = wp.vec4i(-1, lead[1], lead[2], size)
-        groups.places[slot, s] = vertex
-    colors = color_largest_first(
-        groups.places[slot],
-        count,
-        groups.used,
-        groups.starts[slot],
-        groups.order[slot],
-        groups.cells[slot],
-        lanes,
-        lane,
-        warp,
-        warps,
-    )
-    takes = (
-        colors <= GROUP_COLORS
-        and leaders >= groups.min_units
-        and float(leaders) >= groups.need * float(colors)
-        and line_first + rows[0] + rows[2] <= capacity
-    )
-    if takes:
-        for c in range(warp * lanes + lane, colors, threads):
-            groups.totals[slot, c] = wp.vec2i(0, 0)
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(RESERVE_LANES)
-    if takes:
-        # Each group's places on its trees, the groups before it on each in the colors' order (its tree's colors below
-        # its own), in its vertex's last word (its size is the members'), before the leaders' pass frees the colors.
-        for s in range(warp * lanes + lane, count, threads):
-            if groups.pairs[slot, s][3] == 0:
-                lead = groups.places[slot, s]
-                follow = _tree_place(groups.used[lead[1]], lead[0])
-                if lead[2] >= 0:
-                    follow = follow | (_tree_place(groups.used[lead[2]], lead[0]) << 8)
-                groups.places[slot, s] = wp.vec4i(lead[0], lead[1], lead[2], follow)
-        if warps > 1:
-            lane_sync(threads)
-        else:
-            lane_sync(RESERVE_LANES)
-    # The leaders in order: each tree's colors freed for the next reservation; where the world takes the colors, each
-    # group's place among its color's groups and rows (a batch at a time), and each color's groups and rows.
-    rounds = (count + lanes - 1) // lanes
-    for g in range(warp, rounds, warps):
-        s = g * lanes + lane
-        color = int(-1 - lane)
-        size = int(0)
-        follow = int(0)
-        if s < count:
-            if groups.pairs[slot, s][3] == 0:
-                lead = groups.places[slot, s]
-                groups.used[lead[1]] = wp.int64(0)
-                if lead[2] >= 0:
-                    groups.used[lead[2]] = wp.int64(0)
-                color = lead[0]
-                follow = lead[3]
-                for m in range(GROUP_MEMBERS):
-                    size += groups.members[slot, GROUP_MEMBERS * s + m]
-        if takes:
-            peers = lane_match(color, RESERVE_LANES)
-            below = int(0)
-            for k in range(lanes):
-                peer_size = lane_read(size, k, RESERVE_LANES)
-                if k < lane and (peers >> wp.uint32(k)) & wp.uint32(1) != wp.uint32(0):
-                    below += peer_size
-            if warps > 1 and g > 0:
-                _turn_wait(_turn(warp, warps))
-            held = wp.vec2i(0, 0)
-            if color >= 0:
-                held = groups.totals[slot, color]
-            lane_sync(RESERVE_LANES)
-            if color >= 0:
-                at = wp.vec4i(color, held[0] + lane_below(peers, RESERVE_LANES), held[1] + below, follow)
-                groups.places[slot, s] = at
-                if lane_last(peers, RESERVE_LANES) == lane:
-                    groups.totals[slot, color] = wp.vec2i(
-                        held[0] + lane_count(peers, RESERVE_LANES), held[1] + below + size
-                    )
-            if warps > 1 and g + 1 < rounds:
-                _turn_pass(_turn(warp + 1, warps))
-        lane_sync(RESERVE_LANES)
-    if warps > 1:
-        lane_sync(threads)
-    if not takes:
-        if warp == 0 and lane == 0:
-            groups.colors[slot] = 0
-        return
-    # The colors' first groups and rows.
-    if warp == 0 and lane == 0:
-        start = wp.vec2i(0, 0)
-        for c in range(colors):
-            total = groups.totals[slot, c]
-            groups.totals[slot, c] = start
-            groups.offsets[slot, c] = start[0]
-            start = start + total
-        groups.offsets[slot, colors] = start[0]
-        groups.rows[slot, start[0]] = line_first + start[1]
-        groups.colors[slot] = colors
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(RESERVE_LANES)
-    # Each pair's rows before it in the line's contact rows (the slot pass adds the list with an immovable side's rows
-    # to the others'), each group's first row.
-    for s in range(warp * lanes + lane, count, threads):
-        pair = groups.pairs[slot, s]
-        lead = groups.places[slot, pair[2]]
-        start = groups.totals[slot, lead[0]]
-        offset = start[1] + lead[2]
-        for m in range(GROUP_MEMBERS):
-            if m < pair[3]:
-                offset += groups.members[slot, GROUP_MEMBERS * pair[2] + m]
-        if pair[3] == 0:
-            groups.rows[slot, start[0] + lead[1]] = line_first + offset
-            groups.follows[slot, start[0] + lead[1]] = lead[3]
-        b = order.rows_before[pair[0]]
-        if pair[1] == 0:
-            b[0] = offset
-        else:
-            b[2] = offset - rows[0]
-        order.rows_before[pair[0]] = b
-    if warps > 1:
-        lane_sync(threads)
-    else:
-        lane_sync(RESERVE_LANES)
-
-
 def reserve_warps(worlds: int, device) -> int:
     """Warps a world of the reservation (:func:`reserve_world_rows_kernel`'s ``warps``): one where the worlds fill the
     device at a warp each, else as many as fill it (:func:`~newton._src.core.execution.fill_lanes`), at most a block's
@@ -1495,8 +1119,12 @@ their shares in, every block's sums of its places in, every island's base known,
 of the rows before each pair in, its other blocks' shares of them done, the islands' ranks done (the places open)
 (counts from zero; the first block clears them once its group met)."""
 
-TURN_MEET_WORDS = 11
-"""The meets' words (:data:`TURN_MEETS`)."""
+GROUP_MEET = TURN_MEETS + 11
+"""A world's ``RowOrder.turns`` word that counts its group's meets of the grouped rows (:func:`_group_meet`): every
+block counts in at each, so the ``n``-th holds once it counts ``n`` times the group's blocks."""
+
+TURN_MEET_WORDS = 12
+"""The meets' words (:data:`TURN_MEETS`, then :data:`GROUP_MEET`)."""
 
 TURN_CHUNKS = TURN_MEETS + TURN_MEET_WORDS
 """A world's ``RowOrder.turns`` words from which each block of its group keeps its share of an ordered pass
@@ -1665,6 +1293,524 @@ def _line_extent(dense: int, free: int, dense_capacity: int, free_capacity: int)
     each class's rows up to its capacity. A world that asks past a capacity claims the run its capacities fill, so only
     the rows past the capacity are rejected, never the rows the capacity holds."""
     return wp.min(dense, dense_capacity) + wp.min(free, free_capacity)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    const wp::int64* const at = &masks.data[slot * (masks.strides[0] / sizeof(wp::int64)) + k];
+    wp::int64 value;
+    do {
+        asm volatile("ld.relaxed.gpu.s64 %0, [%1];" : "=l"(value) : "l"(at) : "memory");
+    } while (value == 0);
+    return value;
+#else
+    return masks.data[slot * (masks.strides[0] / sizeof(wp::int64)) + k];  // one thread runs the world, in order
+#endif
+""")
+def _mask_wait(masks: wp.array2d[wp.int64], slot: int, k: int) -> wp.int64:
+    """Wait until the mask ``k`` of the slot's ``masks`` is set (not zero: a set mask holds its place's own color) and
+    return it. The mask is its own mark, a single word: no other store is ordered before it, so neither its post nor
+    its wait fences (a release and acquire pair a place took the 64-figure piles' colors 2.5 times as long)."""
+
+
+@wp.func_native("""
+    wp::int64* const at = &masks.data[slot * (masks.strides[0] / sizeof(wp::int64)) + k];
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.relaxed.gpu.s64 [%0], %1;" ::"l"(at), "l"(value) : "memory");
+#else
+    *at = value;
+#endif
+""")
+def _mask_post(masks: wp.array2d[wp.int64], slot: int, k: int, value: wp.int64):
+    """Set the mask ``k`` of the slot's ``masks`` (never zero) for :func:`_mask_wait`."""
+
+
+@wp.func
+def _group_meet(order: RowOrder, world: int, met: int, spread: int, lanes: int, warps: int) -> int:
+    """The world's group of ``spread`` blocks meets once more (the meets before: ``met``): what each block stored
+    before is visible to every block after; the meets passed. One word counts them (:data:`GROUP_MEET`), cleared with
+    the world's other meets."""
+    if spread > 1:
+        _meet_arrive(order.turns, world, GROUP_MEET)
+        _meet_wait(order.turns, world, GROUP_MEET, (met + 1) * spread)
+    else:
+        _world_sync(lanes, warps)
+    return met + 1
+
+
+@wp.func
+def _group_item(order: RowOrder, first: int, pairs: int, rows: wp.vec4i, i: int) -> wp.vec4i:
+    """Item ``i`` of a grouped world's sequence (the pairs of the list with an immovable side, then of the others, each
+    in the row order): its pair's index in the frame, its list (0 or 2), its rows of the list, and its row order's
+    place."""
+    half = int(0)
+    if i >= pairs:
+        half = int(1)
+    q = i - half * pairs
+    j = order.row_pairs[first + q]
+    return wp.vec4i(j, 2 * half, _pair_rows(order, first, pairs, rows, j)[2 * half], q)
+
+
+@wp.func
+def _group_key(order: RowOrder, first: int, item: wp.vec4i) -> wp.int64:
+    """A sequence item's key: its list and its pair's trees (its group's)."""
+    sides = order.pair_sides[first + item[0]]
+    key = (wp.int64(item[1] // 2) << wp.int64(62)) | (wp.int64(sides[0]) << wp.int64(31))
+    return key | wp.int64(sides[1] + 1)
+
+
+@wp.func
+def _group_sort(groups: RowGroups, slot: int, key: int, weight: int, rank: int, lanes: int, lane: int) -> wp.vec2i:
+    """A counting sort's place, and weight before it, of a block's item of ``key`` (negative: none, a distinct value a
+    lane) and ``weight``, on the block's first warp walking its share of the sequence in order, a batch of the lanes a
+    turn: its key's first place and weight (``bins``, :func:`_group_firsts`), the block's items of the key before it
+    (its row of ``sorts``, :func:`_group_bins`) and the batch's lower lanes'. The block's row advances by the batch's."""
+    peers = lane_match(key, lanes)
+    below = int(0)
+    for k in range(lanes):
+        peer_weight = lane_read(weight, k, lanes)
+        if k < lane and (peers >> wp.uint32(k)) & wp.uint32(1) != wp.uint32(0):
+            below += peer_weight
+    word = 2 * (rank * groups.bins.shape[1] + key)
+    held = wp.vec2i(0, 0)
+    first_of = wp.vec2i(0, 0)
+    if key >= 0:
+        held = wp.vec2i(groups.sorts[slot, word], groups.sorts[slot, word + 1])
+        first_of = groups.bins[slot, key]
+    lane_sync(lanes)
+    if key >= 0 and lane_last(peers, lanes) == lane:
+        groups.sorts[slot, word] = held[0] + lane_count(peers, lanes)
+        groups.sorts[slot, word + 1] = held[1] + below + weight
+    lane_sync(lanes)
+    return wp.vec2i(first_of[0] + held[0] + lane_below(peers, lanes), first_of[1] + held[1] + below)
+
+
+@wp.func
+def _group_bins(groups: RowGroups, slot: int, keys: int, spread: int, gt: int, stride: int):
+    """A counting sort's second pass over the world's group (thread ``gt`` of ``stride``): each of the ``keys`` keys'
+    count and weight in each block's row of ``sorts`` (the first pass's) becomes the blocks' before it, and the key's
+    totals its ``bins``."""
+    width = groups.bins.shape[1]
+    for k in range(gt, keys, stride):
+        run = wp.vec2i(0, 0)
+        for r in range(spread):
+            word = 2 * (r * width + k)
+            held = wp.vec2i(groups.sorts[slot, word], groups.sorts[slot, word + 1])
+            groups.sorts[slot, word] = run[0]
+            groups.sorts[slot, word + 1] = run[1]
+            run = run + held
+        groups.bins[slot, k] = run
+
+
+@wp.func
+def _group_firsts(groups: RowGroups, slot: int, keys: int, lanes: int, lane: int):
+    """The keys' first places and weights: the ``keys`` totals' exclusive scan in key order, in place in ``bins``, on
+    one warp."""
+    carry = wp.vec2i(0, 0)
+    for base in range(0, keys, lanes):
+        k = base + lane
+        total = wp.vec2i(0, 0)
+        if k < keys:
+            total = groups.bins[slot, k]
+        below = wp.vec2i(lane_scan(total[0], lanes), lane_scan(total[1], lanes))
+        lane_sync(lanes)
+        if k < keys:
+            groups.bins[slot, k] = carry + below
+        carry = carry + wp.vec2i(lane_sum(total[0], lanes), lane_sum(total[1], lanes))
+    lane_sync(lanes)
+
+
+@wp.func
+def _tree_after(groups: RowGroups, slot: int, tree: int, k: int) -> wp.vec2i:
+    """Place ``k``'s latest earlier place on ``tree`` (-1 for none, or for no tree) and whether it is the tree's last
+    (1), from the tree's bucket of places (``tree_order``)."""
+    latest = int(-1)
+    last = int(0)
+    if tree >= 0:
+        start = groups.tree_first[tree]
+        last = int(1)
+        for e in range(groups.tree_count[tree]):
+            other = groups.tree_order[slot, start + e]
+            if other < k:
+                latest = wp.max(latest, other)
+            if other > k:
+                last = int(0)
+    return wp.vec2i(latest, last)
+
+
+@wp.func
+def _group_rows(
+    order: RowOrder,
+    groups: RowGroups,
+    slot: int,
+    first: int,
+    pairs: int,
+    rows: wp.vec4i,
+    line_first: int,
+    world: int,
+    rank: int,
+    spread: int,
+    lanes: int,
+    lane: int,
+    warp: int,
+    warps: int,
+):
+    """Group the world's dense pairs, color the groups, and where the world takes the colors (:class:`RowGroups`)
+    place its dense contact rows color-major (each pair's ``rows_before``) and write its tables; else its colors
+    are 0 and the row order's places stand. ``line_first`` is the line's row of the world's first contact row.
+
+    Every pass takes ``spread`` blocks of the world's group, of ``warps`` warps each (block ``rank``; a warp where a
+    warp is the world's; as many blocks as its pairs give a thread each, :func:`_rank_blocks`), the blocks meeting
+    between passes (:func:`_group_meet`), so no pass is one block's walk while the others wait. A world whose contact
+    rows pass its line cannot take the colors and forms no group. The sequence (the pairs with dense rows, the list
+    with an immovable side, then the others, each in the row order): each warp counts its range's pairs and places
+    them after the ranges before it. A pair's key (its trees and list) takes a place in
+    the key table (open addressing), each key's pairs a bucket, and a pair's rank among its key's is its bucket's pairs
+    before it in the sequence: a group every :data:`GROUP_MEMBERS` of them, its leader the first. The groups' order,
+    their rows descending and the sequence's order: a counting sort over the blocks by the sizes' ranks
+    (:func:`_group_sort`). Each group's latest earlier group in that order on each of its trees (each tree's groups a
+    bucket); then the first-fit colors in that order, a thread a group: a group takes the least color its trees'
+    earlier groups leave once its latest earlier groups took theirs (their masks, each its own mark,
+    :func:`_mask_wait`), the colors each tree holds after a group carried in the group's words, so every group's color
+    is the one-by-one walk's. Then each group's places on its trees, its place among its color's groups and rows (a
+    counting sort by colors, weighed by rows) and each pair's rows."""
+    threads = lanes * warps
+    tid = warp * lanes + lane
+    gt = rank * threads + tid
+    stride = spread * threads
+    capacity = groups.pairs.shape[1]
+    width = groups.bins.shape[1]
+    met = _group_meet(order, world, 0, spread, lanes, warps)
+    if line_first + rows[0] + rows[2] > capacity:
+        if gt == 0:
+            groups.colors[slot] = 0
+        return
+    # A key a pair at most: twice the pairs' places, within the table's twice the rows a line.
+    keys = wp.min(2 * pairs, groups.keys.shape[1])
+    for h in range(gt, keys, stride):
+        groups.keys[slot, h] = _NO_KEY
+        groups.key_count[slot, h] = 0
+    if gt < 8:
+        groups.cells[slot, gt] = 0
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # The sequence: each warp's range of the items, its pairs' keys claimed and counted.
+    items = 2 * pairs
+    ranges = spread * warps
+    range_ = rank * warps + warp
+    per = (items + ranges - 1) // ranges
+    lo = wp.min(range_ * per, items)
+    hi = wp.min(lo + per, items)
+    found = int(0)
+    for base in range(lo, hi, lanes):
+        i = base + lane
+        place = int(-1)
+        if i < hi:
+            item = _group_item(order, first, pairs, rows, i)
+            if item[2] > 0:
+                place = _group_key_place(groups, slot, _group_key(order, first, item), keys)
+        found += lane_count(lane_ballot(place >= 0, lanes), lanes)
+    if lane == 0:
+        groups.ranges[slot, range_] = found
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each pair's place in the sequence, after the ranges before its own, and its place in its key's bucket.
+    before = int(0)
+    count = int(0)
+    for r in range(lane, ranges, lanes):
+        held = groups.ranges[slot, r]
+        count += held
+        if r < range_:
+            before += held
+    before = lane_sum(before, lanes)
+    count = lane_sum(count, lanes)
+    for base in range(lo, hi, lanes):
+        i = base + lane
+        place = int(-1)
+        own = int(0)
+        if i < hi:
+            item = _group_item(order, first, pairs, rows, i)
+            own = item[2]
+            if own > 0:
+                place = _group_key_place(groups, slot, _group_key(order, first, item), keys)
+        votes = lane_ballot(place >= 0, lanes)
+        if place >= 0:
+            s = before + lane_below(votes, lanes)
+            groups.sequence[slot, s] = wp.vec4i(i, place, wp.atomic_add(groups.key_count, slot, place, 1), own)
+            for m in range(GROUP_MEMBERS):
+                groups.members[slot, GROUP_MEMBERS * s + m] = 0
+        before += lane_count(votes, lanes)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each key's bucket, then its pairs in it.
+    for h in range(gt, keys, stride):
+        held = groups.key_count[slot, h]
+        if held > 0:
+            groups.key_first[slot, h] = wp.atomic_add(groups.cells, slot, 0, held)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    for s in range(gt, count, stride):
+        entry = groups.sequence[slot, s]
+        groups.bucket[slot, groups.key_first[slot, entry[1]] + entry[2]] = s
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each pair's rank among its key's: its bucket's pairs before it in the sequence; the bucket in that order.
+    for s in range(gt, count, stride):
+        entry = groups.sequence[slot, s]
+        bucket_first = groups.key_first[slot, entry[1]]
+        before_s = int(0)
+        for k in range(groups.key_count[slot, entry[1]]):
+            if groups.bucket[slot, bucket_first + k] < s:
+                before_s += 1
+        groups.order[slot, bucket_first + before_s] = s
+        groups.sequence[slot, s] = wp.vec4i(entry[0], entry[1], before_s, entry[3])
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each pair's group (its leader the key's pair at its rank less its member's place); the leaders' trees.
+    leaders = int(0)
+    for s in range(gt, count, stride):
+        entry = groups.sequence[slot, s]
+        member = entry[2] % GROUP_MEMBERS
+        leader = groups.order[slot, groups.key_first[slot, entry[1]] + entry[2] - member]
+        item = _group_item(order, first, pairs, rows, entry[0])
+        groups.pairs[slot, s] = wp.vec4i(order.pairs[first + item[0]], item[1], leader, member)
+        groups.members[slot, GROUP_MEMBERS * leader + member] = entry[3]
+        vertex = wp.vec4i(-1, -1, -1, -1)
+        if member == 0:
+            sides = order.pair_sides[first + item[0]]
+            vertex = wp.vec4i(-1, sides[0], sides[1], 0)
+            leaders += 1
+        groups.places[slot, s] = vertex
+    leaders = lane_sum(leaders, lanes)
+    if lane == 0 and leaders > 0:
+        wp.atomic_add(groups.cells, slot, 1, leaders)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # The groups as the coloring's vertices: each leader's trees and rows, and the sizes present.
+    largest = int(0)
+    for s in range(gt, count, stride):
+        if groups.pairs[slot, s][3] == 0:
+            size = int(0)
+            for m in range(GROUP_MEMBERS):
+                size += groups.members[slot, GROUP_MEMBERS * s + m]
+            lead = groups.places[slot, s]
+            groups.places[slot, s] = wp.vec4i(-1, lead[1], lead[2], size)
+            groups.starts[slot, size] = 1
+            largest = wp.max(largest, size)
+    largest = int(lane_maximum(float(largest), lanes))
+    if lane == 0:
+        wp.atomic_max(groups.cells, slot, 2, largest)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    leaders = groups.cells[slot, 1]
+    largest = groups.cells[slot, 2]
+    # The sizes' ranks, the largest first (the order's keys), on the first block's first warp.
+    if rank == 0 and warp == 0:
+        ranked = int(0)
+        for base in range(0, largest + 1, lanes):
+            k = base + lane
+            present = bool(False)
+            if k <= largest:
+                present = groups.starts[slot, largest - k] != 0
+            votes = lane_ballot(present, lanes)
+            if present:
+                groups.starts[slot, largest - k] = ranked + lane_below(votes, lanes)
+            ranked += lane_count(votes, lanes)
+        if lane == 0:
+            groups.cells[slot, 3] = ranked
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    sizes = groups.cells[slot, 3]
+    # The order: the leaders by their sizes' ranks, a rank's in the sequence's order (a counting sort over the blocks'
+    # shares of the sequence).
+    share = (count + spread - 1) // spread
+    s_lo = wp.min(rank * share, count)
+    s_hi = wp.min(s_lo + share, count)
+    for s in range(s_lo + tid, s_hi, threads):
+        if groups.pairs[slot, s][3] == 0:
+            key = groups.starts[slot, groups.places[slot, s][3]]
+            wp.atomic_add(groups.sorts, slot, 2 * (rank * width + key), 1)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    _group_bins(groups, slot, sizes, spread, gt, stride)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    if rank == 0 and warp == 0:
+        _group_firsts(groups, slot, sizes, lanes, lane)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    if warp == 0:
+        for base in range(s_lo, s_hi, lanes):
+            s = base + lane
+            key = int(-1 - lane)
+            if s < s_hi:
+                if groups.pairs[slot, s][3] == 0:
+                    key = groups.starts[slot, groups.places[slot, s][3]]
+            at = _group_sort(groups, slot, key, 0, rank, lanes, lane)
+            if key >= 0:
+                groups.order[slot, at[0]] = s
+        for k in range(lane, 2 * sizes, lanes):
+            groups.sorts[slot, 2 * rank * width + k] = 0
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each place of the order on its trees: each tree's places a bucket (its count, then its first entry).
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        took_a = int(-1)
+        took_b = int(-1)
+        if lead[1] >= 0:
+            took_a = wp.atomic_add(groups.tree_count, lead[1], 1)
+        if lead[2] >= 0:
+            took_b = wp.atomic_add(groups.tree_count, lead[2], 1)
+        groups.after[slot, k] = wp.vec4i(took_a, took_b, 0, 0)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        took = groups.after[slot, k]
+        for side in range(2):
+            tree = lead[1 + side]
+            if tree >= 0 and took[side] == 0:
+                groups.tree_first[tree] = wp.atomic_add(groups.cells, slot, 4, groups.tree_count[tree])
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        took = groups.after[slot, k]
+        for side in range(2):
+            tree = lead[1 + side]
+            if tree >= 0:
+                groups.tree_order[slot, groups.tree_first[tree] + took[side]] = k
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each place's latest earlier place on each of its trees (-1 for none) and whether it is the tree's last (its
+    # colors then the tree's); its color not yet known.
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        on_a = _tree_after(groups, slot, lead[1], k)
+        on_b = _tree_after(groups, slot, lead[2], k)
+        groups.after[slot, k] = wp.vec4i(on_a[0], on_b[0], on_a[1], on_b[1])
+        groups.masks[slot, 2 * k] = wp.int64(0)
+        groups.masks[slot, 2 * k + 1] = wp.int64(0)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # The first-fit colors in order: a thread a place, each thread's places in order, every block of the group
+    # resident, so the least place not colored has its latest earlier places colored; a place waits on their masks
+    # on its trees (each its own mark) and posts its own.
+    colors = int(0)
+    for k in range(gt, leaders, stride):
+        v = groups.order[slot, k]
+        lead = groups.places[slot, v]
+        after = groups.after[slot, k]
+        held_a = wp.int64(0)
+        held_b = wp.int64(0)
+        if after[0] >= 0:
+            other = groups.places[slot, groups.order[slot, after[0]]]
+            side = int(1)
+            if other[1] == lead[1]:
+                side = int(0)
+            held_a = _mask_wait(groups.masks, slot, 2 * after[0] + side)
+        if after[1] >= 0:
+            other = groups.places[slot, groups.order[slot, after[1]]]
+            side = int(1)
+            if other[1] == lead[2]:
+                side = int(0)
+            held_b = _mask_wait(groups.masks, slot, 2 * after[1] + side)
+        color = _first_free_color(held_a | held_b)
+        # A set mask is never zero: past the colors (the world then takes none) it holds every color.
+        bit = wp.int64(-1)
+        if color < GROUP_COLORS:
+            bit = wp.int64(1) << wp.int64(color)
+        groups.places[slot, v] = wp.vec4i(color, lead[1], lead[2], lead[3])
+        _mask_post(groups.masks, slot, 2 * k, held_a | bit)
+        _mask_post(groups.masks, slot, 2 * k + 1, held_b | bit)
+        colors = wp.max(colors, color + 1)
+    colors = int(lane_maximum(float(colors), lanes))
+    if lane == 0:
+        wp.atomic_max(groups.cells, slot, 5, colors)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    colors = groups.cells[slot, 5]
+    # Each tree's colors in use: its last place's.
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        after = groups.after[slot, k]
+        for side in range(2):
+            if after[2 + side] != 0:
+                groups.used[lead[1 + side]] = groups.masks[slot, 2 * k + side]
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    takes = colors <= GROUP_COLORS and leaders >= groups.min_units and float(leaders) >= groups.need * float(colors)
+    if takes:
+        # Each group's places on its trees, the groups before it on each in the colors' order (its tree's colors below
+        # its own), in its vertex's last word (its size is the members'); its block's count and rows by color.
+        for s in range(s_lo + tid, s_hi, threads):
+            if groups.pairs[slot, s][3] == 0:
+                lead = groups.places[slot, s]
+                follow = _tree_place(groups.used[lead[1]], lead[0])
+                if lead[2] >= 0:
+                    follow = follow | (_tree_place(groups.used[lead[2]], lead[0]) << 8)
+                groups.places[slot, s] = wp.vec4i(lead[0], lead[1], lead[2], follow)
+                size = int(0)
+                for m in range(GROUP_MEMBERS):
+                    size += groups.members[slot, GROUP_MEMBERS * s + m]
+                wp.atomic_add(groups.sorts, slot, 2 * (rank * width + lead[0]), 1)
+                wp.atomic_add(groups.sorts, slot, 2 * (rank * width + lead[0]) + 1, size)
+    elif gt == 0:
+        groups.colors[slot] = 0
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # The trees' colors and places and the sizes' ranks free for the next reservation.
+    for k in range(gt, leaders, stride):
+        lead = groups.places[slot, groups.order[slot, k]]
+        for side in range(2):
+            tree = lead[1 + side]
+            if tree >= 0:
+                groups.used[tree] = wp.int64(0)
+                groups.tree_count[tree] = 0
+    for size in range(gt, largest + 1, stride):
+        groups.starts[slot, size] = 0
+    if not takes:
+        return
+    _group_bins(groups, slot, colors, spread, gt, stride)
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    if rank == 0 and warp == 0:
+        # The colors' groups and rows, then their first groups and rows: the tables' heads.
+        for c in range(lane, colors, lanes):
+            groups.totals[slot, c] = groups.bins[slot, c]
+        lane_sync(lanes)
+        _group_firsts(groups, slot, colors, lanes, lane)
+        for c in range(lane, colors, lanes):
+            start = groups.bins[slot, c]
+            groups.offsets[slot, c] = start[0]
+            if c == colors - 1:
+                end = start + groups.totals[slot, c]
+                groups.offsets[slot, colors] = end[0]
+                groups.rows[slot, end[0]] = line_first + end[1]
+            groups.totals[slot, c] = start
+        if lane == 0:
+            groups.colors[slot] = colors
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each group's place among its color's groups and rows (a counting sort by colors, weighed by their rows).
+    if warp == 0:
+        for base in range(s_lo, s_hi, lanes):
+            s = base + lane
+            key = int(-1 - lane)
+            size = int(0)
+            lead = wp.vec4i(0)
+            if s < s_hi:
+                if groups.pairs[slot, s][3] == 0:
+                    lead = groups.places[slot, s]
+                    key = lead[0]
+                    for m in range(GROUP_MEMBERS):
+                        size += groups.members[slot, GROUP_MEMBERS * s + m]
+            at = _group_sort(groups, slot, key, size, rank, lanes, lane)
+            if key >= 0:
+                start = groups.totals[slot, key]
+                groups.places[slot, s] = wp.vec4i(key, at[0] - start[0], at[1] - start[1], lead[3])
+        for k in range(lane, 2 * colors, lanes):
+            groups.sorts[slot, 2 * rank * width + k] = 0
+    met = _group_meet(order, world, met, spread, lanes, warps)
+    # Each pair's rows before it in the line's contact rows (the slot pass adds the list with an immovable side's rows
+    # to the others'), each group's first row.
+    for s in range(gt, count, stride):
+        pair = groups.pairs[slot, s]
+        lead = groups.places[slot, pair[2]]
+        start = groups.totals[slot, lead[0]]
+        offset = start[1] + lead[2]
+        for m in range(GROUP_MEMBERS):
+            if m < pair[3]:
+                offset += groups.members[slot, GROUP_MEMBERS * pair[2] + m]
+        if pair[3] == 0:
+            groups.rows[slot, start[0] + lead[1]] = line_first + offset
+            groups.follows[slot, start[0] + lead[1]] = lead[3]
+        b = order.rows_before[pair[0]]
+        if pair[1] == 0:
+            b[0] = offset
+        else:
+            b[2] = offset - rows[0]
+        order.rows_before[pair[0]] = b
+    met = _group_meet(order, world, met, spread, lanes, warps)
 
 
 @cache
@@ -1966,27 +2112,32 @@ def reserve_world_rows_kernel(grouped: bool, warps: int = 1):
             _order_islands(data, order, world, first, pairs, lanes, lane, warp, warps)
         if spread == 1 and rank == 0:
             _rows_before(order, world, first, pairs, rows, 0, pairs, wp.vec4i(0), 0, lanes, lane, warp, warps)
-        # The world's first block: a world of many trees' dense contact rows by colors of groups (RowGroups), then its
-        # line; its group's slots open after.
+        # A world of many trees' dense contact rows by colors of groups (RowGroups), over as many of its group's
+        # blocks as its pairs give a thread each (a block more pays every pass's meet); then its first block's line;
+        # its group's slots open after.
+        if wp.static(grouped):
+            group_slot = groups.slot[world]
+            grouping = _rank_blocks(pairs, spread, threads)
+            if group_slot >= 0 and rank < grouping:
+                _group_rows(
+                    order,
+                    groups,
+                    group_slot,
+                    first,
+                    pairs,
+                    rows,
+                    world_slot_counter[world],
+                    world,
+                    rank,
+                    grouping,
+                    lanes,
+                    lane,
+                    warp,
+                    warps,
+                )
         if rank == 0:
             if wp.static(warps > 1):
                 lane_sync(threads)
-            if wp.static(grouped):
-                group_slot = groups.slot[world]
-                if group_slot >= 0:
-                    _group_rows(
-                        order,
-                        groups,
-                        group_slot,
-                        first,
-                        pairs,
-                        rows,
-                        world_slot_counter[world],
-                        lanes,
-                        lane,
-                        warp,
-                        warps,
-                    )
         # The world's line (``lines``: the store's line length and its home lines; ``arena_lines``, the arena's lines
         # mapped): its home where its rows fit the line, else a run of the arena's lines as long as its capacities hold
         # (_line_extent), one claim (the run it holds this frame where that holds them), which it keeps while it holds

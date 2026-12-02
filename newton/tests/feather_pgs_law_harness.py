@@ -1593,7 +1593,7 @@ def allocate_contacts(operands, device) -> None:
     order.turns = wp.zeros((worlds, turn_words(1)), dtype=wp.int32, device=device)
     values["order"] = order
     # No world's dense line by colors of groups (row_slots.RowGroups: the sweep plan's grouped worlds).
-    values["groups"] = row_groups(np.zeros(0, dtype=np.int32), 0, 0, 0, 0, 0.0, device)
+    values["groups"] = row_groups(np.zeros(0, dtype=np.int32), 0, 0, 0, 1, 0, 0.0, device)
 
     def args(kernel):
         return [values[name] for name in inspect.signature(kernel.func).parameters]

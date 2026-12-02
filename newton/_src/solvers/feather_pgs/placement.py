@@ -824,7 +824,8 @@ class Placement:
     def _row_groups(self, slot: np.ndarray, slots: int, min_units: int, need: float) -> RowGroups:
         trees = max(int(self.forest.articulation_response_dof_count.shape[0]), 1) if slots else 0
         rows = int(self.dense_max_constraints) if slots else 0
-        return row_groups(slot, slots, rows, trees, min_units, need, self.model.device)
+        group = reserve_group(max(int(self.forest.world_count), 1), self.model.device)
+        return row_groups(slot, slots, rows, trees, group, min_units, need, self.model.device)
 
     def _on_contact_rows(self, rows) -> None:
         """Assign the per-contact buffers at the contact pool's ready rows, on creation and after each growth."""
