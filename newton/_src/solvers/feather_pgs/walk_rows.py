@@ -412,6 +412,7 @@ def walked_rows_kernel(
     *,
     entries: int = 0,
     closure: Place = Place.SHARED,
+    refreshed: bool = False,
     device_arch,
 ) -> wp.Kernel:
     """The one writer of the general placement, world-major: a world's group of ``lanes`` lanes (:func:`writer_lanes`)
@@ -458,7 +459,11 @@ def walked_rows_kernel(
 
     ``entries``: with blocks, the widest block's span (:attr:`.tree_factor.TreeFactor.block_entries`), which the
     closure stages; ``closure``: where its staged rows live (:func:`closure_place`; at :data:`.core.memory.Place.GLOBAL`,
-    the world's line of ``closure_lines``)."""
+    the world's line of ``closure_lines``).
+
+    ``refreshed``: every walked tree's factor took the step's geometry before the writer (the factor refreshes at every
+    step, :attr:`.tree_factor.TreeFactor.refreshes_every_step`), so the rows' walk reads only the factor
+    (:func:`.factor.walk.walk_prelude`)."""
     write_row_record, write_world_records = record_writers(split)
     has_blocks = blocks > 0
     if has_blocks:
@@ -466,7 +471,7 @@ def walked_rows_kernel(
     # A link row is a block row (links plan blocks, TreeFactor.plan_blocks; the closure): the writer reads link rows
     # where it closes blocks. Elsewhere their seeds would hold a second point across every walk.
     read_unit = unit_reader(has_blocks, contacts=not block)
-    walk = packed_walker(1, False, side, tables, classes=classes)
+    walk = packed_walker(1, False, side, tables, classes=classes, refreshed=refreshed)
     if block:
         walk_block = block_walker(block, side, tables, classes)
         ints, floats = wp.types.vector(block, int), wp.types.vector(block, float)
@@ -582,6 +587,7 @@ def walked_rows_kernel(
     name += "_classes" if classes else ""
     name += "_emit" if emit else ""
     name += "_split" if split else ""
+    name += "_refreshed" if refreshed else ""
     bounds = WRITERS["packed_blocks" if has_blocks else "packed"].bounds(device_arch)
     return python_kernel(kernel, name, launch_bounds=bounds)
 
@@ -593,7 +599,8 @@ def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
     paths (:attr:`.tree_factor.TreeFactor.walk_classes`); the topology ``part``'s, its rows walked in blocks of
     :data:`WRITER_BLOCK_ROWS`; each row by its support class where the placement stores them so
     (:attr:`.placement.Placement.classed`); with blocks, the widest block's span, which the closure stages, at the
-    place the factor planned (:attr:`.tree_factor.TreeFactor.closure_place`)."""
+    place the factor planned (:attr:`.tree_factor.TreeFactor.closure_place`); the factor's walk alone where it refreshes
+    at every step (:attr:`.tree_factor.TreeFactor.refreshes_every_step`)."""
     factor = solver.factor
     blocks = factor.block_capacity if factor.eliminates else 0
     mimics = bool(blocks and solver.options.enable_bilateral_preelimination)
@@ -613,6 +620,7 @@ def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
         split,
         entries=entries,
         closure=factor.closure_place,
+        refreshed=factor.refreshes_every_step,
         device_arch=arch,
     )
 
@@ -1123,7 +1131,7 @@ _CLASS_CLOSE = """    // The row's classes, its first side's then its second's (
 
 @cache
 def packed_walker(
-    rows: int, spin: bool, side: bool, tables: tuple, star: bool = False, classes: bool = False
+    rows: int, spin: bool, side: bool, tables: tuple, star: bool = False, classes: bool = False, refreshed: bool = False
 ) -> wp.Function:
     """The general placement's unit walker (:data:`_SUPPORT`, the support writer's text with the packed rows as its
     sink): a unit's ``rows`` rows walked together through its tree's path, each footprint stored at its coordinate's entry
@@ -1134,7 +1142,8 @@ def packed_walker(
     ``tables``: the walking classes' path tables (:func:`.factor.walk.walk_prelude`),
     fixed at build, each tree's path read from constant memory by its class (one table: every tree's). With
     ``classes``, each side's entries are its support class's (:func:`.packed_rows.row_classes`), sides in row order,
-    and the row's classes stored with it."""
+    and the row's classes stored with it. ``refreshed``: the walk reads only the factor, which took the step's geometry
+    (:func:`.factor.walk.walk_prelude`)."""
     tree = _CLASS_TREE if len(tables) > 1 else ""
     if classes:
         start, side_text = _CLASS_START, substitute(_CLASS_SIDE, tree=tree)
@@ -1165,7 +1174,7 @@ def packed_walker(
         diag="norm[r]" if star else _HEADER_DIAG,
     )
     half = record_half(side)
-    walk = walk_prelude(tables, rows, half)
+    walk = walk_prelude(tables, rows, half, refreshed)
     tag = ("_spin" if spin else "") + walk.name.removeprefix(f"walk_{rows}")
     tag += "_star" if star else ""
     tag += "_classes" if classes else ""

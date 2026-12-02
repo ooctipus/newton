@@ -54,6 +54,7 @@ from newton.tests.feather_pgs_patch_parity import (
 )
 from newton.tests.feather_pgs_row_builders import (
     assert_row_builders_named,
+    is_row_builder,
     launched_kernels,
 )
 from newton.tests.test_feather_pgs_native_prelude import _native_snippets
@@ -1308,9 +1309,13 @@ class TestPatchParallelRoutes(unittest.TestCase):
                     record = routes["contact_rows"]
                     self.assertEqual([tier["sink"] for tier in routes["sweep"]["tiers"]["tiers"]], ["emit"])
                     self.assertEqual(record["producer"], "walk")
-                    kernels = ["write_walked_rows_topology1_emit", "write_walked_rows_emit"]
-                    builder = {"method": "walk", "kernels": kernels}
-                    self.assertEqual(record["builder_by_dof"], dict.fromkeys(record["builder_by_dof"], builder))
+                    # The route by its builders' prefixes (the row-builder rule): the build may name a variant.
+                    parts = ("write_walked_rows_topology1_emit", "write_walked_rows_emit")
+                    for entry in record["builder_by_dof"].values():
+                        self.assertEqual(entry["method"], "walk", entry)
+                        self.assertEqual(len(entry["kernels"]), len(parts), entry)
+                        for kernel, part in zip(entry["kernels"], parts, strict=True):
+                            self.assertTrue(is_row_builder(kernel) and kernel.startswith(part), entry)
                     with launched_kernels() as keys:
                         _rollout(model, solver, 1)
                     assert_row_builders_named(self, record, keys)

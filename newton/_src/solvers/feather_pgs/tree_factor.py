@@ -829,6 +829,14 @@ class TreeFactor:
         """What a step's drives write (:func:`.factor.fields.hold_drive_row`); ``v_hat`` and ``v_out`` are last step's."""
         return field_group.bind(DriveRows, factor=self, v_hat=v_hat, v_out=v_out)
 
+    @property
+    def refreshes_every_step(self) -> bool:
+        """Whether every step refreshes every walking tree's factor: the mass refresh's interval is one step, so the
+        clock's cadence holds at every step (:func:`.factor.kernels.clock_advance`) and each step's refresh takes the
+        step's geometry as the factor's frames, columns and origin before any row reads them (:meth:`walk_step`). A
+        row's walk then has none of that geometry to read (:func:`.factor.walk.walk_prelude`'s ``refreshed``)."""
+        return int(self.options.update_mass_matrix_interval) == 1
+
     def refresh(self, dt: float) -> None:
         """The mass-update mask, the clock's cadence with the requests (which it consumes; the drives' have joined),
         then the held tree's factor refresh."""

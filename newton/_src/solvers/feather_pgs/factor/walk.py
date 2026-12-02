@@ -548,27 +548,14 @@ _WALK = """    // The walk of a tree factor (Z_UNION section 1.2, tree_factor.Tr
                              const float* shift, int body, int top, float* p, float* w, auto&& sink) {
 $up_head
 $record_c
-                // The step's column at the factor's frame: its linear part shifted there from the step's frame, its
-                // angular part as is (the frames read at each coordinate, so no register holds them across the walk;
-                // once for every row).
-$column_c
-                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
-                if (now != nullptr) {
-$point_b
-                    const float o0 = (l[$frame] - f[0]) + shift[0], o1 = (l[$frame + 1] - f[1]) + shift[1],
-                                o2 = (l[$frame + 2] - f[2]) + shift[2];
-                    e0 = S[0] + (S[4] * o2 - S[5] * o1);
-                    e1 = S[1] + (S[5] * o0 - S[3] * o2);
-                    e2 = S[2] + (S[3] * o1 - S[4] * o0);
-                }
+$held_c
                 for (int r = 0; r < $rows; ++r) {
                     float* q = p + 6 * r;
                     float x = $dot_q;
                     float j = 0.0f;
                     if (now != nullptr) {
                         const float* v = w + 6 * r;
-                        x += $dot_pose;
-                        j = $dot_j;
+$held_r
                     }
                     $step_q
                     sink(r, c, z, j);
@@ -733,11 +720,30 @@ _WALK = Template(_WALK).safe_substitute(
 """``WALK_UP``'s root path and ``WALK_SWEEP``'s with entry points, leaf first (:func:`.tree_scan.root_path`): each
 body's link where the path opens it, its coordinates, the rows' and the seed wrenches' joint to its parent."""
 
+_HELD_C = """                // The step's column at the factor's frame: its linear part shifted there from the step's frame, its
+                // angular part as is (the frames read at each coordinate, so no register holds them across the walk;
+                // once for every row).
+$column_c
+                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
+                if (now != nullptr) {
+$point_b
+                    const float o0 = (l[$frame] - f[0]) + shift[0], o1 = (l[$frame + 1] - f[1]) + shift[1],
+                                o2 = (l[$frame + 2] - f[2]) + shift[2];
+                    e0 = S[0] + (S[4] * o2 - S[5] * o1);
+                    e1 = S[1] + (S[5] * o0 - S[3] * o2);
+                    e2 = S[2] + (S[3] * o1 - S[4] * o0);
+                }"""
+_HELD_R = """                        x += $dot_pose;
+                        j = $dot_j;"""
+_REFRESHED_R = """                        j = $dot_s;"""
+"""``WALK_UP``'s step geometry at each coordinate (:data:`_WALK`'s ``held_c``, ``held_r``): a held factor's, read and
+added. Where every walked tree's factor took this step's geometry (a refreshed walk, :func:`walk_prelude`'s
+``refreshed``: the factor refreshes at every step), the step's columns and frame points are the factor's own: the walk
+reads neither, the pose term is zero and the J entry is the record's column against the seed, ``j = s_c . w``."""
+
 _POSE = ("(e0 - d[0])", "(e1 - d[1])", "(e2 - d[2])", "(S[3] - d[3])", "(S[4] - d[4])", "(S[5] - d[5])")
 _WALK_TEXTS = {
     "dot_q": ts.dot(ts.LOADED.s, ts.channels("q")),
-    "dot_pose": ts.dot(_POSE, ts.channels("v")),
-    "dot_j": ts.dot(("e0", "e1", "e2", "S[3]", "S[4]", "S[5]"), ts.channels("v")),
     "step_q": ts.statements(ts.WHITEN.step(ts.LOADED, "q", value="x"), 20),
     "seed_q": ts.statements(ts.WHITEN.step(ts.LOADED, "q", source="x[r]"), 12),
     "sweep_seed": ts.statements(ts.WHITEN.step(ts.LOADED, "q", source="seed[r]"), 24),
@@ -922,7 +928,10 @@ def walk_loads_prelude(*words: str) -> DevicePrelude:
 
 @functools.cache
 def walk_prelude(
-    tables: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...], rows: int, half: int = WALK_BOTH
+    tables: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...],
+    rows: int,
+    half: int = WALK_BOTH,
+    refreshed: bool = False,
 ) -> DevicePrelude:
     """The device walk of the walking classes, for both devices: a prelude declaring
 
@@ -935,7 +944,7 @@ def walk_prelude(
       whitens, to the caller's sink, the placement's store;
     - the slips' release (:func:`_release_text`).
 
-    Its reads (``_WALK``'s ``$record_*``, ``$link_b``, ``$column_c`` and ``$point_b``) are the one access's
+    Its reads (``_WALK``'s ``$record_*``, ``$link_b`` and a held walk's ``$column_c`` and ``$point_b``) are the one access's
     (:data:`_WALK_LOADS`, the read-only load kind, its records and columns of ``half``). No step launches it (FL3.1).
     The data is :meth:`TreeWalk.device_data`'s.
 
@@ -946,6 +955,9 @@ def walk_prelude(
         rows: The rows a lane walks together: the seed's unit (1 a limit, 2 a velocity limit, 3 a point contact, 4
             with spin).
         half: The classes' records' half as their walk reads them (``WALK_READ``, :func:`.tree_scan.classes_half`).
+        refreshed: Whether every walked tree's factor took the step's geometry before the walk (the factor refreshes
+            at every step, :attr:`.tree_factor.TreeFactor.refreshes_every_step`): the walk then reads no step column
+            or frame point and its J entry is the record's column (``WALK_UP``).
     """
     if rows < 1:
         raise ValueError(f"a lane walks at least one row, got {rows}")
@@ -953,24 +965,39 @@ def walk_prelude(
     # No walking tree: one class of no body.
     tables = tables or (((), (0,)),)
     tag = hashlib.sha256(repr(tables).encode()).hexdigest()[:8] if len(tables) > 1 else str(len(tables[0][0]))
-    name = f"walk_{rows}_{tag}" + ("" if half == WALK_BOTH else f"_{half}")
+    name = f"walk_{rows}_{tag}" + ("" if half == WALK_BOTH else f"_{half}") + ("_refreshed" if refreshed else "")
     record = f"float d[{WALK_UNPACKED}];\nWALK_READ(LDG, d, data + {WALK_COORDINATE} * c, {half});"
     column = (
         "float S[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};\nif (now != nullptr)\n"
         f"    WALK_READ_COLUMN(LDG, S, now + {WALK_NOW} * c, data + {WALK_COORDINATE} * c, {half});"
     )
+    if refreshed:
+        held_c, held_r = "", substitute(_REFRESHED_R, dot_s=ts.dot(ts.LOADED.s, ts.channels("v")))
+    else:
+        held_c = substitute(
+            _HELD_C,
+            frame=WALK_LINK_FRAME,
+            column_c=ts.indent_text(column, 16),
+            point_b=ts.indent_text(
+                f"float f[4];\nWALK_READ_POINT(LDG, f, now_link + {WALK_LINK} * b + {WALK_FRAME});", 20
+            ),
+        )
+        held_r = substitute(
+            _HELD_R,
+            dot_pose=ts.dot(_POSE, ts.channels("v")),
+            dot_j=ts.dot(("e0", "e1", "e2", "S[3]", "S[4]", "S[5]"), ts.channels("v")),
+        )
     walk = substitute(
         _WALK,
         rows=rows,
         **_WALK_TEXTS,
         now=WALK_NOW,
-        frame=WALK_LINK_FRAME,
         record_c=ts.indent_text(record, 16),
         record_seed=ts.indent_text(record, 8),
         # A body's link where the root path opens it (ts.root_path's begin: one line, the path's indent).
         link_b="float l[6]; WALK_READ_LINK(LDG, l, link, b, WALK_PARENT_OF(b));",
-        column_c=ts.indent_text(column, 16),
-        point_b=ts.indent_text(f"float f[4];\nWALK_READ_POINT(LDG, f, now_link + {WALK_LINK} * b + {WALK_FRAME});", 20),
+        held_c=held_c,
+        held_r=held_r,
     )
     walk += "\n" + _release_text(rows)
     return _walk_package(name, table, walk, words=("LDG", "LD"))
