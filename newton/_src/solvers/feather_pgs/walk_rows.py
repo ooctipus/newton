@@ -1043,9 +1043,9 @@ _ROW_SIDES = (
 )
 
 _CLASS_START = (
-    """    // The unit's packed rows cleared: each side's walk stores its class's entries, the rest of the row stays zero.
-    for (int r = 0; r < rows; ++r)
-        for (int e = 0; e < S; ++e) STORE_rows(Z + r * S + e, 0.0f);
+    """    // The unit's packed rows written once: each side's walk stores every entry of its class (a seed's walk passes
+    // its whole root path), a side whose walk does not clears its class first, and the close zeroes the pad past the
+    // classes' entries (the support writer's rule, _SUPPORT_SIDE).
     // The row's sides in their order (row_records.row_sides): the first side's class's entries, then the second's.
 """
     + _SIDES_LOAD
@@ -1116,7 +1116,12 @@ _CLASS_SIDE = (
         int at = -1;
         // Two seeds on one tree add where their paths meet, then the rows are re-read for their norms.
         const bool add = seeds > 1;
-        if (add) reread = true;"""
+        if (add) reread = true;
+        // A side whose walk leaves entries of its class unstored starts from zero: two seeds that add, or a covector,
+        // which enters at its coordinate (its body's coordinates after it are the row's zeros).
+        if (add || covector)
+            for (int r = 0; r < rows; ++r)
+                for (int e = base; e < count; ++e) STORE_rows(Z + r * S + e, 0.0f);"""
 )
 
 _CLASS_RELEASE = """            WALK_RELEASE_ON(release, art, Z, rows, S, [&](const int c) -> int {
@@ -1124,8 +1129,12 @@ _CLASS_RELEASE = """            WALK_RELEASE_ON(release, art, Z, rows, S, [&](co
                 return e < 0 ? -1 : base + e;
             });"""
 
-_CLASS_CLOSE = """    // The row's classes, its first side's then its second's (packed_rows.CLASS_SIDES).
-    for (int r = 0; r < rows; ++r) STORE_rows(sink.classes.row_class.data + row0 + r, CLASS_WORD(sink.classes, side_class[0], side_class[1]));
+_CLASS_CLOSE = """    // The pad past the classes' entries, and the row's classes, its first side's then its second's
+    // (packed_rows.CLASS_SIDES).
+    for (int r = 0; r < rows; ++r) {
+        for (int e = count; e < S; ++e) STORE_rows(Z + r * S + e, 0.0f);
+        STORE_rows(sink.classes.row_class.data + row0 + r, CLASS_WORD(sink.classes, side_class[0], side_class[1]));
+    }
 """
 
 
