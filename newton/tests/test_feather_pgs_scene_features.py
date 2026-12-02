@@ -657,8 +657,11 @@ def test_pile_of_figures_groups_fit_their_windows(test, device):
     test.assertTrue(sweep.windowed, "the block's stage holds the warps' windows")
     test.assertEqual(sweep.window_rows, row_slots.group_row_bound(model) + sweep_routes.WINDOW_AHEAD)
     window = next(buffer for buffer in sweep.staging().buffers if buffer.name == "s_window")
-    row_words = record_words(False, sweep.split) + 1 + sweep.max_row_dofs
-    test.assertEqual(window.count, sweep_routes.GROUP_WARPS * sweep.window_rows * row_words, "a window a warp")
+    row_words = record_words(False, sweep.split) + 1 + (sweep.max_row_dofs if sweep.window_entries else 0)
+    test.assertEqual(
+        sweep.group_warps, sweep_routes.GROUP_WARPS, "the device holds the pile's blocks: eight warps a block"
+    )
+    test.assertEqual(window.count, sweep.group_warps * sweep.window_rows * row_words, "a window a warp")
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state_in, state_out, control = model.state(), model.state(), model.control()

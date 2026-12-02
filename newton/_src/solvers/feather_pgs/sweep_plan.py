@@ -677,10 +677,13 @@ class Sweep:
                 )[grouped_worlds]
                 found = device(model.device)
                 held = shape(grouped_declared.work(), found).blocks_per_sm
-                group = min(
-                    held * found.sms // int(grouped_worlds.size),
-                    -(-int(trees.max()) // sweep_routes.GROUP_WARPS),
-                )
+                wanted = -(-int(trees.max()) // sweep_routes.GROUP_WARPS)
+                group = min(held * found.sms // int(grouped_worlds.size), wanted)
+                # A world that wants more blocks than the device holds takes more warps a block, a group each at
+                # once, up to the line its block holds (GROUP_WARPS_MOST); a world the device holds keeps its block's.
+                warps = sweep_routes.GROUP_WARPS
+                if wanted > group:
+                    warps = min(sweep_routes.GROUP_WARPS_MOST, -(-int(trees.max()) // group))
                 if group > 1 and self.pins.world_group:
                     self.grouped_blocks = group
                     self.tree_runs = self._tree_runs()
@@ -696,6 +699,7 @@ class Sweep:
                         grouped_declared,
                         places=places,
                         world_blocks=True,
+                        group_warps=warps,
                         window_rows=row_slots.group_row_bound(model) + sweep_routes.WINDOW_AHEAD,
                         class_entries=int(self.placement.row_classes.class_dof.size) if self.placement.classed else 0,
                     )
@@ -706,6 +710,12 @@ class Sweep:
                     if self.sweep_velocity.size < self.forest.world_count * self.forest.max_world_dofs:
                         self.sweep_velocity = self._velocity_lines(grouped_declared)
                 grouped_sweep = self._staged(grouped_declared, grouped_worlds.size)
+                if grouped_sweep.window_rows and not grouped_sweep.windowed:
+                    # The stage places a window's parts by size: where a warp's window of every part does not fit,
+                    # its records and impulses, the entries read at their place.
+                    grouped_sweep = self._staged(
+                        dataclasses.replace(grouped_declared, window_entries=False), grouped_worlds.size
+                    )
             # The streamed rows' records, in the worlds the sweeps and the unit builder read: one layout, which every
             # sweep reads whatever its own stage holds, with the dense rows' where any sweep streams theirs.
             staged = [
@@ -1204,6 +1214,7 @@ class Sweep:
             solve_policy=SolvePolicy(),
             world_blocks=False,
             group_beside=False,
+            group_warps=sweep_routes.GROUP_WARPS,
             window_rows=0,
             class_entries=0,
         )
