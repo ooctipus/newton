@@ -1204,7 +1204,12 @@ class Sweep:
         """A block form's sweep (``form``: the colored units' or a grouped world's, over ``worlds`` worlds) with its friction
         records formed ahead of it, where it reads them: a launch of the form's text without its sweeps
         (:attr:`.sweep_routes.GeneralSweep.spread`), each world over as many blocks as its rows can fill at a contact a
-        thread, within the blocks the device holds over the worlds (:attr:`block_records`). The sweep forms none."""
+        thread, within the blocks the device holds over the worlds (:attr:`block_records`). The sweep forms none.
+
+        The stage runs no sweep and its blocks meet at no barrier across blocks, so the blocks it takes a
+        multiprocessor are what its own loaded code keeps resident (:func:`~newton._src.core.memory.resident_blocks`),
+        not the sweep's launch work (every register a thread may hold, one block a multiprocessor): the 32,000-figure
+        ragdoll pile's stage holds 64 registers a thread, four blocks a multiprocessor."""
         if not (config.torsion or config.colored) or config.regions:
             return config
         # The stage runs no sweep: no window, the classes' table read where the kernel holds it.
@@ -1218,12 +1223,11 @@ class Sweep:
             window_rows=0,
             class_entries=0,
         )
-        found = device(model.device)
-        held = shape(self._launch_work(records, int(worlds)), found).blocks_per_sm
-        rows = self.placement.mf_max_constraints if config.colored else self.placement.dense_max_constraints
-        ranks = max(min(held * found.sms // max(int(worlds), 1), -(-int(rows) // sweep_routes.COLORED_THREADS)), 1)
         kernel = sweep_kernel(records)
-        self.block_records[form] = (records, kernel, self._resident_group(records, kernel, int(worlds), ranks))
+        held = resident_blocks(kernel, sweep_routes.COLORED_THREADS, model.device) * device(model.device).sms
+        rows = self.placement.mf_max_constraints if config.colored else self.placement.dense_max_constraints
+        ranks = max(min(held // max(int(worlds), 1), -(-int(rows) // sweep_routes.COLORED_THREADS)), 1)
+        self.block_records[form] = (records, kernel, ranks)
         return dataclasses.replace(config, formed="ahead")
 
     def _resident_group(self, config: SweepConfig, kernel: wp.Kernel, worlds: int, group: int) -> int:
