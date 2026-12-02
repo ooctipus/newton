@@ -182,7 +182,8 @@ class RowPlaces:
         dense_floor: The dense rows of the worlds an earlier launch's head holds: this launch takes the worlds past
             them. ``0``: from the first.
         window: A grouped run's rows over a world's group of blocks (:func:`group_rows`): read at their warp's window
-            in the stage, the next group's copied there while a group runs, or at their place in the line.
+            in the stage (records, impulses and entries), each group's copied there at its start, or at their place in
+            the line.
         classes: The rows' support classes' table (``class_dof``, :func:`.packed_rows.class_sides`): a copy in the
             stage, or the kernel's.
     """
@@ -2156,6 +2157,7 @@ def mf_gs_staging(
     lanes: int = 32,
     split: bool = False,
     window: int = 0,
+    support: int = 0,
     class_entries: int = 0,
 ) -> Staging:
     """The shared working set of a world's matrix-free sweep block (:func:`mf_gs_source` declares it), in order of
@@ -2164,8 +2166,9 @@ def mf_gs_staging(
     the active enumeration's bitsets, for ``groups`` worlds of ``lanes`` lanes; ``grouped`` a block a world as
     ``colored``, its trace's warp maxima. ``marks``: the colored block's marks (its regions' flow or its units' turns,
     where its world's block runs alone), staged unless they live in the velocity change's line (RowPlaces.marks).
-    Over a world's group of blocks a grouped block's ``window`` rows a warp's window (:func:`row_window`) and the
-    classes' table of ``class_entries`` entries, each staged where the block holds it, else at its place."""
+    Over a world's group of blocks a grouped block's ``window`` rows of ``support`` entries a warp's window
+    (:func:`row_window`) and the classes' table of ``class_entries`` entries, each staged where the block holds it,
+    else at its place."""
     # A packed row's sides stage with its metadata (the classes' word takes the widths' place).
     sides = None if wide_rows else "widths"
     dense = WorldRows(
@@ -2209,9 +2212,13 @@ def mf_gs_staging(
         if places.velocity is Place.SHARED
         else ()
     )
-    # A grouped run's windows, its records' words and impulses (row_window), then the classes' table.
+    # A grouped run's windows, its records' words, impulses and entries (row_window), then the classes' table.
     windows = (
-        (Buffer(_ROW_BUFFERS["window"], "int", window_words(window, split), align=16, alternative=Place.GLOBAL),)
+        (
+            Buffer(
+                _ROW_BUFFERS["window"], "int", window_words(window, split, support), align=16, alternative=Place.GLOBAL
+            ),
+        )
         if window and places.window is Place.SHARED
         else ()
     )
@@ -2325,44 +2332,46 @@ def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
     return share
 
 
-def window_words(rows: int, split: bool) -> int:
-    """The words of a grouped block's windows (:func:`row_window`): two a warp of ``rows`` rows each, a dense row's
-    record (:func:`.row_metadata.record_words`) and its impulse a row."""
-    return 2 * GROUP_WARPS * int(rows) * (record_words(False, split) + 1)
+def window_words(rows: int, split: bool, support: int) -> int:
+    """The words of a grouped block's windows (:func:`row_window`): one a warp of ``rows`` rows, a dense row's record
+    (:func:`.row_metadata.record_words`), its impulse and its ``support`` entries a row."""
+    return GROUP_WARPS * int(rows) * (record_words(False, split) + 1 + int(support))
 
 
-def row_window(rows: WorldRows, size: int) -> tuple[str, str, str]:
+def row_window(rows: WorldRows, size: int, support: int) -> str:
     """A grouped run's rows at its warp's window (:attr:`.sweep.WorldRows.window`) over a world's group of blocks:
-    each warp holds two windows of ``size`` rows in the block's stage (``s_window``: every window's records, then their
-    impulses), each a group's rows from its first through the rows its tests read past it (:data:`WINDOW_AHEAD`).
-    Before a sweep's groups the warp copies its first group's rows (``rows``: their records and impulses in the line)
-    into one window; at each group's start it waits for its copies, takes them as its rows' views (``win_rec``,
-    ``win_lam``) and copies its next group's into the other, which land while this group runs (``cp.async`` from
-    sm_80, plain loads and stores below: a hardware choice that changes no value). A launch writes no record, and a
-    group's impulses are its warp's alone (a group runs on one warp, which stores them at both places), so a window
-    holds what the line holds when its group reads it: a move. ``size`` holds a group's most rows by construction
-    (:func:`.row_slots.group_row_bound`). Returns the texts before the sweep's groups, at a group's start and at its
-    end."""
+    each warp holds one window of ``size`` rows in the block's stage (``s_window``: every window's records, then their
+    impulses, then their rows' ``support`` entries, :func:`window_entries`), a group's rows from its first through the
+    rows its tests read past it (:data:`WINDOW_AHEAD`). At a group's start the warp copies its rows there (``rows``:
+    their records and impulses in the line, their entries in the packed rows), waits for the copies and takes the
+    window as its rows' views (``win_rec``, ``win_lam``, ``win_z``), before the group's wait for its trees, so its first
+    row's loads overlap that wait (``cp.async`` from sm_80, plain loads and stores below: a hardware choice that changes
+    no value). Measured (EXEC23), this order beats the copy overlapped with the wait and the first row's loads after it
+    on the small piles, where the time after a wait is the critical path (the GB300's 64 resting and 512 falling piles
+    by 1.2% of their frames, the PRO's 512 falling pile by 0.8%), and loses 0.5-0.8% on the 32,000-figure pile. A
+    launch writes no record and no entry, and a group's impulses are its warp's alone (a group runs on one warp, which
+    stores them at both places), so the copy needs no ordering with the group's wait and the window holds what the line
+    holds when its group reads it: a move. ``size`` holds a group's most rows by construction
+    (:func:`.row_slots.group_row_bound`). Returns the text at a group's start."""
     words = rows.words
     window = size * words
-    impulses = 2 * GROUP_WARPS * window
-
-    def copy(group: str, slot: str) -> str:
-        to_rec = "reinterpret_cast<int4*>(s_window + copy_window * " + str(window) + ")"
-        return f"""{{
-    // Group {group}'s rows into window {slot}: from its first through the rows its tests read past it.
-    const int copy_group = {group};
-    int copy_first = 0, copy_rows = 0;
-    if (copy_group < group_count) {{
-        copy_first = min(group_rows[copy_group], m_dense);
-        const int copy_end = min(group_rows[copy_group + 1], m_dense);
-        if (copy_end > copy_first) copy_rows = min(min(copy_end + {WINDOW_AHEAD}, m_dense) - copy_first, {size});
-    }}
-    const int copy_window = ({slot}) * {GROUP_WARPS} + warp;
-    int4* const to_rec = {to_rec};
-    float* const to_lam = reinterpret_cast<float*>(s_window + {impulses}) + copy_window * {size};
-    const int4* const from_rec = reinterpret_cast<const int4*>(&{record_word("copy_first", 0, rows.records, words)});
-    const float* const from_lam = {rows.readings} + copy_first;
+    impulses = GROUP_WARPS * window
+    entries = impulses + GROUP_WARPS * size
+    # The entries copy in pairs where a row's entries are pairs (the packed rows' lines hold whole rows).
+    pair = support % 2 == 0
+    kind, width, step = ("float2", 8, support // 2) if pair else ("float", 4, support)
+    return f"""// This group's rows at its warp's window: from its first through the rows its tests read past it.
+const int* const win_rec = s_window + warp * {window} - row_begin * {words};
+float* const win_lam = reinterpret_cast<float*>(s_window + {impulses}) + warp * {size} - row_begin;
+const float* const win_z = reinterpret_cast<const float*>(s_window + {entries}) + warp * {size * support} - row_begin * {support};
+{{
+    const int copy_rows = min(min(row_end + {WINDOW_AHEAD}, m_dense) - row_begin, {size});
+    int4* const to_rec = reinterpret_cast<int4*>(s_window + warp * {window});
+    float* const to_lam = reinterpret_cast<float*>(s_window + {impulses}) + warp * {size};
+    {kind}* const to_z = reinterpret_cast<{kind}*>(reinterpret_cast<float*>(s_window + {entries}) + warp * {size * support});
+    const int4* const from_rec = reinterpret_cast<const int4*>(&{record_word("row_begin", 0, rows.records, words)});
+    const float* const from_lam = {rows.readings} + row_begin;
+    const {kind}* const from_z = reinterpret_cast<const {kind}*>(packed_Z.data + packed_base + (size_t)row_begin * {support});
 #if __CUDA_ARCH__ >= 800
     for (int k = lane; k < copy_rows * {words // 4}; k += 32)
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
@@ -2370,23 +2379,24 @@ def row_window(rows: WorldRows, size: int) -> tuple[str, str, str]:
     for (int k = lane; k < copy_rows; k += 32)
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
                      :: "r"((unsigned)__cvta_generic_to_shared(to_lam + k)), "l"(from_lam + k) : "memory");
+    for (int k = lane; k < copy_rows * {step}; k += 32)
+        asm volatile("cp.async.ca.shared.global [%0], [%1], {width};"
+                     :: "r"((unsigned)__cvta_generic_to_shared(to_z + k)), "l"(from_z + k) : "memory");
     asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
 #else
     for (int k = lane; k < copy_rows * {words // 4}; k += 32) to_rec[k] = from_rec[k];
     for (int k = lane; k < copy_rows; k += 32) to_lam[k] = from_lam[k];
+    for (int k = lane; k < copy_rows * {step}; k += 32) to_z[k] = from_z[k];
 #endif
-}}"""
+}}
+__syncwarp();"""
 
-    prime = f"int win_slot = 0;\n{copy('warp * group + rank', '0')}"
-    start = f"""// This group's rows at its window once its copies landed; the next group's into the other while it runs.
-#if __CUDA_ARCH__ >= 800
-asm volatile("cp.async.wait_all;" ::: "memory");
-#endif
-__syncwarp();
-const int* const win_rec = s_window + (win_slot * {GROUP_WARPS} + warp) * {window} - row_begin * {words};
-float* const win_lam = reinterpret_cast<float*>(s_window + {impulses}) + (win_slot * {GROUP_WARPS} + warp) * {size} - row_begin;
-{copy(f"row_group + {GROUP_WARPS} * group", "win_slot ^ 1")}"""
-    return prime, start, "win_slot ^= 1;"
+
+def window_entries(support: int) -> Callable[[str, str], str]:
+    """A windowed run's rows' entries (:func:`row_window`): row ``row``'s entry ``entry`` at its warp's window, from
+    the class's row 0 (the packed rows' :func:`packed_operator` values, as they are in the line)."""
+    return lambda row, entry: f"win_z[({row}) * {int(support)} + ({entry})]"
 
 
 def group_rows(
@@ -2395,7 +2405,7 @@ def group_rows(
     *,
     group: bool = False,
     sides: Callable[[str], tuple[str, str]] | None = None,
-    window: tuple[str, str, str] = ("", "", ""),
+    window: str = "",
 ) -> str:
     """A grouped world's dense rows (:class:`.row_slots.RowGroups`) by its block: the rows before its first group (the
     topology's: limits, links, mimics) in order on the first warp, then its colors in turn, a color's groups a warp
@@ -2412,8 +2422,8 @@ def group_rows(
     ready)``: ``ready`` before the run's first visit). Each tree takes its groups in the colors' order, the visits of
     each the same: the colors' sweep. The groups past the world's rows (a suffix) run nothing. The blocks meet
     (:data:`GROUP_BARRIER`) at the sweep's end with their exit votes, which the world's block takes. With a
-    ``window`` (:func:`row_window`: its texts before the sweep's groups, at a group's start and at its end) each group
-    reads its rows at its warp's window (``loop(begin, end, pad, ready, windowed=True)``)."""
+    ``window`` (:func:`row_window`: its text at a group's start) each group reads its rows at its warp's window
+    (``loop(begin, end, pad, ready, windowed=True)``)."""
     inner = "        "
     topology = f"""    if (warp == 0{" && rank == 0" if group else ""}) {{
         const int row_begin = 0;
@@ -2449,9 +2459,8 @@ def group_rows(
 __syncwarp();
 """
     posts = tuple((f"leave_{s}", f"&tree_run[tree_{s}]", f"stamp | (before_{s} + 1)") for s in "ab")
-    pads = ("    ", inner, inner)
-    prime, start, end = (f"{indent(text, at)}\n" if text else "" for text, at in zip(window, pads, strict=True))
-    run = loop("row_begin", "row_end", inner + "    ", ready, windowed=bool(start))
+    start = f"{indent(window, inner)}\n" if window else ""
+    run = loop("row_begin", "row_end", inner + "    ", ready, windowed=bool(window))
     meet = GROUP_BARRIER.format(vote="__syncthreads_or(iteration_changed != 0)")
     colors = f"""    for (;;) {{
     // The world's block opens the sweep (its topology rows ran); the others take it, or the world's end.
@@ -2477,7 +2486,7 @@ __syncwarp();
     // its rows, lane 0 releases its counts on its trees.
     const int stamp = wide_gen << 8;
     const int group_count = group_offsets[group_colors];
-{prime}    for (int row_group = warp * group + rank; row_group < group_count; row_group += {GROUP_WARPS} * group) {{
+    for (int row_group = warp * group + rank; row_group < group_count; row_group += {GROUP_WARPS} * group) {{
         const int row_begin = min(group_rows[row_group], m_dense);
         const int row_end = min(group_rows[row_group + 1], m_dense);
         if (row_end <= row_begin) break;
@@ -2491,7 +2500,7 @@ __syncwarp();
         if (lane == 0) {{
 {indent(release_counts(*posts), "            ")}
         }}
-{end}    }}
+    }}
     if (group > 1) {{
 {indent(meet, "    ")}
     }} else {{
@@ -2920,12 +2929,13 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         # Over a world's group of blocks each group's rows at its warp's window where the stage holds the windows
         # (row_window); the topology rows at their place.
         windowed_rows = dataclasses.replace(run_rows, window=True) if sweep.windowed else run_rows
-        windowed_units = unit_text(windowed_rows, run_op) if sweep.windowed and sweep.contact_units else units
+        windowed_op = dataclasses.replace(run_op, factor=window_entries(max_row_dofs)) if sweep.windowed else run_op
+        windowed_units = unit_text(windowed_rows, windowed_op) if sweep.windowed and sweep.contact_units else units
 
         def run_loop(begin: str, end: str, pad: str, ready: str = "", windowed: bool = False) -> str:
             return rows_block(
                 windowed_rows if windowed else run_rows,
-                run_op,
+                windowed_op if windowed else run_op,
                 laws,
                 metric=metric,
                 formed=dense_record,
@@ -2941,7 +2951,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             "        ",
             group=sweep.world_blocks,
             sides=run_rows.side_coordinates,
-            window=row_window(run_rows, sweep.window_rows) if sweep.windowed else ("", "", ""),
+            window=row_window(run_rows, sweep.window_rows, max_row_dofs) if sweep.windowed else "",
         )
     if units and sweep.contact_units:
         dense_phase = f"        int consumed_tangent = -1;\n{dense_phase}"
@@ -3188,8 +3198,8 @@ class GeneralSweep(SweepConfig):
     grouped: bool = False
     window_rows: int = 0
     """Over a world's group of blocks, the rows a warp's window holds (:func:`row_window`): a group's most plus the
-    rows its tests read past it, two windows a warp, where the stage holds them (:attr:`RowPlaces.window`). ``0``:
-    none."""
+    rows its tests read past it, one window a warp with their records, impulses and entries, where the stage holds
+    them (:attr:`RowPlaces.window`). ``0``: none."""
     class_entries: int = 0
     """Over a world's group of blocks, the support classes' table's entries (classes times entries, the model's), which
     the block copies into its stage where it holds them (:attr:`RowPlaces.classes`). ``0``: none."""
@@ -3429,6 +3439,7 @@ class GeneralSweep(SweepConfig):
             lanes=self.lanes,
             split=self.split,
             window=self.window_rows,
+            support=self.max_row_dofs,
             class_entries=self.class_entries,
         )
 

@@ -152,9 +152,10 @@ class WorldRows:
     through the strong one, which writes through at once, so no read of a line waits for a store's write-back."""
     window: bool = False
     """A run's rows are read at its warp's window in the block's stage (:func:`.sweep_routes.group_rows`): their
-    records (``win_rec``) and impulses (``win_lam``), copied there ahead of the run, each view from the class's row 0
-    (only the run's rows and the rows its tests read past it lie in the window); a store writes the window and the line
-    (in place, ``stream``), which the next sweep's copy and the way back read."""
+    records (``win_rec``) and impulses (``win_lam``), with their entries (``win_z``, the run's operator's), copied there
+    at the run's start, each view from the class's row 0 (only the run's rows and the rows its tests read past it lie in
+    the window); a store writes the window and the line (in place, ``stream``), which the next sweep's copy and the way
+    back read."""
 
     VISITED: ClassVar[str] = "i"
     """The row a row loop visits, whose record the loop holds in registers."""

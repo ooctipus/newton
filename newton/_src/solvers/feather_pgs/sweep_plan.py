@@ -690,8 +690,8 @@ class Sweep:
                         dense_impulses=Place.GLOBAL,
                         velocity=Place.GLOBAL,
                     )
-                    # Each warp's two windows hold a group's most rows and the rows its tests read past them, and
-                    # the block the classes' table, where the stage holds them (sweep_routes.row_window).
+                    # Each warp's window holds a group's most rows and the rows its tests read past them, and the
+                    # block the classes' table, where the stage holds them (sweep_routes.row_window).
                     grouped_declared = dataclasses.replace(
                         grouped_declared,
                         places=places,

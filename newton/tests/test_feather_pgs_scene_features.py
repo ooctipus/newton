@@ -33,6 +33,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs import row_slots, sweep_routes
+from newton._src.solvers.feather_pgs.row_metadata import record_words
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
@@ -649,11 +650,15 @@ def test_pile_of_figures_groups_fit_their_windows(test, device):
     """The grouped sweep over a world's group of blocks reads each group's rows at its warp's window
     (sweep_routes.row_window), sized by construction from the model: four body pairs of four rows a contact, the
     collision pipeline's most contacts a body pair (row_slots.group_row_bound), and the rows a run's tests read past
-    its group. As the forty-eight figures land, every group the reservation forms fits its window."""
+    its group, each row with its record, its impulse and its packed entries. As the forty-eight figures land, every
+    group the reservation forms fits its window."""
     model, solver = _figure_pile(device)
     sweep = solver.sweep.grouped_sweep
     test.assertTrue(sweep.windowed, "the block's stage holds the warps' windows")
     test.assertEqual(sweep.window_rows, row_slots.group_row_bound(model) + sweep_routes.WINDOW_AHEAD)
+    window = next(buffer for buffer in sweep.staging().buffers if buffer.name == "s_window")
+    row_words = record_words(False, sweep.split) + 1 + sweep.max_row_dofs
+    test.assertEqual(window.count, sweep_routes.GROUP_WARPS * sweep.window_rows * row_words, "a window a warp")
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state_in, state_out, control = model.state(), model.state(), model.control()
