@@ -32,6 +32,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.feather_pgs import row_slots, sweep_routes
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
@@ -644,6 +645,32 @@ def test_pile_of_figures_sweeps_by_colors_of_groups(test, device):
     np.testing.assert_array_equal(velocities, velocities_alone)
 
 
+def test_pile_of_figures_groups_fit_their_windows(test, device):
+    """The grouped sweep over a world's group of blocks reads each group's rows at its warp's window
+    (sweep_routes.row_window), sized by construction from the model: four body pairs of four rows a contact, the
+    collision pipeline's most contacts a body pair (row_slots.group_row_bound), and the rows a run's tests read past
+    its group. As the forty-eight figures land, every group the reservation forms fits its window."""
+    model, solver = _figure_pile(device)
+    sweep = solver.sweep.grouped_sweep
+    test.assertTrue(sweep.windowed, "the block's stage holds the warps' windows")
+    test.assertEqual(sweep.window_rows, row_slots.group_row_bound(model) + sweep_routes.WINDOW_AHEAD)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out, control = model.state(), model.state(), model.control()
+    groups = solver.placement.row_groups
+    longest = 0
+    for _ in range(300):
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, _DT)
+        state_in, state_out = state_out, state_in
+        colors = int(groups.colors.numpy()[0])
+        if colors > 0:
+            count = int(groups.offsets.numpy()[0, colors])
+            longest = max(longest, int(np.diff(groups.rows.numpy()[0, : count + 1]).max()))
+    test.assertGreater(longest, 0, "the pile's reservation takes the colors of groups")
+    test.assertLessEqual(longest + sweep_routes.WINDOW_AHEAD, sweep.window_rows)
+
+
 def test_pile_of_figures_past_its_rows_grows_and_repeats(test, device):
     """Ninety-six figures (a tree each) land on the floor at once at the grouped rule's least dense rows a world (32):
     the first contacts' figure pairs outnumber the reservation's key table (twice the rows), whose probe then answers
@@ -787,6 +814,7 @@ for _fn in (
     add_function_test(TestFeatherPGSLooseBodies, _fn.__name__, _fn, devices=devices)
 for _fn in (
     test_pile_of_figures_sweeps_by_colors_of_groups,
+    test_pile_of_figures_groups_fit_their_windows,
     test_pile_of_figures_past_its_rows_grows_and_repeats,
     test_pile_of_figures_steps_alike_on_split_records,
 ):

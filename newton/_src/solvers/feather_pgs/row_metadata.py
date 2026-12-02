@@ -162,20 +162,27 @@ def pack_row_record(
     return text
 
 
-def record_word(row: str, word: int, base: str, words: int = RECORD_WORDS) -> str:
-    """Word ``word`` of row ``row``'s record, the records of its class (``words`` each) from ``base`` (a native ``int``
-    offset)."""
+RECORDS = "row_record.data"
+"""The line's records (``row_record``), where a row's record is read unless a run's window holds it."""
+
+
+def record_word(row: str, word: int, base: str, words: int = RECORD_WORDS, records: str = RECORDS) -> str:
+    """Word ``word`` of row ``row``'s record, the records of its class (``words`` each) in ``records`` from ``base`` (a
+    native ``int`` offset; none where ``records`` starts at the class's row 0)."""
     if not 0 <= word < words:
         raise ValueError(f"a record of {words} words has no word {word}")
-    return f"row_record.data[{base} + ({row}) * {words} + {word}]"
+    return f"{records}[{f'{base} + ' if base else ''}({row}) * {words} + {word}]"
 
 
-def load_row_record(names: tuple[str, ...], row: str, base: str, indent: str, words: int = RECORD_WORDS) -> str:
+def load_row_record(
+    names: tuple[str, ...], row: str, base: str, indent: str, words: int = RECORD_WORDS, records: str = RECORDS
+) -> str:
     """Load row ``row``'s record into the ``int4`` locals ``names``, a quad each (the class's records, ``words`` each,
-    from ``base``): a packed free row's header into one, a packed dense record into two, a split one's into one more."""
+    in ``records`` from ``base``, :func:`record_word`): a packed free row's header into one, a packed dense record into
+    two, a split one's into one more."""
     if len(names) * 4 != words:
         raise ValueError(f"a record of {words} words loads into {words // 4} quads, not {len(names)}")
-    at = f"&row_record.data[{base} + ({row}) * {words}]"
+    at = f"&{records}[{f'{base} + ' if base else ''}({row}) * {words}]"
     loads = [
         f"{indent}{name} = *reinterpret_cast<const int4*>({at}{f' + {4 * q}' if q else ''});"
         for q, name in enumerate(names)

@@ -477,6 +477,33 @@ class RowOrder:
 GROUP_MEMBERS = wp.constant(4)
 """The body pairs of a group (:class:`RowGroups`) at most: a unit of rows between the same two trees."""
 
+CONTACT_ROWS = 4
+"""The most rows a contact takes (its ``slots_needed``: a normal, its pair and a spin row, :func:`.friction_patches.patch_spin_rows`),
+the placement's bound (:meth:`.placement.Placement.arena_cover`)."""
+
+
+def group_row_bound(model) -> int:
+    """The most rows a group (:class:`RowGroups`) can hold: :data:`GROUP_MEMBERS` body pairs, each :data:`CONTACT_ROWS`
+    a contact times the most contacts the collision pipeline gives a body pair, the sum of its shape pairs' bounds (the
+    convex narrow phase's, a pair with a mesh, heightfield, gaussian or hydroelastic shape contact reduction's), over the
+    model's two bodies of the most shapes (its static shapes one side): a bound by construction, from the model."""
+    from ...geometry.flags import ShapeFlags  # noqa: PLC0415
+    from ...geometry.types import GeoType  # noqa: PLC0415
+    from ...sim.collide import _CONVEX_PAIR_MAX_CONTACTS, _HYDRO_PAIR_MAX_CONTACTS  # noqa: PLC0415
+
+    bodies = model.shape_body.numpy()
+    if bodies.size == 0:
+        return 0
+    kinds = model.shape_type.numpy()
+    reduced = np.isin(kinds, (int(GeoType.MESH), int(GeoType.HFIELD), int(GeoType.GAUSSIAN))) | (
+        (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
+    )
+    pair = _HYDRO_PAIR_MAX_CONTACTS if reduced.any() else _CONVEX_PAIR_MAX_CONTACTS
+    shapes = np.sort(np.bincount(bodies + 1))[::-1]
+    contacts = int(shapes[0]) * int(shapes[1] if shapes.size > 1 else 1) * pair
+    return int(GROUP_MEMBERS) * CONTACT_ROWS * contacts
+
+
 GROUP_COLORS = wp.constant(64)
 """A grouped world's colors at most (:class:`RowGroups`): a tree's used colors are one 64-bit word."""
 

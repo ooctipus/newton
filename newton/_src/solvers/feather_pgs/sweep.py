@@ -52,6 +52,7 @@ from .response_operator import Lanes, ResponseOperator, Velocity
 from .row_inputs import RowArgument
 from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
 from .row_metadata import (
+    RECORDS,
     load_row_record,
     record_kind,
     record_parent,
@@ -105,6 +106,7 @@ class WorldRows:
       :func:`.row_metadata.pack_row_record`), with their diagonal's inverse; the dense rows' records keep ``A_ii``.
 
     Impulses are staged (``s_lam_dense``, ``s_lam_mf``) or, with ``stream``, in place (``g_lam_dense``, ``g_lam_mf``).
+    With ``window`` a run's records and impulses are read at its warp's window (:attr:`window`).
     A dense row's first lane stores its impulse after every lane's reads, which read it directly; a staged free row's
     every lane (every row's with ``every_lane``) stores what it computed and reads its own stores; a streamed free row's
     first lane stores without a barrier, and every lane reads it by broadcast. With ``slots``, a world whose live free
@@ -148,6 +150,11 @@ class WorldRows:
     """In place (``stream``), each row's impulse is stored only by the warp whose run holds the row, and the runs' fences
     (or the block's barriers) order every other reader: reads go through a cached view (:attr:`readings`), stores
     through the strong one, which writes through at once, so no read of a line waits for a store's write-back."""
+    window: bool = False
+    """A run's rows are read at its warp's window in the block's stage (:func:`.sweep_routes.group_rows`): their
+    records (``win_rec``) and impulses (``win_lam``), copied there ahead of the run, each view from the class's row 0
+    (only the run's rows and the rows its tests read past it lie in the window); a store writes the window and the line
+    (in place, ``stream``), which the next sweep's copy and the way back read."""
 
     VISITED: ClassVar[str] = "i"
     """The row a row loop visits, whose record the loop holds in registers."""
@@ -166,6 +173,8 @@ class WorldRows:
             raise ValueError("the dense rows keep heads of their own; the free rows' spill past their slots")
         if self.head and not self.floor < self.head <= self.capacity:
             raise ValueError(f"a dense head of {self.head} rows passes {self.floor} and holds at most the capacity")
+        if self.window and (self.free or not self.record or not self.fenced):
+            raise ValueError("a window holds a grouped run's dense rows, whose records stream and impulses are fenced")
 
     @property
     def staged_rows(self) -> int:
@@ -218,8 +227,15 @@ class WorldRows:
 
     @property
     def records(self) -> str:
-        """The class's first record in the line's records."""
+        """The class's first record in the line's records (none in a window, whose view is from the class's row 0)."""
+        if self.window:
+            return ""
         return "off_rec_mf" if self.free else "off_rec_dense"
+
+    @property
+    def record_store(self) -> str:
+        """Where the rows' records are read: the line's, or the run's window (:attr:`window`)."""
+        return "win_rec" if self.window else RECORDS
 
     @property
     def impulses(self) -> str:
@@ -247,11 +263,11 @@ class WorldRows:
             if word >= self.words:
                 raise ValueError(f"a record of {self.words} words has no word {word}")
             return f"rec_{'abc'[word // 4]}.{'xyzw'[word % 4]}"
-        return record_word(row, word, self.records, self.words)
+        return record_word(row, word, self.records, self.words, self.record_store)
 
     def load_record(self, names: tuple[str, ...], row: str, indent: str) -> str:
         """Load row ``row``'s record into the ``int4`` locals ``names`` (one a header's, two a dense record's)."""
-        return load_row_record(names, row, self.records, indent, self.words)
+        return load_row_record(names, row, self.records, indent, self.words, self.record_store)
 
     def visit(self, row: str = "i") -> str:
         """Declare the visited row's record registers for a loop that does not load them a row ahead."""
@@ -364,7 +380,10 @@ class WorldRows:
 
     @property
     def readings(self) -> str:
-        """The view the impulses are read through: the cached one of :attr:`fenced` rows, else the impulses'."""
+        """The view the impulses are read through: a run's window, the cached one of :attr:`fenced` rows, else the
+        impulses'."""
+        if self.window:
+            return "win_lam"
         return f"{self.impulses}_cached" if self.stream and self.fenced else self.impulses
 
     def store(self, row: str, value: str) -> str:
@@ -372,6 +391,9 @@ class WorldRows:
             return f"{SPILL}[{row}] = {value};"
         if self.own_stores:
             return f"{self.impulses}[{row}] = {value};"
+        if self.window:
+            stores = f"const float stored = {value}; win_lam[{row}] = stored; {self.impulses}[{row}] = stored;"
+            return self.lanes.first(f"{{ {stores} }}")
         return self.lanes.first(f"{self.impulses}[{row}] = {value};")
 
     def ring_load(self, parent: str, load: str | None = None) -> str:

@@ -45,6 +45,7 @@ __all__ = [
     "RowClasses",
     "SupportTable",
     "class_rank",
+    "class_sides",
     "path_masks",
     "row_classes",
     "support_width",
@@ -133,16 +134,16 @@ RowClasses = field_group.struct("RowClasses", ROW_CLASSES, __name__)
 NO_CLASS = 0x1FFF
 """A row's side without a class, and the bound of the classes' ids; a row's first side holds fewer than 64 entries."""
 
-_CLASS_SIDES = """    // A row by its support classes (packed_rows.row_classes): each side's entries its class's tree coordinates,
+_CLASS_SIDES_AT = """    // A row by its support classes (packed_rows.row_classes): each side's entries its class's tree coordinates,
     // ascending, the first side's then the second's. CLASS_ENTRY(off0, off1, word, e): entry e's world coordinate (-1
     // past them) for sides at off0 and off1 and the row's word (its classes, 13 bits each, 0x1FFF none, and its
     // first side's entries above them): one load of the classes' table an entry.
     const auto CLASS_ENTRY = [&](const int off0, const int off1, const int word, const int e) {
         const int W = class_dof.shape[1], c0 = word & 0x1FFF, c1 = (word >> 13) & 0x1FFF, n0 = (word >> 26) & 0x3F;
-        if (e < n0) return off0 + class_dof.data[c0 * W + e];
+        if (e < n0) return off0 + ${TABLE}[c0 * W + e];
         const int k = e - n0;
         if (c1 == 0x1FFF || k >= W) return -1;
-        const int d = class_dof.data[c1 * W + k];
+        const int d = ${TABLE}[c1 * W + k];
         return d >= 0 ? off1 + d : -1;
     };
     // From the row's sides, or from its record's words (its sides' first world coordinates and its classes).
@@ -154,6 +155,14 @@ _CLASS_SIDES = """    // A row by its support classes (packed_rows.row_classes):
         return CLASS_ENTRY(firsts >> 16, (firsts << 16) >> 16, classes, e);
     };"""
 
+
+def class_sides(table: str = "class_dof.data") -> str:
+    """The rows' support classes' accessors (``CLASS_ENTRY``, ``CLASS_COORDINATE``, ``CLASS_RECORD_COORDINATE``),
+    reading the classes' table at ``table``: the kernel's (``class_dof``), or a block's copy of it in its stage."""
+    return substitute(_CLASS_SIDES_AT, TABLE=table)
+
+
+_CLASS_SIDES = class_sides()
 CLASS_SIDES = DevicePrelude("class_sides", _CLASS_SIDES, _CLASS_SIDES)
 
 _CLASS_RANK = """    // The writer's classes: CLASS_OF(classes, e0, e1) the class of a side whose seeds' endpoints are e0 and e1 (e0

@@ -33,6 +33,7 @@ from ...core.memory import L1_LINE_BYTES, STATIC_SHARED_BYTES, Place, Staging, a
 from . import (
     class_plan,
     packed_rows,
+    row_slots,
     sweep_levels,
     sweep_routes,
     sweep_routes_diag,
@@ -689,7 +690,15 @@ class Sweep:
                         dense_impulses=Place.GLOBAL,
                         velocity=Place.GLOBAL,
                     )
-                    grouped_declared = dataclasses.replace(grouped_declared, places=places, world_blocks=True)
+                    # Each warp's two windows hold a group's most rows and the rows its tests read past them, and
+                    # the block the classes' table, where the stage holds them (sweep_routes.row_window).
+                    grouped_declared = dataclasses.replace(
+                        grouped_declared,
+                        places=places,
+                        world_blocks=True,
+                        window_rows=row_slots.group_row_bound(model) + sweep_routes.WINDOW_AHEAD,
+                        class_entries=int(self.placement.row_classes.class_dof.size) if self.placement.classed else 0,
+                    )
                     if self.wide_jobs is None:
                         self.wide_jobs = wp.zeros(
                             self.forest.world_count * sweep_routes.WIDE_JOB, dtype=wp.int32, device=model.device
@@ -1188,8 +1197,15 @@ class Sweep:
         thread, within the blocks the device holds over the worlds (:attr:`block_records`). The sweep forms none."""
         if not (config.torsion or config.colored) or config.regions:
             return config
+        # The stage runs no sweep: no window, the classes' table read where the kernel holds it.
         records = dataclasses.replace(
-            config, formed="stage", solve_policy=SolvePolicy(), world_blocks=False, group_beside=False
+            config,
+            formed="stage",
+            solve_policy=SolvePolicy(),
+            world_blocks=False,
+            group_beside=False,
+            window_rows=0,
+            class_entries=0,
         )
         found = device(model.device)
         held = shape(self._launch_work(records, int(worlds)), found).blocks_per_sm
