@@ -402,21 +402,47 @@ RAN_SLOT = 6
 bodies of six coordinates each, so two bodies' first coordinates lie six apart at least and their slots differ."""
 
 
-def acquire_count(address: str, scope: str = "gpu", into: str = "") -> str:
-    """An acquire load of the count at ``address`` (global memory) at ``scope``: the device's (``gpu``), or the block's
-    (``cta``) where every writer of the count runs on the block. What its writers wrote before releasing it is visible
-    after it, with no full fence. Into ``into`` where a poll reads it, else (once a relaxed poll saw its turn) into a
-    register of its own."""
-    load = (
-        f'asm volatile("ld.acquire.{scope}.global.s32 %0, [%1];" : "=r"({into or "seen"}) : "l"({address}) : "memory");'
+def acquire_load(address: str, into: str, scope: str = "gpu") -> str:
+    """An acquire load of the count at ``address`` (global memory) into ``into`` at ``scope``: the device's (``gpu``),
+    or the block's (``cta``) where every writer of the count runs on the block. What its writers wrote before releasing
+    it is visible after it, with no full fence."""
+    return f'asm volatile("ld.acquire.{scope}.global.s32 %0, [%1];" : "=r"({into}) : "l"({address}) : "memory");'
+
+
+def acquire_counts(*counts: tuple[str, str], scope: str = "gpu") -> str:
+    """The acquire of a wait whose relaxed polls saw each count ``(guard, address)`` that it waited for (``guard``
+    true) reach its turn: what the counts' writers wrote before releasing them is visible after it. On sm_90 and newer
+    one acquire fence (an invalidation of the multiprocessor's L1, no memory barrier); below, an acquire load of each
+    count (:func:`acquire_load`; ``fence.acquire`` does not assemble there)."""
+    loads = " ".join(
+        f"if ({guard}) {{ int seen; {acquire_load(address, 'seen', scope)} }}" for guard, address in counts
     )
-    return load if into else f"{{ int seen; {load} }}"
+    waited = " || ".join(f"({guard})" for guard, _ in counts)
+    return f"""#if __CUDA_ARCH__ >= 900
+if ({waited}) asm volatile("fence.acquire.{scope};" ::: "memory");
+#else
+{loads}
+#endif"""
 
 
-def release_count(address: str, value: str, scope: str = "gpu") -> str:
-    """A release store of ``value`` to the count at ``address`` (global memory) at ``scope`` (:func:`acquire_count`):
-    what this thread wrote, and saw its warp write, is visible to a thread that acquires it, with no full fence."""
-    return f'asm volatile("st.release.{scope}.global.s32 [%0], %1;" :: "l"({address}), "r"({value}) : "memory");'
+def release_counts(*counts: tuple[str, str, str], scope: str = "gpu") -> str:
+    """A post of each count ``(guard, address, value)`` (``guard`` true) at ``scope`` (:func:`acquire_counts`): what
+    this thread wrote, and saw its warp write, is visible to a thread that acquires it. On sm_90 and newer one release
+    fence (a memory barrier, no invalidation) before relaxed stores; below, a release store of each count."""
+
+    def stores(order: str) -> str:
+        return " ".join(
+            f'if ({guard}) asm volatile("st.{order}.{scope}.global.s32 [%0], %1;" :: "l"({address}), "r"({value}) : "memory");'
+            for guard, address, value in counts
+        )
+
+    posted = " || ".join(f"({guard})" for guard, _, _ in counts)
+    return f"""#if __CUDA_ARCH__ >= 900
+if ({posted}) asm volatile("fence.release.{scope};" ::: "memory");
+{stores("relaxed")}
+#else
+{stores("release")}
+#endif"""
 
 
 def ran_slots(dofs: int) -> int:
@@ -903,7 +929,7 @@ if (ready) {{
         && (two[1] < 0 || articulation_world_dof_offset.data[two[1]] != dof))
         return true;
     int seen;
-    {acquire_count("&RUN(r, 3)", into="seen")}
+    {acquire_load("&RUN(r, 3)", "seen")}
     return seen > sweep_at;
 }};"""
         )
@@ -2222,15 +2248,14 @@ def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
     memory) the runs' warps are the group's where the build spread them (the share posted to it,
     :func:`_colored_units`) and their marks the device's; in a block, its fences."""
     warps = "(int)(blockDim.x >> 5)"
-    # A run's marks: over the group acquire loads and release stores at the device's scope, in a block its fences.
+    # A run's marks: over the group the acquire of its wait and the release of its post at the device's scope, in a
+    # block its fences.
     if group:
-        acquire = " ".join(f"if (prev_{s} >= 0) {acquire_count(f'&RUN(prev_{s}, 3)')}" for s in "ab")
-        release = release_count("&RUN(run, 3)", "run_stamp")
+        acquire = acquire_counts(*((f"prev_{s} >= 0", f"&RUN(prev_{s}, 3)") for s in "ab"))
+        release = release_counts(("true", "&RUN(run, 3)", "run_stamp"))
     else:
         acquire = "__threadfence_block();"
-        release = (
-            f"__threadfence_block();\n{pad}            *reinterpret_cast<volatile int*>(&RUN(run, 3)) = run_stamp;"
-        )
+        release = "__threadfence_block();\n*reinterpret_cast<volatile int*>(&RUN(run, 3)) = run_stamp;"
     me = f"rank * {warps} + warp" if group else "warp"
     share = f"""{pad}{{
 {pad}    const int runs = run_line[0];
@@ -2248,13 +2273,13 @@ def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
 {pad}            const int prev_a = RUN(run, 1), prev_b = RUN(run, 2);
 {pad}            if (prev_a >= 0) while (*reinterpret_cast<volatile const int*>(&RUN(prev_a, 3)) < run_stamp) {{ }}
 {pad}            if (prev_b >= 0) while (*reinterpret_cast<volatile const int*>(&RUN(prev_b, 3)) < run_stamp) {{ }}
-{pad}            {acquire}
+{indent(acquire, pad + "            ")}
 {pad}        }}
 {pad}        __syncwarp();
 {visit}
 {pad}        __syncwarp();
 {pad}        if (lane == 0) {{
-{pad}            {release}
+{indent(release, pad + "            ")}
 {pad}        }}
 {pad}    }}
 {pad}    }}
@@ -2306,15 +2331,19 @@ def group_rows(
     if sides is None:
         raise ValueError("a world's group of blocks runs its groups by their trees: give the rows' sides")
     side_a, side_b = sides("row_begin")
-    # Lane 0 waits for the group's trees once its first row's operands are loading (they read neither tree).
-    ready = """if (lane == 0 && (before_a != 0 || before_b != 0)) {
+    # Lane 0 waits for the group's trees once its first row's operands are loading (they read neither tree): it polls
+    # their counts relaxed, then acquires them; at the group's end it releases its own. What a tree's earlier groups
+    # wrote before their release is visible after the acquire; nothing else needs ordering.
+    waits = tuple((f"before_{s} != 0", f"&tree_run[tree_{s}]") for s in "ab")
+    ready = f"""if (lane == 0 && (before_a != 0 || before_b != 0)) {{
     const volatile int* const runs = tree_run;
-    if (before_a != 0) while (runs[tree_a] < (stamp | before_a)) { }
-    if (before_b != 0) while (runs[tree_b] < (stamp | before_b)) { }
-    asm volatile("fence.acq_rel.gpu;" ::: "memory");
-}
+    if (before_a != 0) while (runs[tree_a] < (stamp | before_a)) {{ }}
+    if (before_b != 0) while (runs[tree_b] < (stamp | before_b)) {{ }}
+{indent(acquire_counts(*waits), "    ")}
+}}
 __syncwarp();
 """
+    posts = tuple((f"leave_{s}", f"&tree_run[tree_{s}]", f"stamp | (before_{s} + 1)") for s in "ab")
     run = loop("row_begin", "row_end", inner + "    ", ready)
     meet = GROUP_BARRIER.format(vote="__syncthreads_or(iteration_changed != 0)")
     colors = f"""    for (;;) {{
@@ -2337,8 +2366,8 @@ __syncwarp();
             if (job[3] != 0) break;
         }}
     }}
-    // Each group once its trees' groups before it ran: lane 0 waits for their counts, the warp runs its rows and fences
-    // its stores, lane 0 counts it on its trees.
+    // Each group once its trees' groups before it ran: lane 0 waits for their counts and acquires them, the warp runs
+    // its rows, lane 0 releases its counts on its trees.
     const int stamp = wide_gen << 8;
     const int group_count = group_offsets[group_colors];
     for (int row_group = warp * group + rank; row_group < group_count; row_group += {GROUP_WARPS} * group) {{
@@ -2352,11 +2381,8 @@ __syncwarp();
         const bool leave_a = (follow & 64) != 0, leave_b = tree_b >= 0 && (follow & (64 << 8)) != 0;
 {run}
         __syncwarp();
-        if (lane == 0 && (leave_a || leave_b)) {{
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            volatile int* const runs = tree_run;
-            if (leave_a) runs[tree_a] = stamp | (before_a + 1);
-            if (leave_b) runs[tree_b] = stamp | (before_b + 1);
+        if (lane == 0) {{
+{indent(release_counts(*posts), "            ")}
         }}
     }}
     if (group > 1) {{
