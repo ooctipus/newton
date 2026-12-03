@@ -29,7 +29,7 @@ from ...core.contact_pool import INDEX_LIMIT, ContactField, model_contact_pool
 from ...sim import Contacts
 from ...sim.contacts import CAPACITY_BLOCKS_PER_SM, contact_capacity_blocks
 from ...sim.enums import JointType
-from . import field_group, host_index, packed_rows
+from . import field_group, host_index, packed_rows, sweep_units
 from .device_preludes import reserved_count
 from .factor.walk import walk_tables
 from .field_group import Field, FieldGroup, SolverArrays, fields_of
@@ -1090,8 +1090,13 @@ class Placement:
     @property
     def split_records(self) -> bool:
         """Whether the line's records are split (:func:`.row_metadata.split_records`): a world past a packed record's
-        coordinates or a class past its rows."""
-        return split_records(self.forest.max_world_dofs, max(self.dense_max_constraints, self.mf_max_constraints))
+        coordinates or a class past its rows, or a world that takes the dense line by colors of groups
+        (:func:`.sweep_units.grouped_worlds`, from the model and the line's rows), whose patch rings keep their words
+        in a split record's free words (:meth:`.sweep.WorldRows.ring_word`)."""
+        rows = self.dense_max_constraints
+        return split_records(self.forest.max_world_dofs, max(rows, self.mf_max_constraints)) or bool(
+            sweep_units.grouped_worlds(self.model, self.forest, rows)[0].size
+        )
 
     def allocate_row_records(self, first: int) -> None:
         """Allocate the streamed rows' records (:data:`.row_records.ROW_RECORDS`, :func:`.row_metadata.record_layout`)
