@@ -438,6 +438,7 @@ def _carry_friction_history(source, target):
     stored, kept = source.laws.friction_patches, target.laws.friction_patches
     for name, view in stored._previous_rows.views.items():
         kept._previous_rows.views[name].assign(view)
+    kept._record_rows.views["stored"].assign(stored._record_rows.views["stored"])
     kept.stored.assign(stored.stored)
     kept.previous_q.assign(stored.previous_q)
 

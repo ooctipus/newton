@@ -134,15 +134,29 @@ _NO_GENERATION = wp.constant(wp.int32(GENERATION_SENTINEL))
 
 
 @wp.struct
+class FrictionRecord:
+    """What a contact's friction gives the row pass, in one 32-byte record a contact: written whole by its region's
+    carrier where it carries the region's friction, and empty (zero) elsewhere. A carrier's slot is one of the frame's
+    sparse set of carriers, so a record a slot fills its sectors where five arrays would each fill a part of one."""
+
+    point: wp.vec3
+    """The region's friction location, in world coordinates."""
+    weight: float
+    """1 where the contact carries its region's friction rows, 0 elsewhere (a member, or a carrier of history only)."""
+    phi: wp.vec2
+    """The anchor's tangential displacement along the contact's tangent basis: its tangent rows' phi."""
+    spin_arm: float
+    """The region's spin arm (0 without a footprint)."""
+    spin_phi: float
+    """The anchor's twist displacement: its spin row's phi."""
+
+
+@wp.struct
 class FrictionPatches:
     """Per-contact view consumed by the existing contact row builders."""
 
-    weight: wp.array[float]
+    record: wp.array[FrictionRecord]
     next_contact: wp.array[int]
-    point: wp.array[wp.vec3]
-    phi: wp.array[wp.vec2]
-    spin_arm: wp.array[float]
-    spin_phi: wp.array[float]
     normal: wp.array[wp.vec3]
     """Each contact's region normal in the contact's own orientation (from body B to body A, as its rows see it):
     the normal its region's carrier holds this build, along which every member's normal row acts (the region law's
@@ -175,7 +189,7 @@ def patch_row_law(solver) -> "PatchRowLaw":
 @wp.func
 def patch_friction_location(patches: FrictionPatches, c: int):
     """Return contact ``c``'s friction location, in world coordinates."""
-    return patches.point[c]
+    return patches.record[c].point
 
 
 @wp.func
@@ -195,7 +209,7 @@ def region_normal(patches: FrictionPatches, c: int, normal: wp.vec3) -> wp.vec3:
 def patch_tangent_row(law: PatchRowLaw, c: int, row: int):
     """Return contact ``c``'s tangent row ``row`` (1 or 2): its phi and beta. Its coefficient is the contact's ``mu``,
     whole: a region has one anchor."""
-    return law.patches.phi[c][row - 1], law.beta
+    return law.patches.record[c].phi[row - 1], law.beta
 
 
 @wp.func
@@ -205,7 +219,7 @@ def patch_spin_rows(patches: FrictionPatches, c: int, spin: int):
     region has a footprint (a positive spin arm) or contact torsion gives every friction contact one, none on a
     one-contact region otherwise, and none where the model admits no footprint (contacts it cannot make carry none)."""
     rows = int(0)
-    if spin == 2 or (spin == 1 and patches.spin_arm[c] > 0.0):
+    if spin == 2 or (spin == 1 and patches.record[c].spin_arm > 0.0):
         rows = 1
     return rows
 
@@ -215,7 +229,28 @@ def patch_spin_row(law: PatchRowLaw, c: int, mu: float, authored: float):
     """Return contact ``c``'s spin row law: its phi (the region's twist displacement), beta and coefficient ``mu_t``,
     the friction coefficient ``mu`` times the region's spin arm, or the ``authored`` torsional coefficient where that
     is larger (contact torsion; 0 without it)."""
-    return law.patches.spin_phi[c], law.beta, wp.max(authored, mu * law.patches.spin_arm[c])
+    record = law.patches.record[c]
+    return record.spin_phi, law.beta, wp.max(authored, mu * record.spin_arm)
+
+
+@wp.struct
+class StoredAnchor:
+    """A stored anchor's history, what the next build's anchor gates and carry read of it, in one 96-byte record a slot
+    (three whole sectors): its normal and displacement in body a's frame at the stored pose, its anchors and surface
+    witnesses in their bodies' frames, its twist, and the fixed part its gates compare (friction coefficients, body a,
+    shapes). The store writes it whole for each anchor it keeps, a sparse set of the frame's slots."""
+
+    normal: wp.vec3
+    displacement: wp.vec3
+    anchor_a: wp.vec3
+    anchor_b: wp.vec3
+    surface_a: wp.vec3
+    surface_b: wp.vec3
+    twist: float
+    mu: wp.vec2
+    body_a: int
+    shape_a: int
+    shape_b: int
 
 
 @wp.struct
@@ -266,6 +301,8 @@ class _PatchFrame:
     pressure: wp.array[wp.vec3]
     pressured: wp.array[int]
     twist: wp.array[float]
+    # The stored frame's anchors (StoredAnchor); empty in the current frame.
+    stored: wp.array[StoredAnchor]
 
 
 @wp.func
@@ -413,9 +450,15 @@ def _prepare_contact_fields(
     frame.source[c] = -1
     frame.eligible[c] = 0
     frame.pressured[c] = 0
-    patches.weight[c] = 0.0
-    patches.phi[c] = wp.vec2(0.0)
-    patches.spin_phi[c] = 0.0
+    # A later step of the frame's collision pass keeps the pass's rows (the admission sizes a contact once a pass), and
+    # with them the location and arm the contact's last settle gave it: a carrier this build's settle does not reach
+    # (no anchor to carry past the friction gap) acts there with no anchor displacement. Only the weight and the
+    # displacements are this build's.
+    record = patches.record[c]
+    record.weight = 0.0
+    record.phi = wp.vec2(0.0)
+    record.spin_phi = 0.0
+    patches.record[c] = record
     if c >= live:
         return
     sa = inputs.shape0[c]
@@ -741,11 +784,11 @@ def _pose_twist(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], b
 
 
 @wp.func
-def _carried_displacement(q: wp.array[wp.transform], prev: _PatchFrame, p: int, normal: wp.vec3):
+def _carried_displacement(q: wp.array[wp.transform], stored: StoredAnchor, normal: wp.vec3):
     """Rotate stored spring displacement into the current tangent plane."""
-    a = prev.body_a[p]
-    error = prev.displacement[p]
-    old_normal = prev.normal[p]
+    a = stored.body_a
+    error = stored.displacement
+    old_normal = stored.normal
     if a >= 0:
         error = wp.transform_vector(q[a], error)
         old_normal = wp.transform_vector(q[a], old_normal)
@@ -954,14 +997,12 @@ def _region_anchor(
         motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
     for j in range(anchor_start, anchor_stop):
         p = prev.members[j]
-        if (
-            prev.valid[p] == 0
-            or prev.used[p] != 0
-            or prev.mu[p][0] != frame.mu[c][0]
-            or prev.mu[p][1] != frame.mu[c][1]
-        ):
+        if prev.valid[p] == 0 or prev.used[p] != 0:
             continue
-        old_n = prev.normal[p]
+        stored = prev.stored[p]
+        if stored.mu[0] != frame.mu[c][0] or stored.mu[1] != frame.mu[c][1]:
+            continue
+        old_n = stored.normal
         if a >= 0:
             old_n = wp.transform_vector(q[a], old_n)
         # Reject incompatible normals and positions before transporting
@@ -969,14 +1010,14 @@ def _region_anchor(
         # gates as below, ordered to avoid work for rejected history.
         if not (wp.dot(old_n, n) >= 0.995):
             continue
-        pa = _world_point(q, a, prev.anchor_a[p])
-        pb = _world_point(q, b, prev.anchor_b[p])
+        pa = _world_point(q, a, stored.anchor_a)
+        pb = _world_point(q, b, stored.anchor_b)
         offset = 0.5 * (pa + pb) - location
         distance = wp.length_sq(offset)
         if not (
             distance < next_nearest
             and distance <= 4.0 * r * r
-            and wp.abs(_surface_gap(q, a, prev.anchor_a[p], b, prev.anchor_b[p], n)) <= 0.1 * r
+            and wp.abs(_surface_gap(q, a, stored.anchor_a, b, stored.anchor_b, n)) <= 0.1 * r
             and wp.abs(wp.dot(offset, n)) <= 0.05 * r
         ):
             continue
@@ -984,10 +1025,10 @@ def _region_anchor(
         # valid speculative contacts during a squeeze. Surface
         # witnesses retain penetration during decompression and
         # reject rocking beyond the same envelope as fresh contacts.
-        support_gap = _surface_gap(q, a, prev.surface_a[p], b, prev.surface_b[p], n)
+        support_gap = _surface_gap(q, a, stored.surface_a, b, stored.surface_b, n)
         if not (support_gap <= wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r):
             continue
-        error = _carried_displacement(q, prev, p, n)
+        error = _carried_displacement(q, stored, n)
         error += motion
         tangent_delta = error - n * wp.dot(error, n)
         # The tangential gate bounds uncorrected slip of a carried pair at a
@@ -998,14 +1039,14 @@ def _region_anchor(
         if not (wp.length_sq(tangent_delta) <= 0.01 * r * r):
             continue
         connected = _geometry_adjacent(
-            prev.shape_a[p], prev.shape_b[p], frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
+            stored.shape_a, stored.shape_b, frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
         )
         if not connected:
             for k in range(member_start, member_stop):
                 member = frame.members[k]
                 if _geometry_adjacent(
-                    prev.shape_a[p],
-                    prev.shape_b[p],
+                    stored.shape_a,
+                    stored.shape_b,
                     frame.shape_a[member],
                     frame.shape_b[member],
                     shape_transform,
@@ -1077,8 +1118,10 @@ def _settle_region(
     anchor_a = _local_point(q, a, pa)
     anchor_b = _local_point(q, b, pa)
     error = wp.vec3(0.0)
+    stored = StoredAnchor()
     if chosen >= 0:
-        error = _carried_displacement(q, prev, chosen, n)
+        stored = prev.stored[chosen]
+        error = _carried_displacement(q, stored, n)
         error += _pose_motion(q, previous_q, a, pa) - _pose_motion(q, previous_q, b, pa)
         error -= n * wp.dot(error, n)
     stored_error = error
@@ -1088,7 +1131,7 @@ def _settle_region(
     # The twist displacement: the spin the anchor has turned through since it stuck, its spin row's phi.
     twist = float(0.0)
     if chosen >= 0:
-        twist = prev.twist[chosen] + _pose_twist(q, previous_q, a, n) - _pose_twist(q, previous_q, b, n)
+        twist = stored.twist + _pose_twist(q, previous_q, a, n) - _pose_twist(q, previous_q, b, n)
     frame.twist[c] = twist
     frame.source[c] = chosen
     if carry_only != 0 and chosen < 0:
@@ -1099,18 +1142,18 @@ def _settle_region(
     frame.anchor_b[c] = anchor_b
     frame.pressure[c] = anchor_a
     frame.valid[c] = 1
-    patches.weight[c] = 1.0
-    patches.spin_arm[c] = spin_arm
-    if carry_only != 0:
-        patches.weight[c] = 0.0
     if frame.flipped[c] != 0:
         n = -n
-    patches.point[c] = pa
     t0, t1 = contact_tangent_basis(n)
     if frame.flipped[c] != 0:
         error = -error
-    patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
-    patches.spin_phi[c] = twist
+    record = FrictionRecord()
+    record.point = pa
+    record.weight = wp.where(carry_only != 0, 0.0, 1.0)
+    record.phi = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
+    record.spin_arm = spin_arm
+    record.spin_phi = twist
+    patches.record[c] = record
 
 
 @wp.func
@@ -1809,21 +1852,20 @@ def _store_contact(
     a = frame.body_a[c]
     b = frame.body_b[c]
     normal = frame.normal[c]
-    displacement = frame.displacement[c]
-    mu = wp.vec2(0.0)
     owner = int(0)
-    shape_a = int(0)
-    shape_b = int(0)
     if fixed == 0:
-        mu = frame.mu[c]
         owner = frame.owner[c]
-        shape_a = frame.shape_a[c]
-        shape_b = frame.shape_b[c]
-    anchor_a = frame.anchor_a[c]
-    anchor_b = frame.anchor_b[c]
-    surface_a = frame.surface_a[c]
-    surface_b = frame.surface_b[c]
-    twist = frame.twist[c]
+    stored = StoredAnchor()
+    stored.displacement = frame.displacement[c]
+    stored.anchor_a = frame.anchor_a[c]
+    stored.anchor_b = frame.anchor_b[c]
+    stored.surface_a = frame.surface_a[c]
+    stored.surface_b = frame.surface_b[c]
+    stored.twist = frame.twist[c]
+    stored.mu = frame.mu[c]
+    stored.body_a = a
+    stored.shape_a = frame.shape_a[c]
+    stored.shape_b = frame.shape_b[c]
     pose_a = wp.transform_identity()
     pose_b = wp.transform_identity()
     world = int(-1)
@@ -1843,20 +1885,11 @@ def _store_contact(
         prev.pressure[c] = pressure
     if a >= 0:
         normal = wp.transform_vector(wp.transform_inverse(pose_a), normal)
-    prev.normal[c] = normal
-    prev.displacement[c] = displacement
+    stored.normal = normal
+    prev.stored[c] = stored
     if fixed == 0:
-        prev.mu[c] = mu
-        prev.body_a[c] = a
         prev.body_b[c] = b
         prev.owner[c] = owner
-        prev.shape_a[c] = shape_a
-        prev.shape_b[c] = shape_b
-    prev.anchor_a[c] = anchor_a
-    prev.anchor_b[c] = anchor_b
-    prev.surface_a[c] = surface_a
-    prev.surface_b[c] = surface_b
-    prev.twist[c] = twist
     # The solver maps the default, unpartitioned world (-1) to world zero.
     previous_world[c] = wp.max(world, 0)
     # _place reads pose increments only through valid stored anchors, so only
@@ -1875,12 +1908,13 @@ def _invalidate_geometry_history(prev: _PatchFrame, bodies: wp.array[int], shape
     if prev.valid[c] == 0:
         return
     changed = bool(False)
-    if prev.shape_a[c] >= 0:
-        changed = shapes[prev.shape_a[c]] != 0
-    if prev.shape_b[c] >= 0:
-        changed = changed or shapes[prev.shape_b[c]] != 0
-    if prev.body_a[c] >= 0:
-        changed = changed or bodies[prev.body_a[c]] != 0
+    stored = prev.stored[c]
+    if stored.shape_a >= 0:
+        changed = shapes[stored.shape_a] != 0
+    if stored.shape_b >= 0:
+        changed = changed or shapes[stored.shape_b] != 0
+    if stored.body_a >= 0:
+        changed = changed or bodies[stored.body_a] != 0
     if prev.body_b[c] >= 0:
         changed = changed or bodies[prev.body_b[c]] != 0
     if changed:
@@ -1908,6 +1942,22 @@ _BUILD_FIELDS = frozenset(
 _STORED_FIELDS = frozenset(("centres", "used"))
 """Patch frame fields only the stored frame holds: a build's scratch over the stored contacts, and which of them a
 region took."""
+_ANCHOR_FIELDS = frozenset(
+    (
+        "normal",
+        "displacement",
+        "anchor_a",
+        "anchor_b",
+        "surface_a",
+        "surface_b",
+        "twist",
+        "mu",
+        "body_a",
+        "shape_a",
+        "shape_b",
+    )
+)
+"""Patch frame fields the stored frame holds in one record a slot (:class:`StoredAnchor`, its ``stored`` field)."""
 
 
 class _FrictionPatchState:
@@ -1941,9 +1991,8 @@ class _FrictionPatchState:
     the next build carries those regions and places their anchors anew.
     """
 
-    def __init__(self, model, capacity, phi, *, pool=None, region_normals=True):
+    def __init__(self, model, capacity, *, pool=None, region_normals=True):
         self.view = FrictionPatches()
-        self.view.phi = phi
         # Without a free body no contact holds a region normal: the view's normals stay empty, so no kernel writes or
         # reads one (region_normal).
         self.view.normal = wp.empty(0, dtype=wp.vec3, device=model.device)
@@ -1974,14 +2023,15 @@ class _FrictionPatchState:
         self.previous = _PatchFrame()
         self._view_rows = pool.rows(
             (
-                ContactField("weight", wp.float32),
                 ContactField("next_contact", wp.int32, -1),
-                ContactField("point", wp.vec3),
-                ContactField("spin_arm", wp.float32),
-                ContactField("spin_phi", wp.float32),
                 *((ContactField("normal", wp.vec3),) if region_normals else ()),
             ),
             on_rows=self._on_view_rows,
+        )
+        # The records a slot: the row pass's friction (the view's) and the stored anchor (the stored frame's).
+        self._record_rows = pool.rows(
+            (ContactField("record", FrictionRecord), ContactField("stored", StoredAnchor)),
+            on_rows=self._on_record_rows,
         )
         # Per chunk of _LIST_CHUNK positions, the regions of one contact and of several that start in it.
         self._chunk_rows = pool.rows((ContactField("chunks", wp.vec2i),), on_rows=self._on_chunk_rows)
@@ -2010,11 +2060,15 @@ class _FrictionPatchState:
     def _on_view_rows(self, rows):
         rows.publish(self.view)
 
+    def _on_record_rows(self, rows):
+        self.view.record, self.previous.stored = rows.views["record"], rows.views["stored"]
+
     def _on_chunk_rows(self, rows):
         self.chunks = rows.views["chunks"]
 
     def _on_current_rows(self, rows):
         rows.publish(self.current)
+        self.current.stored = wp.empty(0, dtype=StoredAnchor, device=self.device)
 
     def _on_previous_rows(self, rows):
         for field in rows.fields:
@@ -2187,7 +2241,7 @@ class _FrictionPatchState:
             )
         ]
         if stored:
-            fields = [field for field in fields if field.name not in _BUILD_FIELDS]
+            fields = [field for field in fields if field.name not in _BUILD_FIELDS | _ANCHOR_FIELDS]
             fields += [ContactField("centres", wp.vec3), ContactField("used", wp.int32)]
         return fields
 

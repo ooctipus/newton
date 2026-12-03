@@ -99,7 +99,7 @@ def contact_rows(solver, contacts, route=0, *, incident=False, jacobian=False, e
     if incident and route == 0 and solver.spec.classes.packed_size is not None:
         arrays["rhs"] = arrays["rhs"] + solver.placement.row_incident.numpy()
     patches = solver.laws.friction_patches
-    view = patches.view if patches is not None and patches.view.weight.shape[0] else None
+    view = patches.view if patches is not None and patches.view.record.shape[0] else None
     routed = [c for c in range(count) if path[c] == route and slot[c] >= 0 and needed[c] > 0]
     # The route's own rows: a slot less the route's first row in the line.
     if route == 1:
@@ -127,7 +127,7 @@ def contact_rows(solver, contacts, route=0, *, incident=False, jacobian=False, e
         }
         if view is not None:
             record["patch"] = np.concatenate(
-                ([view.weight.numpy()[c]], view.phi.numpy()[c], view.point.numpy()[c])
+                ([view.record.numpy()["weight"][c]], view.record.numpy()["phi"][c], view.record.numpy()["point"][c])
             ).astype(np.float64)
         if jacobian:
             if w not in jacobians:
@@ -250,8 +250,8 @@ def assert_history_close(a, b, *, atol=2e-5, rtol=7e-4):
     )
     live = valid != 0
     np.testing.assert_allclose(
-        first.previous.displacement.numpy()[live],
-        second.previous.displacement.numpy()[live],
+        first.previous.stored.numpy()["displacement"][live],
+        second.previous.stored.numpy()["displacement"][live],
         atol=atol,
         rtol=rtol,
         err_msg="previous.displacement",
@@ -314,9 +314,9 @@ def patch_rows(solver, contacts, dt, *, jacobian=False):
     patches = solver.laws.friction_patches
     count = min(int(contacts.rigid_contact_count.numpy()[0]), solver.placement.contact_slot.shape[0])
     owner = patches.current.owner.numpy()[:count]
-    weight = patches.view.weight.numpy()[:count]
-    location = patches.view.point.numpy()[:count].astype(np.float64)
-    tangent_phi = patches.view.phi.numpy()[:count].astype(np.float64)
+    weight = patches.view.record.numpy()["weight"][:count]
+    location = patches.view.record.numpy()["point"][:count].astype(np.float64)
+    tangent_phi = patches.view.record.numpy()["phi"][:count].astype(np.float64)
     normal = contacts.rigid_contact_normal.numpy()[:count].astype(np.float64)
 
     def bias(c, row):
@@ -508,9 +508,9 @@ def anchor_sites(solver, contacts):
     previous = patches.previous
     count = min(int(contacts.rigid_contact_count.numpy()[0]), patches.capacity)
     valid = previous.valid.numpy()[:count]
-    body = previous.body_a.numpy()[:count]
-    anchor = previous.anchor_a.numpy()[:count].astype(np.float64)
-    displacement = previous.displacement.numpy()[:count].astype(np.float64)
+    body = previous.stored.numpy()["body_a"][:count]
+    anchor = previous.stored.numpy()["anchor_a"][:count].astype(np.float64)
+    displacement = previous.stored.numpy()["displacement"][:count].astype(np.float64)
     source = patches.current.source.numpy()[:count]
     return [
         {

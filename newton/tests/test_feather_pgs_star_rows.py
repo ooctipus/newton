@@ -179,7 +179,7 @@ def assert_patch_tangent_law(solver, contacts):
     phi, beta, view = (
         solver.placement.phi.numpy(),
         solver.placement.row_beta.numpy(),
-        solver.laws.friction_patches.view.phi.numpy(),
+        solver.laws.friction_patches.view.record.numpy()["phi"],
     )
     anchors = 0
     for c in range(count):

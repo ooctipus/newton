@@ -540,18 +540,17 @@ class RowLaws:
         self._link_enabled.assign(self.forest.cut.enabled)
 
     # --- the slots and the friction patches, allocated with the rows ----------------------------------------------
-    def allocate(self, model, pool, phi, *, region_normals: bool) -> None:
+    def allocate(self, model, pool, *, region_normals: bool) -> None:
         """Allocate the friction patch state.
 
         Args:
             model: The model.
             pool: The contact pool (its rows hold the patch state's per-contact fields).
-            phi: The contact rows' patch phi view (a contact pool field).
             region_normals: Whether any contact can hold a region normal (some body is free).
         """
         # Persistent state is owned by the body-pair patch builder, independently
         # of collision matching and the contact warm-start tables.
-        self.friction_patches = FrictionPatchState(model, pool.ready, phi, pool=pool, region_normals=region_normals)
+        self.friction_patches = FrictionPatchState(model, pool.ready, pool=pool, region_normals=region_normals)
 
     # --- the row pass ---------------------------------------------------------------------------------------------------
     @staticmethod

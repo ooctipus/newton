@@ -104,7 +104,7 @@ def _patch_fixture(
         # Each contact's identity in its pass, which orders a pair's contacts in the frame.
         rigid_contact_key=wp.array(np.arange(n), dtype=wp.int64, device=device),
     )
-    patches = _FrictionPatchState(model, max(n, 8), wp.zeros(max(n, 8), dtype=wp.vec2, device=device))
+    patches = _FrictionPatchState(model, max(n, 8))
     patches.build(model, state, contacts)
     return model, state, contacts, patches
 
@@ -127,7 +127,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             with self.subTest(seed=seed):
                 order = np.random.default_rng(seed).permutation(len(points))
                 _, _, _, patches = _patch_fixture(points[order], device=device)
-                locations = patches.view.point.numpy()[patches.view.weight.numpy() > 0.0]
+                locations = patches.view.record.numpy()["point"][patches.view.record.numpy()["weight"] > 0.0]
                 np.testing.assert_allclose(locations, expected, atol=1.0e-6)
 
     def test_narrow_patch_preserves_footprint_reflection_symmetry(self):
@@ -139,8 +139,8 @@ class TestFrictionPatchHistory(unittest.TestCase):
             points = [x * across + y * axis for x in (-0.001, 0.001) for y in (-0.025, 0.025)]
             with self.subTest(angle=angle):
                 _, _, _, patches = _patch_fixture(points, device=device)
-                active = patches.view.weight.numpy() > 0.0
-                locations = patches.view.point.numpy()[active]
+                active = patches.view.record.numpy()["weight"] > 0.0
+                locations = patches.view.record.numpy()["point"][active]
                 self.assertEqual(len(locations), 1)
                 np.testing.assert_allclose(locations @ across, 0.0, atol=1.0e-7)
                 np.testing.assert_allclose(locations @ axis, 0.0, atol=1.0e-6)
@@ -176,12 +176,14 @@ class TestFrictionPatchHistory(unittest.TestCase):
                     if step != 0:
                         moved[corner, axis] = np.nextafter(moved[corner, axis], np.float32(step * np.inf))
                     _, _, _, patches = _patch_fixture(moved, device=device)
-                    held = np.flatnonzero(patches.view.weight.numpy()[: len(points)] > 0.0)
+                    held = np.flatnonzero(patches.view.record.numpy()["weight"][: len(points)] > 0.0)
                     with self.subTest(footprint=name, yaw=yaw, offset=offset, corner=corner, axis=axis, step=step):
                         np.testing.assert_array_equal(held, [len(points) - 1])
-                        np.testing.assert_allclose(patches.view.point.numpy()[held[0]], centroid, atol=tolerance)
+                        np.testing.assert_allclose(
+                            patches.view.record.numpy()["point"][held[0]], centroid, atol=tolerance
+                        )
                         self.assertAlmostEqual(
-                            float(patches.view.spin_arm.numpy()[held[0]]),
+                            float(patches.view.record.numpy()["spin_arm"][held[0]]),
                             0.94 * gyration,
                             delta=1.0e-5 * gyration + tolerance,
                         )
@@ -261,7 +263,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             )
             patches.build(model, state, contacts)
             self.assertGreaterEqual(int(patches.current.source.numpy()[0]), 0)
-            self.assertAlmostEqual(float(np.linalg.norm(patches.view.phi.numpy()[0])), 0.001, delta=1.0e-7)
+            self.assertAlmostEqual(float(np.linalg.norm(patches.view.record.numpy()["phi"][0])), 0.001, delta=1.0e-7)
 
     def test_shared_pad_randomization_preserves_material_regions(self):
         """Pool one sampled pad material while keeping genuinely different coefficients separate."""
@@ -271,12 +273,12 @@ class TestFrictionPatchHistory(unittest.TestCase):
             patches.update_geometry(model)
             patches.build(model, state, contacts)
             self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
-            self.assertAlmostEqual(float(patches.view.weight.numpy()[:2].sum()), 1.0)
+            self.assertAlmostEqual(float(patches.view.record.numpy()["weight"][:2].sum()), 1.0)
             store_frame(patches, state)
         model.shape_material_mu.assign([0.2, 0.5, 0.8])
         patches.build(model, state, contacts)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 2)
-        np.testing.assert_allclose(patches.view.weight.numpy()[:2], [1, 1])
+        np.testing.assert_allclose(patches.view.record.numpy()["weight"][:2], [1, 1])
 
     def test_pose_history_covers_bodies_beyond_contact_capacity(self):
         """Capture anchor body poses even when the body index exceeds the contact capacity."""
@@ -290,7 +292,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         state.body_q.assign(transforms)
         patches.build(model, state, contacts)
         self.assertGreaterEqual(int(patches.current.source.numpy()[0]), 0)
-        self.assertAlmostEqual(float(np.linalg.norm(patches.view.phi.numpy()[0])), 0.001, delta=1.0e-7)
+        self.assertAlmostEqual(float(np.linalg.norm(patches.view.record.numpy()["phi"][0])), 0.001, delta=1.0e-7)
 
     def test_rocking_face_moves_the_anchor_to_the_supported_edge(self):
         """Move the region's one anchor to the supported edge after rocking. Its history carries where a solve placed
@@ -393,7 +395,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             patches.build(model, state, contacts)
             active = patches.current.valid.numpy() != 0
             np.testing.assert_allclose(
-                np.linalg.norm(patches.view.phi.numpy()[active], axis=1), displacement, atol=1.0e-7
+                np.linalg.norm(patches.view.record.numpy()["phi"][active], axis=1), displacement, atol=1.0e-7
             )
             self.assertTrue(np.all(patches.current.source.numpy()[active] >= 0))
             store_frame(patches, state)
@@ -413,7 +415,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         patches.update_geometry(model)
         patches.build(model, state, contacts)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:4])), 1)
-        self.assertAlmostEqual(float(patches.view.weight.numpy()[:4].sum()), 1.0)
+        self.assertAlmostEqual(float(patches.view.record.numpy()["weight"][:4].sum()), 1.0)
 
     def test_disconnected_convex_shapes_form_separate_regions(self):
         """Keep two separated pads on one body from pooling friction through empty space."""
@@ -429,7 +431,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         patches.update_geometry(model)
         patches.build(model, state, contacts)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 2)
-        np.testing.assert_allclose(patches.view.weight.numpy()[:2], [1, 1])
+        np.testing.assert_allclose(patches.view.record.numpy()["weight"][:2], [1, 1])
 
     def test_reversed_contact_orientation_uses_same_patch(self):
         """Give a body pair one identity regardless of collision shape ordering."""
@@ -439,7 +441,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         contacts.rigid_contact_normal.assign([[0, 0, -1], [0, 0, 1]])
         patches.build(model, state, contacts)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
-        self.assertAlmostEqual(float(patches.view.weight.numpy()[:2].sum()), 1.0)
+        self.assertAlmostEqual(float(patches.view.record.numpy()["weight"][:2].sum()), 1.0)
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip, and release it under motion against saturated friction."""
@@ -473,9 +475,9 @@ class TestFrictionPatchHistory(unittest.TestCase):
         _, _, _, patches = _patch_fixture(
             [[-0.1, -0.1, 0], [0.1, -0.1, 0], [-0.1, 0.1, 0], [0.1, 0.1, 0]], shape0=[0, 2, 0, 2]
         )
-        self.assertEqual(np.count_nonzero(patches.view.weight.numpy()), 1)
+        self.assertEqual(np.count_nonzero(patches.view.record.numpy()["weight"]), 1)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:4])), 1)
-        self.assertAlmostEqual(float(patches.view.weight.numpy().sum()), 1.0)
+        self.assertAlmostEqual(float(patches.view.record.numpy()["weight"].sum()), 1.0)
 
     def test_material_normal_and_disconnected_regions_stay_separate(self):
         """Keep friction from pooling across incompatible or spatially separate regions."""
@@ -489,7 +491,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             with self.subTest(case=case):
                 _, _, _, patches = _patch_fixture(**case)
                 self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 2)
-                np.testing.assert_array_equal(patches.view.weight.numpy()[:2], [1, 1])
+                np.testing.assert_array_equal(patches.view.record.numpy()["weight"][:2], [1, 1])
 
     def test_contact_churn_preserves_error_at_current_points(self):
         """Preserve a sticking region's history even when every contact sample changes."""
@@ -502,7 +504,9 @@ class TestFrictionPatchHistory(unittest.TestCase):
         state.body_q.assign([wp.transform(wp.vec3(0.001, 0, 0), wp.quat_identity()), wp.transform_identity()])
         patches.build(model, state, contacts)
         active = patches.current.valid.numpy() != 0
-        np.testing.assert_allclose(np.linalg.norm(patches.view.phi.numpy()[active], axis=1), 0.001, atol=1.0e-7)
+        np.testing.assert_allclose(
+            np.linalg.norm(patches.view.record.numpy()["phi"][active], axis=1), 0.001, atol=1.0e-7
+        )
         self.assertTrue(np.all(patches.current.source.numpy()[active] >= 0))
 
     def test_contact_migration_carries_the_region_twist(self):
@@ -515,25 +519,25 @@ class TestFrictionPatchHistory(unittest.TestCase):
         state.body_q.assign([wp.transform(wp.vec3(0), rotation), wp.transform_identity()])
         contacts.rigid_contact_point0.assign([wp.quat_rotate(wp.quat_inverse(rotation), wp.vec3(*p)) for p in points])
         patches.build(model, state, contacts)
-        carrier = np.flatnonzero(patches.view.weight.numpy()[:2] > 0.0)
+        carrier = np.flatnonzero(patches.view.record.numpy()["weight"][:2] > 0.0)
         np.testing.assert_array_equal(carrier, [1])
-        twist = float(patches.view.spin_phi.numpy()[1])
+        twist = float(patches.view.record.numpy()["spin_phi"][1])
         self.assertAlmostEqual(abs(twist), 0.01, delta=1.0e-5)
-        np.testing.assert_allclose(patches.view.phi.numpy()[1], 0.0, atol=1.0e-7)
+        np.testing.assert_allclose(patches.view.record.numpy()["phi"][1], 0.0, atol=1.0e-7)
         store_frame(patches, state)
         points *= 0.8
         contacts.rigid_contact_point0.assign([wp.quat_rotate(wp.quat_inverse(rotation), wp.vec3(*p)) for p in points])
         contacts.rigid_contact_point1.assign(points)
         patches.build(model, state, contacts)
-        self.assertAlmostEqual(float(patches.view.spin_phi.numpy()[1]), twist, delta=1.0e-7)
-        np.testing.assert_allclose(patches.view.phi.numpy()[1], 0.0, atol=1.0e-7)
+        self.assertAlmostEqual(float(patches.view.record.numpy()["spin_phi"][1]), twist, delta=1.0e-7)
+        np.testing.assert_allclose(patches.view.record.numpy()["phi"][1], 0.0, atol=1.0e-7)
         self.assertGreaterEqual(int(patches.current.source.numpy()[1]), 0)
 
     def test_coincident_contacts_use_one_anchor(self):
         """Reject duplicate witnesses that would create two coincident friction constraints."""
         _, _, _, patches = _patch_fixture([[0, 0, 0]] * 4)
-        self.assertEqual(np.count_nonzero(patches.view.weight.numpy()), 1)
-        self.assertEqual(float(patches.view.weight.numpy().sum()), 1.0)
+        self.assertEqual(np.count_nonzero(patches.view.record.numpy()["weight"]), 1)
+        self.assertEqual(float(patches.view.record.numpy()["weight"].sum()), 1.0)
 
     def test_anchors_without_rows_keep_history(self):
         """Keep a valid anchor when its region gets no friction rows this step."""
@@ -564,7 +568,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             store_frame(patches, state)
             patches.build(model, state, contacts)
             self.assertGreaterEqual(int(patches.current.source.numpy()[0]), 0)
-            np.testing.assert_array_equal(patches.view.phi.numpy()[0], [0.0, 0.0])
+            np.testing.assert_array_equal(patches.view.record.numpy()["phi"][0], [0.0, 0.0])
 
     def test_filtered_members_carry_history_without_starting_it(self):
         """Carry existing anchors through a friction-filtered step with zero weight, and never create new ones."""
@@ -573,11 +577,11 @@ class TestFrictionPatchHistory(unittest.TestCase):
         patches.build(model, state, contacts, friction_gap=-1.0)
         self.assertEqual(int(patches.current.valid.numpy().sum()), 1)
         self.assertTrue((patches.current.source.numpy()[:2] >= 0).any())
-        self.assertEqual(float(patches.view.weight.numpy().max()), 0.0)
+        self.assertEqual(float(patches.view.record.numpy()["weight"].max()), 0.0)
         patches.previous.valid.zero_()
         patches.build(model, state, contacts, friction_gap=-1.0)
         self.assertEqual(int(patches.current.valid.numpy().sum()), 0)
-        self.assertEqual(float(patches.view.weight.numpy().max()), 0.0)
+        self.assertEqual(float(patches.view.record.numpy()["weight"].max()), 0.0)
 
 
 def _run_rolling(geometry, device, *, friction_anchor_beta=None, segments=64, hz=240, direction=1, launch_ulp=0):
@@ -828,7 +832,7 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
             # On the CPU .numpy() views the state buffer that a later step reuses.
             spin.append(s0.body_qd.numpy()[:, 3:].copy())
             count = int(contacts.rigid_contact_count.numpy()[0])
-            weight = solver.laws.friction_patches.view.weight.numpy()[:count]
+            weight = solver.laws.friction_patches.view.record.numpy()["weight"][:count]
             frame = slice(count)
             shape0, shape1 = contacts.rigid_contact_shape0.numpy()[frame], contacts.rigid_contact_shape1.numpy()[frame]
             point0, point1 = contacts.rigid_contact_point0.numpy()[frame], contacts.rigid_contact_point1.numpy()[frame]
@@ -906,7 +910,7 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
                 speeds.append(body_qd[:, :3] @ direction)
                 yaw_rates.append(body_qd[:, 5].copy())
                 count = int(contacts.rigid_contact_count.numpy()[0])
-                weight = solver.laws.friction_patches.view.weight.numpy()[:count]
+                weight = solver.laws.friction_patches.view.record.numpy()["weight"][:count]
                 frame = slice(count)
                 bodies = np.maximum(
                     shape_body[contacts.rigid_contact_shape0.numpy()[frame]],
@@ -965,7 +969,7 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
         pipeline.collide(s1, contacts)
         solver.step(s1, s0, model.control(), contacts, 0.005)
         patches = solver.laws.friction_patches
-        active = patches.view.weight.numpy() > 0
+        active = patches.view.record.numpy()["weight"] > 0
         self.assertEqual(np.count_nonzero(active), 1)
         # The anchor lies on the supported edge: within 1e-8 m at a converged solve; the default sweeps of the first
         # step, in its contacts' row order, leave it up to 1.6e-5 m away.
@@ -1101,7 +1105,7 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
                 # A free body's contacts are rows of the line.
                 rows = solver.placement.row_type.numpy()[0, line_rows(solver, 0)]
                 self.assertEqual(np.count_nonzero(rows == ROW_FRICTION), 2)
-                np.testing.assert_allclose(solver.laws.friction_patches.view.weight.numpy()[:3], [0, 1, 0])
+                np.testing.assert_allclose(solver.laws.friction_patches.view.record.numpy()["weight"][:3], [0, 1, 0])
 
     def test_shape_updates_refresh_geometry_and_keep_history(self):
         """Refresh broadphase bounds without discarding anchors on unchanged geometry."""
@@ -1317,13 +1321,13 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
                 solver.sweep.options
             ) = dataclasses.replace(solver.options, contact_friction_gap_threshold=-1.0)
             step()
-            self.assertEqual(float(patches.view.weight.numpy().max()), 0.0)
+            self.assertEqual(float(patches.view.record.numpy()["weight"].max()), 0.0)
             self.assertGreater(int(patches.previous.valid.numpy().sum()), 0)
             solver.options = solver.laws.options = solver.factor.options = solver.placement.options = (
                 solver.sweep.options
             ) = dataclasses.replace(solver.options, contact_friction_gap_threshold=0.001)
             step()
-            weights = patches.view.weight.numpy()
+            weights = patches.view.record.numpy()["weight"]
             sources = patches.current.source.numpy()
             self.assertGreater(int(((weights > 0) & (sources >= 0)).sum()), 0)
 

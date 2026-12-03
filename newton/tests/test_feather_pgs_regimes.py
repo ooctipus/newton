@@ -1089,9 +1089,9 @@ def patch_units(solver, count):
     location, on its region's pooled normal impulse, with its region's spin arm."""
     patches = solver.laws.friction_patches
     view, contact = patches.view, np.arange(count)
-    weight, ring = view.weight.numpy()[:count], view.next_contact.numpy()[:count]
-    location = view.point.numpy()[:count].astype(np.float64)
-    arm = view.spin_arm.numpy()[:count].astype(np.float64)
+    weight, ring = view.record.numpy()["weight"][:count], view.next_contact.numpy()[:count]
+    location = view.record.numpy()["point"][:count].astype(np.float64)
+    arm = view.record.numpy()["spin_arm"][:count].astype(np.float64)
     units = []
     # The view lies in the contacts' order: a unit names its contacts.
     for c in np.flatnonzero(weight > 0.0):

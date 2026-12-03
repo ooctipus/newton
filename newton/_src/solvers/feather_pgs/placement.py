@@ -728,8 +728,6 @@ class Placement:
                 "contact_row_pairs",
             )
         ]
-        # Row builders always receive a zero phi view when patch friction is off.
-        contact_fields.append(ContactField("friction_patch_phi", wp.vec2))
         # The warm start's carry by contact identity (:data:`.warm_start.ContactCarry`).
         if self.options.pgs_warmstart:
             contact_fields += [ContactField(field.attr, field.dtype) for field in fields_of(ContactCarry)]
@@ -744,12 +742,10 @@ class Placement:
             or bool(np.any(body_to_articulation.numpy() < 0))
         )
         patches = self.laws.friction_patches
+        # A placement planned anew at grown capacities (SolverFeatherPGS.serve_rows) keeps the patch state, the
+        # friction anchors among it: only the first allocates it.
         if patches is None:
-            self.laws.allocate(model, self.contact_pool, self.friction_patch_phi, region_normals=region_normals)
-        else:
-            # A placement planned anew at grown capacities (SolverFeatherPGS.serve_rows) keeps the patch state, the
-            # friction anchors among it, which reads this placement's phi from now on.
-            patches.view.phi = self.friction_patch_phi
+            self.laws.allocate(model, self.contact_pool, region_normals=region_normals)
         # The row order's islands, by articulation (row_slots.RowOrder): each world's reservation writes its own trees'.
         trees = max(int(self.forest.articulation_response_dof_count.shape[0]), 1)
         # Between reservations each tree is its own root and its island is empty.
@@ -831,9 +827,6 @@ class Placement:
         """Assign the per-contact buffers at the contact pool's ready rows, on creation and after each growth."""
         rows.publish(self)
         self.max_contacts_alloc = rows.rows
-        patches = self.laws.friction_patches
-        if patches is not None and not self.retired:
-            patches.view.phi = self.friction_patch_phi
 
     def follow_contacts(self, contacts: Contacts) -> None:
         """Hold at least ``contacts``' rigid rows, and grow with the pool of a pipeline's buffer from now on (staged where

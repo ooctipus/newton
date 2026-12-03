@@ -30,6 +30,8 @@ from newton._src.solvers.feather_pgs.contact_filters import contact_normal_gap_l
 from newton._src.solvers.feather_pgs.contact_laws import contact_point, contact_points
 from newton._src.solvers.feather_pgs.friction_patches import (
     FrictionPatches,
+    FrictionRecord,
+    StoredAnchor,
     _build_pair,
     _finish_contact,
     _local_surface,
@@ -129,6 +131,9 @@ def _prepare(
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
+    """Prepare contact ``c``'s frame record. Its friction record keeps the location and spin arm of the contact's last
+    settle, as on main: a later step of a collision pass keeps the contact's rows, and an empty location would put
+    them at the world origin. Only the weight and the displacements are this build's."""
     c = wp.tid()
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
@@ -138,10 +143,12 @@ def _prepare(
     frame.source[c] = -1
     frame.eligible[c] = 0
     frame.pressured[c] = 0
-    patches.weight[c] = 0.0
+    record = patches.record[c]
+    record.weight = 0.0
+    record.phi = wp.vec2(0.0)
+    record.spin_phi = 0.0
+    patches.record[c] = record
     patches.next_contact[c] = -1
-    patches.phi[c] = wp.vec2(0.0)
-    patches.spin_phi[c] = 0.0
     if count[0] > shape0.shape[0] or c >= count[0] or c >= shape0.shape[0]:
         return
     sa = shape0[c]
@@ -324,19 +331,21 @@ def _store_history(
     normal = frame.normal[c]
     if frame.body_a[c] >= 0:
         normal = wp.transform_vector(wp.transform_inverse(q[frame.body_a[c]]), normal)
-    prev.normal[c] = normal
-    prev.displacement[c] = frame.displacement[c]
-    prev.mu[c] = frame.mu[c]
-    prev.body_a[c] = frame.body_a[c]
+    stored = StoredAnchor()
+    stored.normal = normal
+    stored.displacement = frame.displacement[c]
+    stored.anchor_a = frame.anchor_a[c]
+    stored.anchor_b = frame.anchor_b[c]
+    stored.surface_a = frame.surface_a[c]
+    stored.surface_b = frame.surface_b[c]
+    stored.twist = frame.twist[c]
+    stored.mu = frame.mu[c]
+    stored.body_a = frame.body_a[c]
+    stored.shape_a = frame.shape_a[c]
+    stored.shape_b = frame.shape_b[c]
+    prev.stored[c] = stored
     prev.body_b[c] = frame.body_b[c]
     prev.owner[c] = frame.owner[c]
-    prev.shape_a[c] = frame.shape_a[c]
-    prev.shape_b[c] = frame.shape_b[c]
-    prev.anchor_a[c] = frame.anchor_a[c]
-    prev.anchor_b[c] = frame.anchor_b[c]
-    prev.surface_a[c] = frame.surface_a[c]
-    prev.surface_b[c] = frame.surface_b[c]
-    prev.twist[c] = frame.twist[c]
     world = int(-1)
     if frame.body_a[c] >= 0:
         world = body_world[frame.body_a[c]]
@@ -355,12 +364,13 @@ def _invalidate_geometry_history(prev: _PatchFrame, bodies: wp.array[int], shape
     if prev.valid[c] == 0:
         return
     changed = bool(False)
-    if prev.shape_a[c] >= 0:
-        changed = shapes[prev.shape_a[c]] != 0
-    if prev.shape_b[c] >= 0:
-        changed = changed or shapes[prev.shape_b[c]] != 0
-    if prev.body_a[c] >= 0:
-        changed = changed or bodies[prev.body_a[c]] != 0
+    stored = prev.stored[c]
+    if stored.shape_a >= 0:
+        changed = shapes[stored.shape_a] != 0
+    if stored.shape_b >= 0:
+        changed = changed or shapes[stored.shape_b] != 0
+    if stored.body_a >= 0:
+        changed = changed or bodies[stored.body_a] != 0
     if prev.body_b[c] >= 0:
         changed = changed or bodies[prev.body_b[c]] != 0
     if changed:
@@ -470,16 +480,12 @@ class ReferencePatches:
     did. ``routes`` holds ``(route, parents, mu, impulses, first)`` tuples.
     """
 
-    def __init__(self, model, capacity, phi):
+    def __init__(self, model, capacity):
         self.view = FrictionPatches()
-        self.view.phi = phi
         self.capacity = capacity
         device = model.device
-        self.view.weight = wp.zeros(capacity, dtype=float, device=device)
+        self.view.record = wp.zeros(capacity, dtype=FrictionRecord, device=device)
         self.view.next_contact = wp.full(capacity, -1, dtype=int, device=device)
-        self.view.point = wp.zeros(capacity, dtype=wp.vec3, device=device)
-        self.view.spin_arm = wp.zeros(capacity, dtype=float, device=device)
-        self.view.spin_phi = wp.zeros(capacity, dtype=float, device=device)
         self.view.normal = wp.zeros(capacity, dtype=wp.vec3, device=device)
         self.body_world = model.body_world
         self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
@@ -577,6 +583,7 @@ class ReferencePatches:
             "pressured",
         ):
             setattr(frame, field, wp.zeros(n, dtype=int, device=device))
+        frame.stored = wp.zeros(n, dtype=StoredAnchor, device=device)
         return frame
 
     def build(

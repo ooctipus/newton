@@ -323,7 +323,9 @@ def _admit_world_contact(
 
     # Every normal survives; only the selected patch anchors receive tangent rows.
     slots_needed = 1
-    add_friction = enable_friction != 0 and phi <= contact_friction_gap_threshold and friction_patches.weight[c] > 0.0
+    add_friction = (
+        enable_friction != 0 and phi <= contact_friction_gap_threshold and friction_patches.record[c].weight > 0.0
+    )
     if add_friction:
         slots_needed = 3 + patch_spin_rows(friction_patches, c, data.spin)
     data.slots_needed[c] = slots_needed

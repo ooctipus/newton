@@ -270,9 +270,9 @@ class TestFeatherPGSPatchParity(unittest.TestCase):
             assert_history_close(*histories)
         changed[valid[0]] = 1
         histories[1].previous.valid.assign(changed)
-        displacement = histories[1].previous.displacement.numpy()
-        displacement[valid[0], 0] += 1.0e-3
-        histories[1].previous.displacement.assign(displacement)
+        stored = histories[1].previous.stored.numpy()
+        stored["displacement"][valid[0], 0] += 1.0e-3
+        histories[1].previous.stored.assign(stored)
         with self.assertRaisesRegex(AssertionError, "previous.displacement"):
             assert_history_close(*histories)
 

@@ -424,7 +424,7 @@ def snapshot(scene, metric_worlds, sim_time, model_np, metrics, kernels, metric_
     out["census"] = census
     patches = solver.laws.friction_patches
     if n:
-        weight = patches.view.weight.numpy()[:n]
+        weight = patches.view.record.numpy()["weight"][:n]
         source = patches.current.source.numpy()[:n]
         out["anchors"] = {
             "with_rows": int(np.count_nonzero(weight > 0)),

@@ -15,7 +15,7 @@ from newton.tests.test_feather_pgs_friction_patches import _patch_fixture
 def _anchor_bodies(patches):
     """Return the bodies of valid stored anchors, the only history poses a build reads."""
     valid = patches.previous.valid.numpy() != 0
-    bodies = np.concatenate((patches.previous.body_a.numpy()[valid], patches.previous.body_b.numpy()[valid]))
+    bodies = np.concatenate((patches.previous.stored.numpy()["body_a"][valid], patches.previous.body_b.numpy()[valid]))
     return np.unique(bodies[bodies >= 0])
 
 
@@ -34,13 +34,15 @@ class TestPatchHistoryWork(unittest.TestCase):
                 self.assertEqual(valid.sum(), 1)
                 patches.previous.valid.fill_(1)
                 patches.previous_world.fill_(42)
-                patches.previous.displacement.fill_(wp.vec3(17.0))
+                stored = patches.previous.stored.numpy()
+                stored["displacement"] = 17.0
+                patches.previous.stored.assign(stored)
                 patches.current.displacement.fill_(wp.vec3(3.0))
                 store_frame(patches, state)
                 np.testing.assert_array_equal(patches.previous.valid.numpy(), valid)
                 np.testing.assert_array_equal(patches.previous_world.numpy(), np.where(valid, 0, -1))
-                np.testing.assert_array_equal(patches.previous.displacement.numpy()[valid], 3.0)
-                np.testing.assert_array_equal(patches.previous.displacement.numpy()[~valid], 17.0)
+                np.testing.assert_array_equal(patches.previous.stored.numpy()["displacement"][valid], 3.0)
+                np.testing.assert_array_equal(patches.previous.stored.numpy()["displacement"][~valid], 17.0)
                 n = patches.capacity
                 np.testing.assert_array_equal(patches.previous.keys.numpy()[:n], patches.current.keys.numpy()[:n])
                 np.testing.assert_array_equal(patches.previous.indices.numpy()[:n], patches.current.indices.numpy()[:n])
@@ -88,7 +90,9 @@ class TestPatchHistoryWork(unittest.TestCase):
                 replay()
                 live = patches.current.valid.numpy().astype(bool)
                 self.assertTrue(np.all(patches.current.source.numpy()[live] >= 0))
-                np.testing.assert_allclose(np.linalg.norm(patches.view.phi.numpy()[live], axis=1), 0.003, atol=1e-7)
+                np.testing.assert_allclose(
+                    np.linalg.norm(patches.view.record.numpy()["phi"][live], axis=1), 0.003, atol=1e-7
+                )
 
 
 if __name__ == "__main__":

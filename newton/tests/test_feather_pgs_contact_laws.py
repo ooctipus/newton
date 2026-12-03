@@ -68,13 +68,13 @@ def _contact_scene(rng, contacts, *, worlds=4, shapes=12, bodies=8, arts=4, fric
 
 
 def _patches(rng, contacts, device, enabled):
+    record = np.zeros(contacts, dtype=friction_patches.FrictionRecord.numpy_dtype())
+    record["weight"] = rng.uniform(0.0, 1.0, contacts).astype(np.float32)
+    record["point"] = rng.normal(size=(contacts, 3)).astype(np.float32)
+    record["phi"] = rng.normal(scale=0.01, size=(contacts, 2)).astype(np.float32)
     patches = friction_patches.FrictionPatches()
-    patches.weight = wp.array(rng.uniform(0.0, 1.0, contacts).astype(np.float32), device=device)
+    patches.record = wp.array(record, dtype=friction_patches.FrictionRecord, device=device)
     patches.next_contact = wp.full(contacts, -1, dtype=int, device=device)
-    patches.point = wp.array(rng.normal(size=(contacts, 3)).astype(np.float32), dtype=wp.vec3, device=device)
-    patches.phi = wp.array(rng.normal(scale=0.01, size=(contacts, 2)).astype(np.float32), dtype=wp.vec2, device=device)
-    patches.spin_phi = wp.zeros(contacts, dtype=float, device=device)
-    patches.spin_arm = wp.zeros(contacts, dtype=float, device=device)
     patches.normal = wp.zeros(contacts, dtype=wp.vec3, device=device)
     return patches
 

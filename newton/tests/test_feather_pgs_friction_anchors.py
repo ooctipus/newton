@@ -245,7 +245,7 @@ class TestFeatherPGSFrictionAnchors(unittest.TestCase):
                 s0, s1 = s1, s0
             n = int(contacts.rigid_contact_count.numpy()[0])
             self.assertGreater(n, 0)
-            fa = solver.laws.friction_patches.view.phi.numpy()[:n]
+            fa = solver.laws.friction_patches.view.record.numpy()["phi"][:n]
             slot = solver.placement.contact_slot.numpy()[:n]
             path = solver.placement.contact_path.numpy()[:n]
             checked = {0: 0, 1: 0}

@@ -53,9 +53,12 @@ import newton
 from newton._src.geometry.contact_sort import body_pair_codes
 from newton._src.solvers.feather_pgs import friction_patches
 from newton._src.solvers.feather_pgs.friction_patches import (
+    _ANCHOR_FIELDS,
     _BUILD_FIELDS,
     _STORED_FIELDS,
     FrictionPatches,
+    FrictionRecord,
+    StoredAnchor,
     _FrictionPatchState,
     _PatchFrame,
     link_patch_routes,
@@ -299,10 +302,30 @@ def _pipeline_order(model, contacts, live):
         array.assign(values)
 
 
+def _ones_weight(count):
+    """``count`` friction records of weight one, empty otherwise."""
+    record = np.zeros(count, dtype=FrictionRecord.numpy_dtype())
+    record["weight"] = 1.0
+    return record
+
+
+def _frame_field(frame, name):
+    """A patch frame's field ``name`` on the host: the stored frame's anchors hold theirs in one record a slot."""
+    if name in StoredAnchor.vars and frame.stored.shape[0]:
+        return frame.stored.numpy()[name]
+    return getattr(frame, name).numpy()
+
+
+def _view_field(view, name):
+    """The patch view's field ``name`` on the host: a field of its friction record, or an array of its own."""
+    if name in FrictionRecord.vars:
+        return view.record.numpy()[name]
+    return getattr(view, name).numpy()
+
+
 def _pair(scene, capacity):
     """Return the patch state under test and its reference, both built from ``scene``."""
-    phi = [wp.zeros(capacity, dtype=wp.vec2, device=scene.device) for _ in range(2)]
-    return _FrictionPatchState(scene.model, capacity, phi[0]), ReferencePatches(scene.model, capacity, phi[1])
+    return _FrictionPatchState(scene.model, capacity), ReferencePatches(scene.model, capacity)
 
 
 def _set_threads(patches, threads):
@@ -320,7 +343,7 @@ def _twin(patches, scene):
     """
     if not patches.device.is_cuda:
         return None
-    twin = _FrictionPatchState(scene.model, patches.capacity, wp.zeros_like(patches.view.phi))
+    twin = _FrictionPatchState(scene.model, patches.capacity)
     _set_threads(twin, _TWIN_THREADS)
     return twin
 
@@ -428,7 +451,7 @@ def assert_same_patches(patches, reference, live, context="", twin=None):
         assert_same_state(twin, patches, f"{context} twin")
     n = reference.capacity
     stride = patches.key_stride
-    cuda = reference.view.weight.device.is_cuda
+    cuda = reference.view.record.device.is_cuda
     for name in ("current", "previous"):
         mine, theirs = getattr(patches, name), getattr(reference, name)
         codes = pair_codes(theirs.keys.numpy()[:n])
@@ -446,13 +469,13 @@ def assert_same_patches(patches, reference, live, context="", twin=None):
         )
     for name in ("weight", "next_contact"):
         np.testing.assert_array_equal(
-            getattr(patches.view, name).numpy(), getattr(reference.view, name).numpy(), f"{context} view.{name}"
+            _view_field(patches.view, name), _view_field(reference.view, name), f"{context} view.{name}"
         )
     # Friction locations are world coordinates; phi projects carried displacements.
     for name, kind in (("phi", "field"), ("point", "own")):
-        theirs = getattr(reference.view, name).numpy()
+        theirs = _view_field(reference.view, name)
         _assert_payload_equal(
-            getattr(patches.view, name).numpy(), theirs, f"{context} view.{name}", cuda, _scale(kind, theirs, None)
+            _view_field(patches.view, name), theirs, f"{context} view.{name}", cuda, _scale(kind, theirs, None)
         )
     np.testing.assert_array_equal(
         patches.previous_world.numpy(), reference.previous_world.numpy(), f"{context} previous_world"
@@ -486,8 +509,8 @@ def assert_same_patches(patches, reference, live, context="", twin=None):
     valid = reference.previous.valid.numpy() != 0
     for name in _PREVIOUS_EXACT:
         np.testing.assert_array_equal(
-            getattr(patches.previous, name).numpy()[valid],
-            getattr(reference.previous, name).numpy()[valid],
+            _frame_field(patches.previous, name)[valid],
+            _frame_field(reference.previous, name)[valid],
             f"{context} previous.{name}",
         )
     # The last store saved the poses that mapped each stored anchor's points; a
@@ -495,18 +518,20 @@ def assert_same_patches(patches, reference, live, context="", twin=None):
     poses = _magnitude(reference.previous_q.numpy()[:, :3])
     stored_world = np.zeros(np.count_nonzero(valid))
     for side in ("body_a", "body_b"):
-        body = getattr(reference.previous, side).numpy()[valid]
+        body = _frame_field(reference.previous, side)[valid]
         stored_world = np.maximum(stored_world, np.where(body >= 0, poses[body], 0.0))
     for name, kind in _PREVIOUS_COMPUTED:
-        theirs = getattr(reference.previous, name).numpy()[valid]
+        theirs = _frame_field(reference.previous, name)[valid]
         _assert_payload_equal(
-            getattr(patches.previous, name).numpy()[valid],
+            _frame_field(patches.previous, name)[valid],
             theirs,
             f"{context} previous.{name}",
             cuda,
             _scale(kind, theirs, stored_world),
         )
-    bodies = np.concatenate((reference.previous.body_a.numpy()[valid], reference.previous.body_b.numpy()[valid]))
+    bodies = np.concatenate(
+        (reference.previous.stored.numpy()["body_a"][valid], reference.previous.body_b.numpy()[valid])
+    )
     bodies = np.unique(bodies[bodies >= 0])
     np.testing.assert_array_equal(
         patches.previous_q.numpy()[bodies], reference.previous_q.numpy()[bodies], f"{context} previous_q"
@@ -530,7 +555,7 @@ def assert_empty_tail(patches, context=""):
     for name, empty in (("owner", -1), ("source", -1)):
         np.testing.assert_array_equal(getattr(patches.current, name).numpy()[built:], empty, f"{context} {name} tail")
     for name, empty in (("weight", 0.0), ("next_contact", -1), ("phi", 0.0)):
-        np.testing.assert_array_equal(getattr(patches.view, name).numpy()[built:], empty, f"{context} {name} tail")
+        np.testing.assert_array_equal(_view_field(patches.view, name)[built:], empty, f"{context} {name} tail")
     np.testing.assert_array_equal(patches.previous_world.numpy()[stored:], -1, f"{context} previous_world tail")
 
 
@@ -562,8 +587,8 @@ def assert_same_state(twin, patches, context="", records=True):
         )
     for frame in ("current", "previous"):
         for name in _PatchFrame.vars:
-            if frame == "previous" and name in _BUILD_FIELDS:
-                continue  # the stored frame holds no field only a build reads
+            if frame == "previous" and name in _BUILD_FIELDS | _ANCHOR_FIELDS:
+                continue  # the stored frame holds no field only a build reads, and its anchors in one record
             if frame == "current" and name in _STORED_FIELDS:
                 continue  # and the built frame none of the stored frame's scratch
             if name == "regions":
@@ -577,7 +602,7 @@ def assert_same_state(twin, patches, context="", records=True):
                 getattr(getattr(patches, frame), name).numpy(),
                 f"{context} {frame}.{name}",
             )
-    for name in ("weight", "next_contact", "point", "phi"):
+    for name in ("record", "next_contact"):
         np.testing.assert_array_equal(
             getattr(twin.view, name).numpy(), getattr(patches.view, name).numpy(), f"{context} view.{name}"
         )
@@ -615,7 +640,7 @@ class _Rows:
         mu = rng.uniform(0.0, 1.0, size=(3, worlds, rows))
         impulses = rng.uniform(-1.0, 1.0, size=(3, worlds, rows))
         body_a, body_b = reference.current.body_a.numpy(), reference.current.body_b.numpy()
-        weight = reference.view.weight.numpy()
+        weight = reference.view.record.numpy()["weight"]
         counters = np.zeros((3, worlds), dtype=int)
         for c in rng.permutation(live):
             a, b = int(body_a[c]), int(body_b[c])
@@ -873,7 +898,7 @@ class TestPatchSortKeys(unittest.TestCase):
     def test_build_rejects_another_model(self):
         """Refuse body poses or shapes of another model than the one the pair keys were sized for."""
         scene = _Scene("cpu", 0)
-        patches = _FrictionPatchState(scene.model, 96, wp.zeros(96, dtype=wp.vec2, device="cpu"))
+        patches = _FrictionPatchState(scene.model, 96)
         scene.frame()
         fewer_bodies = SimpleNamespace(body_q=wp.array(scene.poses[:-1], dtype=wp.transform, device="cpu"))
         more_shapes = SimpleNamespace(
@@ -1161,7 +1186,7 @@ class TestPatchManyContacts(unittest.TestCase):
                 scene = _Scene(device, 7, worlds=110, contacts=4096)
                 scene.active[:] = True
                 live = scene.frame()
-                state = _FrictionPatchState(scene.model, 4600, wp.zeros(4600, dtype=wp.vec2, device=device))
+                state = _FrictionPatchState(scene.model, 4600)
                 state.build(scene.model, scene.state, scene.contacts)
                 stop = state.current.region_stop.numpy()[:live]
                 starts = np.flatnonzero(stop > np.arange(live))
@@ -1330,7 +1355,7 @@ class _WideRows(_Rows):
         rng, n, worlds = self.rng, self.capacity, self.scene.worlds
         body_a = reference.current.body_a.numpy()[:live]
         body_b = reference.current.body_b.numpy()[:live]
-        weight = reference.view.weight.numpy()[:live]
+        weight = reference.view.record.numpy()["weight"][:live]
         world = rng.integers(0, worlds, size=n)
         path = rng.integers(0, 3, size=n)
         needed = rng.choice([1, 3], size=n)
@@ -1400,8 +1425,7 @@ def run_launch_shapes(device, seed, shapes, *, worlds=3, contacts=96, capacity=1
         rows = _WideRows(scene, capacity, rng)
     states = []
     for shape in shapes:
-        phi = wp.zeros(capacity, dtype=wp.vec2, device=device)
-        state = _FrictionPatchState(scene.model, capacity, phi)
+        state = _FrictionPatchState(scene.model, capacity)
         for name, value in (shape or {}).items():
             setattr(state, name, value)
         states.append(state)
@@ -1507,8 +1531,7 @@ class TestPatchLaunchShapes(unittest.TestCase):
         scene.active[:] = True
         for capacity in (96, 3000, 4600, 10000):
             with self.subTest(capacity=capacity):
-                phi = wp.zeros(capacity, dtype=wp.vec2, device="cpu")
-                state = _FrictionPatchState(scene.model, capacity, phi)
+                state = _FrictionPatchState(scene.model, capacity)
                 # The CPU counts as one SM.
                 expected = _shape(capacity, 1, **_SHAPE)
                 self.assertEqual({name: getattr(state, name) for name in expected}, expected)
@@ -1570,7 +1593,7 @@ class TestPatchLaunchShapes(unittest.TestCase):
             coverage = run_launch_shapes(device, 3, shapes, worlds=110, contacts=4096, capacity=capacity)
             self.assertGreater(coverage["live"], 2048, "many live contacts")
             self.assertGreater(coverage["carried"], 0, "the frames must carry anchor history")
-        state = _FrictionPatchState(_Scene(device, 0).model, capacity, wp.zeros(capacity, dtype=wp.vec2, device=device))
+        state = _FrictionPatchState(_Scene(device, 0).model, capacity)
         self.assertEqual({name: getattr(state, name) for name in default}, default)
 
     @unittest.skipUnless(wp.is_cuda_available(), "launch shapes need CUDA")
@@ -1615,7 +1638,7 @@ class TestPatchLaunchShapes(unittest.TestCase):
         static = np.full(live, -1, dtype=np.int32)
         reference = SimpleNamespace(
             current=SimpleNamespace(body_a=wp.array(static, device="cpu"), body_b=wp.array(static, device="cpu")),
-            view=SimpleNamespace(weight=wp.ones(live, dtype=float, device="cpu")),
+            view=SimpleNamespace(record=wp.array(_ones_weight(live), dtype=FrictionRecord, device="cpu")),
         )
         rows = _WideRows(scene, live, np.random.default_rng(7))
         rows.generate(reference, live)
@@ -1666,13 +1689,11 @@ def _ring_case(device, seed, *, contacts=600, worlds=3):
         counters[path[c], world[c]] += needed[c]
     parents = rng.integers(-1, rows, size=(3, worlds, rows)).astype(np.int32)
     mu = rng.uniform(0.2, 1.0, size=(3, worlds, rows)).astype(np.float32)
+    record = np.zeros(contacts, dtype=FrictionRecord.numpy_dtype())
+    record["weight"] = weight
     view = FrictionPatches()
-    view.weight = wp.array(weight, dtype=float, device=device)
+    view.record = wp.array(record, dtype=FrictionRecord, device=device)
     view.next_contact = wp.array(next_contact, dtype=int, device=device)
-    view.point = wp.zeros(contacts, dtype=wp.vec3, device=device)
-    view.phi = wp.zeros(contacts, dtype=wp.vec2, device=device)
-    view.spin_phi = wp.zeros(contacts, dtype=float, device=device)
-    view.spin_arm = wp.zeros(contacts, dtype=float, device=device)
     view.normal = wp.zeros(contacts, dtype=wp.vec3, device=device)
     maps = [wp.array(values.astype(np.int32), dtype=int, device=device) for values in (world, slot, path, needed)]
     single = (next_contact == np.arange(contacts)) & (slot >= 0)
@@ -1694,7 +1715,7 @@ def run_ring_links(test, device, seed):
     view, live, maps, (parents, mu), singles = _ring_case(device, seed)
     for name, count in singles.items():
         test.assertGreater(count, 0, f"one-contact rings: {name}")
-    contacts = view.weight.shape[0]
+    contacts = view.record.shape[0]
     count = wp.array([live], dtype=int, device=device)
 
     def rows():
@@ -1902,9 +1923,8 @@ def _sort_every_build(patches):
 
 def _recording_pair(scene, capacity):
     """Return a patch state that sorts every build and one that keeps the pairs of the frame its slots hold."""
-    phi = [wp.zeros(capacity, dtype=wp.vec2, device=scene.device) for _ in range(2)]
-    plain = _sort_every_build(_FrictionPatchState(scene.model, capacity, phi[0]))
-    return plain, _FrictionPatchState(scene.model, capacity, phi[1])
+    plain = _sort_every_build(_FrictionPatchState(scene.model, capacity))
+    return plain, _FrictionPatchState(scene.model, capacity)
 
 
 def run_sorting_prepare_parity(test, device, *, worlds=3, contacts=96, capacity=128):
@@ -2153,7 +2173,7 @@ class TestPatchFrameModes(unittest.TestCase):
         scene = _Scene("cpu", 47)
         scene.active[:] = True
         scene.frame()
-        patches = _FrictionPatchState(scene.model, 128, wp.zeros(128, dtype=wp.vec2, device="cpu"))
+        patches = _FrictionPatchState(scene.model, 128)
         decisions = _decisions(patches)
         identity = _frame_identity(patches, scene.contacts)
         for event in ("build", "build", "forget", "build"):
@@ -2708,8 +2728,8 @@ def _assert_same_twins(graph, eager, context):
         )
     for name in ("valid", "displacement"):
         np.testing.assert_array_equal(
-            getattr(graph.patches.previous, name).numpy(),
-            getattr(eager.patches.previous, name).numpy(),
+            _frame_field(graph.patches.previous, name),
+            _frame_field(eager.patches.previous, name),
             f"{context} previous.{name}",
         )
 
@@ -2894,9 +2914,8 @@ def run_captured_entry_filter(test, device, replays):
     poses = state.body_q.numpy()
     poses[:, 2] = 0.019
     state.body_q.assign(poses)
-    phi = [wp.zeros(128, dtype=wp.vec2, device=device) for _ in range(2)]
-    plain = _FrictionPatchState(model, 128, phi[0])
-    patches = _FrictionPatchState(model, 128, phi[1])
+    plain = _FrictionPatchState(model, 128)
+    patches = _FrictionPatchState(model, 128)
 
     def entry_passes(states, passes=2, probe=None):
         """Collide, filter and build twice per pass; the poses move up in a pass and back in the next."""
@@ -2939,9 +2958,7 @@ def run_replay_past_the_captured_rows(test, device, replays=3):
     """
     rows = 16_384
     scene = _Scene(device, 31, worlds=200, contacts=rows)
-    states = [
-        _FrictionPatchState(scene.model, size, wp.zeros(rows, dtype=wp.vec2, device=device)) for size in (2048, rows)
-    ]
+    states = [_FrictionPatchState(scene.model, size) for size in (2048, rows)]
     stale, fresh = states
     if not stale.pool.bindable:
         test.skipTest("bound captures need CUDA virtual memory")
@@ -2977,7 +2994,7 @@ def run_replay_past_the_captured_rows(test, device, replays=3):
                     np.concatenate((np.sort(array[:single]), np.sort(array[live - others :]))) for array in arrays
                 ]
             np.testing.assert_array_equal(*arrays, f"{context} {name}")
-        for name in ("weight", "next_contact", "point", "phi"):
+        for name in ("record", "next_contact"):
             np.testing.assert_array_equal(
                 getattr(stale.view, name).numpy()[:live], getattr(fresh.view, name).numpy()[:live], f"{context} {name}"
             )

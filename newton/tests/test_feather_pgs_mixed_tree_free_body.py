@@ -613,7 +613,7 @@ def _box_anchor_corners(model, solver, contacts, box=4):
     bodies_per_world = model.body_count // model.world_count
     shape_body = model.shape_body.numpy()
     # The patch view lies in the contacts' order: its carriers are the contacts.
-    carriers = np.flatnonzero(solver.laws.friction_patches.view.weight.numpy()[:count] > 0.0)
+    carriers = np.flatnonzero(solver.laws.friction_patches.view.record.numpy()["weight"][:count] > 0.0)
     corners = [set() for _ in range(model.world_count)]
     for shapes, points in (
         (contacts.rigid_contact_shape0.numpy(), contacts.rigid_contact_point0.numpy()),

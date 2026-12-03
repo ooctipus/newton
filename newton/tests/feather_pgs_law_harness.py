@@ -43,7 +43,7 @@ from newton._src.solvers.feather_pgs.factor.walk import (
     walk_leave_kernel,
 )
 from newton._src.solvers.feather_pgs.field_group import SolverArrays
-from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, PatchRowLaw
+from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
 from newton._src.solvers.feather_pgs.joint_table import JointTable
 from newton._src.solvers.feather_pgs.route_table import Laws
 from newton._src.solvers.feather_pgs.row_records import UNIT_MIMIC, UNIT_SHIFT, DenseRows, MfRows, RowSupport
@@ -711,14 +711,12 @@ def one_world(device) -> Buckets:
 def anchored_patches(contacts: int, device) -> FrictionPatches:
     """A patch view of ``contacts`` one-contact regions, each anchored at its contact: weight one, no spin arm, no
     displacement (what the row allocators read of a region)."""
+    record = np.zeros(contacts, dtype=FrictionRecord.numpy_dtype())
+    record["weight"] = 1.0
     patches = FrictionPatches()
-    patches.weight = wp.ones(contacts, dtype=float, device=device)
+    patches.record = wp.array(record, dtype=FrictionRecord, device=device)
     patches.next_contact = wp.full(contacts, -1, dtype=int, device=device)
-    patches.point = wp.zeros(contacts, dtype=wp.vec3, device=device)
-    patches.phi = wp.zeros(contacts, dtype=wp.vec2, device=device)
-    patches.spin_arm = wp.zeros(contacts, dtype=float, device=device)
     patches.normal = wp.zeros(contacts, dtype=wp.vec3, device=device)
-    patches.spin_phi = wp.zeros(contacts, dtype=float, device=device)
     return patches
 
 
