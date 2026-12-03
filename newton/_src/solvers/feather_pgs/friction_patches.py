@@ -983,18 +983,19 @@ def _region_anchor(
     the stored poses.
     """
     c = first
+    chosen = int(-1)
+    following = int(-1)
+    if anchor_stop <= anchor_start:
+        # No stored anchor to gate: the carrier's gap and motion are read only for one.
+        return chosen, following
     a = frame.body_a[c]
     b = frame.body_b[c]
     n = frame.normal[c]
     r = frame.radius[c]
     current_gap = _surface_gap(q, a, frame.surface_a[c], b, frame.surface_b[c], n)
-    chosen = int(-1)
     nearest = float(1.0e30)
-    following = int(-1)
     next_nearest = float(1.0e30)
-    motion = wp.vec3(0.0)
-    if anchor_stop > anchor_start:
-        motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
+    motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
     for j in range(anchor_start, anchor_stop):
         p = prev.members[j]
         if prev.valid[p] == 0 or prev.used[p] != 0:
