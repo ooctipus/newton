@@ -27,13 +27,14 @@ level rod's pivot a quarter of its weight, and a fixed platform its own weight a
 
 import itertools
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs import row_slots, sweep_routes
-from newton._src.solvers.feather_pgs.row_metadata import record_words
+from newton._src.solvers.feather_pgs import row_metadata, row_slots, sweep_routes
+from newton._src.solvers.feather_pgs.row_metadata import record_views, record_words, split_word
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
@@ -698,20 +699,110 @@ def test_pile_of_figures_past_its_rows_grows_and_repeats(test, device):
     np.testing.assert_array_equal(velocities, velocities_sized)
 
 
+def _ring_heads(solver) -> int:
+    """The patch rings the last step's records named (their size in a split record's first free word,
+    :meth:`.sweep.WorldRows.ring_word`), at the pile's line."""
+    placement = solver.placement
+    dense = record_views(
+        placement.row_record.numpy(), placement.body_base.numpy() * placement.dense_record_words, split=True
+    )[0]
+    rows = int(placement.constraint_count.numpy()[0])
+    return int(
+        (dense[int(placement.dense_first.numpy()[0])][:rows, split_word(record_words(False, True), 2)] > 0).sum()
+    )
+
+
 def test_pile_of_figures_steps_alike_on_split_records(test, device):
     """Past the rows a packed record holds (65,535) a line's records split (:func:`.row_metadata.split_records`: a
-    side's first coordinate and the row's parent in words of their own). The pile's grouped run takes a patch ring's
-    normals together, finding the ring from their parents: a split record's from its parent word. At 65,568 dense rows
-    the pile steps bit for bit as at 8,192, whose records are packed."""
-    runs = []
+    side's first coordinate and the row's parent in words of their own, two words free). At 65,568 dense rows the pile
+    steps bit for bit as at 8,192, whose records are packed, until its patches form rings, which the split records'
+    free words let a grouped run visit at once (:func:`.sweep.ring_visit`): from then the two part by rounding alone,
+    by under a millimetre over the 120 steps."""
+    piles = []
     for rows in (8192, 65_568):
         model, solver = _figure_pile(device, rows)
         test.assertEqual(solver.placement.split_records, rows > 65_535)
-        poses, velocities, grouped, _gaps, _posts = _drop_pile(model, solver, 120)
-        test.assertGreater(grouped, 0, "the pile's reservation takes the colors of groups")
-        runs.append((poses, velocities))
-    np.testing.assert_array_equal(runs[0][0], runs[1][0])
-    np.testing.assert_array_equal(runs[0][1], runs[1][1])
+        pipeline = newton.CollisionPipeline(model)
+        piles.append((solver, pipeline, pipeline.contacts(), [model.state(), model.state()], model.control()))
+    ringed = False
+    for _ in range(120):
+        for solver, pipeline, contacts, states, control in piles:
+            pipeline.collide(states[0], contacts)
+            solver.step(states[0], states[1], control, contacts, _DT)
+            states.reverse()
+        ringed = ringed or _ring_heads(piles[1][0]) > 0
+        packed, split = (pile[3][0].body_q.numpy() for pile in piles)
+        if not ringed:
+            np.testing.assert_array_equal(packed, split)
+    test.assertTrue(ringed, "the landed pile's patches form rings")
+    test.assertTrue(np.isfinite(split).all())
+    test.assertLess(float(np.abs(split - packed).max()), 1.0e-3)
+
+
+def _ring_launches(solver, steps: int, model):
+    """Step the pile ``steps`` times, then run its last step's first grouped launch twice from the same operands: as
+    built, and with every ring word zero (each normal then takes its own visit). Returns the rings the records named,
+    and each run's impulses and velocities."""
+    sweep, placement = solver.sweep, solver.placement
+    runs = {}
+    launch_once = sweep._launch
+
+    def launch(entry, operands, stream=None):
+        if entry.kernel is not sweep.mf_grouped_kernel or runs:
+            return launch_once(entry, operands, stream)
+        named = entry.named()
+        named.update(zip(("readout",), sweep.readout.operands(entry.kernel), strict=False))
+        arrays = {
+            arg.label: named.get(arg.label, operands.get(arg.label))
+            for arg in entry.kernel.adj.args
+            if isinstance(named.get(arg.label, operands.get(arg.label)), wp.array)
+        }
+        before = {label: wp.clone(array) for label, array in arrays.items()}
+        runs["named"] = _ring_heads(solver)
+        records = before["row_record"].numpy()
+        dense = record_views(records, placement.body_base.numpy() * placement.dense_record_words, split=True)[0]
+        ring = split_word(record_words(False, True), 2)
+        for case in ("rings", "rows"):
+            for label, array in arrays.items():
+                wp.copy(array, before[label])
+            if case == "rows":
+                for view in dense:
+                    view[:, ring:] = 0
+                arrays["row_record"].assign(records)
+            launch_once(entry, operands, stream)
+            runs[case] = (arrays["world_impulses"].numpy().copy(), arrays["sweep_velocity"].numpy().copy())
+        for label, array in arrays.items():
+            wp.copy(array, before[label])
+        launch_once(entry, operands, stream)
+
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out, control = model.state(), model.state(), model.control()
+    for step in range(steps):
+        pipeline.collide(state_in, contacts)
+        with mock.patch.object(sweep, "_launch", launch if step == steps - 1 else launch_once):
+            solver.step(state_in, state_out, control, contacts, _DT)
+        state_in, state_out = state_out, state_in
+    return runs
+
+
+def test_pile_of_figures_visits_a_patch_ring_at_once(test, device):
+    """On split records (here forced on the pile) a grouped run visits a contact patch's ring of normals at once
+    (:func:`.sweep.ring_visit`): the records stage writes each ring's size and its normals' couplings in the ring's
+    free record words, and the visit loads the ring's rows together, steps its normals in row order by their
+    couplings, then its friction block. In exact arithmetic these are the Gauss-Seidel steps of the normals visited one
+    at a time, which a launch takes where the ring words are zero: as the pile lands, one launch of each from the same
+    operands agrees to float32 rounding."""
+    with mock.patch.object(row_metadata, "_RECORD_MAX_DOFS", -1):
+        model, solver = _figure_pile(device)
+        test.assertTrue(solver.placement.split_records)
+        runs = _ring_launches(solver, 90, model)
+    test.assertGreater(runs["named"], 0, "the landing pile's patches form rings")
+    for k, name in enumerate(("impulses", "velocities")):
+        rings, rows = runs["rings"][k], runs["rows"][k]
+        test.assertFalse(np.array_equal(rings, rows), f"the rings' visits round otherwise ({name})")
+        # Float32 rounding: 2^-23 (1.2e-7) of the largest value a step, over the launch's sweeps.
+        np.testing.assert_allclose(rings, rows, rtol=0.0, atol=1.0e-5 * float(np.abs(rows).max()), err_msg=name)
 
 
 class TestFeatherPGSLooseBodies(unittest.TestCase):
@@ -825,6 +916,7 @@ for _fn in (
     test_pile_of_figures_groups_fit_their_windows,
     test_pile_of_figures_past_its_rows_grows_and_repeats,
     test_pile_of_figures_steps_alike_on_split_records,
+    test_pile_of_figures_visits_a_patch_ring_at_once,
 ):
     add_function_test(
         TestFeatherPGSLooseBodies,

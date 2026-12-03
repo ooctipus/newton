@@ -2638,6 +2638,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
                     record=dense_record,
                     block=grouped or spread,
                     spread=spread,
+                    rings=grouped and split,
                     pad="    ",
                 )
                 + "\n"

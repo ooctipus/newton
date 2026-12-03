@@ -206,6 +206,19 @@ class WorldRows:
         """The word of a split record that holds its parent (:func:`.row_metadata.split_word`)."""
         return split_word(self.words, 1)
 
+    def ring_word(self, first: str, slot: str) -> str:
+        """Word ``slot`` of the patch ring whose first normal is row ``first`` (:func:`ring_slot`), in the two words a
+        split record's last quad leaves free (:func:`.row_metadata.pack_row_record` writes them zero): slot ``p`` in
+        row ``first + p / 2``'s word ``p % 2`` of them, so a ring of up to six normals keeps its words in its own rows.
+        The visited row's slot 0 is its register's."""
+        if not self.split:
+            raise ValueError("a patch ring's words are a split record's free words")
+        ring = split_word(self.words, 2)
+        if first == self.VISITED and slot == "0":
+            return self.word(first, ring)
+        base = f"{self.records} + " if self.records else ""
+        return f"{self.record_store}[{base}(({first}) + (({slot}) >> 1)) * {self.words} + {ring} + (({slot}) & 1)]"
+
     @property
     def own_stores(self) -> bool:
         """Every lane stores the impulse it computed and reads its own stores (a staged free row, ``every_lane``)."""
@@ -1702,6 +1715,158 @@ def contact_unit(
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# The patch ring: a contact patch's normals and its friction rows in one visit
+# ---------------------------------------------------------------------------------------------------------------------
+
+RING_NORMALS = 5
+"""The most normals of a patch ring that one visit holds (:func:`ring_visit`), its terms in registers: a ring's
+couplings fit its rows' free record words up to six (:meth:`WorldRows.ring_word`)."""
+
+
+def ring_slot(a: str, b: str) -> str:
+    """The slot of a patch ring's words holding the coupling ``Z_a . Z_b`` of its normals at ring places ``a > b`` (from
+    its first normal): slot 0 holds the ring's size, then each later normal's couplings with the earlier ones."""
+    return f"(({a}) * (({a}) - 1) / 2 + ({b}) + 1)"
+
+
+RING_FRICTION = ("ring_z0", "ring_z1", "ring_z2")
+"""The registers in which a patch ring's visit holds its friction rows' entries (the first tangent, the second and the
+spin row), loaded with its normals': the friction step that follows it reads them there (:func:`ring_step`)."""
+
+
+def ring_step(rows: WorldRows, op, ctx: RowContext) -> RowContext:
+    """The context of a first tangent's step that may follow its patch ring's visit (``ring_flow``,
+    :func:`ring_visit`): the ring's pooled load and the friction rows' entries from the registers the ring's visit
+    holds them in, else the step's own walk and loads. One copy of the friction law serves both."""
+    held = dict(zip(("i", "(parent + 2)", "spin"), RING_FRICTION, strict=True))
+
+    def factor(row: str, entry: str) -> str:
+        loaded = op.factor(row, entry)
+        return f"(ring_flow ? {held[row]}[q] : {loaded})" if row in held else loaded
+
+    return dataclasses.replace(
+        ctx,
+        operator=dataclasses.replace(op, factor=factor),
+        ring_load=lambda parent, load=None: f"(ring_flow ? ring_load : {rows.ring_load(parent, load)})",
+    )
+
+
+def ring_visit(rows: WorldRows, op, laws: RowLaws, *, end: str, pad: str) -> str:
+    """Visit row ``i``'s patch ring where the records stage named it the ring's first normal
+    (:func:`friction_record_stage`: its size in its record's ring word, ``k`` normals in place up to
+    :data:`RING_NORMALS`, the anchor last, then its friction rows): its normals' and its friction rows' entries in one
+    load under the support's test, the normals' velocity terms in one reduction, then each normal in row order by the
+    contact row's law, its change moving the velocity the lane holds and each later normal's term through their
+    coupling ``Z_a . Z_b`` (formed ahead): in exact arithmetic the row-by-row sweep, the same steps in the same order.
+    The velocity is stored once; then the loop flows into its first tangent's step (``ring_flow``) with the ring's
+    pooled load, in the patch ring's walk's terms (the anchor, then the ring from its first normal), and its entries
+    as loaded here (:func:`ring_step`).
+
+    The run reads the visit's support at its top (:meth:`.response_operator.SparseFactor.visit_support`); every row of
+    a ring is a row of one contact patch, of one support, whose entries follow row by row at the rows' width. A row
+    whose ring word is zero takes its own visit."""
+    if not (rows.split and rows.window and op.carries) or op.magnitudes:
+        raise ValueError(
+            "a patch ring's visit reads its words from a windowed run's split records and carries its support"
+        )
+    count, width, lane = op.entries, op.width, rows.lanes.lane
+    normals = [f"d{k}" for k in range(RING_NORMALS)]
+    friction = [f"rz{k}" for k in range(len(RING_FRICTION))]
+    lanes = [("", "") if q == 0 else (f"_{q}", f" + {q * rows.lanes.width}") for q in range(count)]
+    # The normal's law on the stored diagonal and right-hand side the visit reads first (the row store's).
+    diagonal = Diagonal(lambda _: "rdenom")
+    step = diagonal.step("residual", "row")
+    regularized = []
+    if laws.regularize:
+        weight = rows.weight("row")
+        if laws.material:
+            weight = row_weight(weight, rows.eps("row"), "rdenom")
+        regularized = [f"const float delta = ProjectionLaw::regularized_delta({step}, {weight}, old_impulse);"]
+        step = "delta"
+    change = diagonal.change("c", "row_bound", str(ROW_CONTACT), "row")
+    lines = [
+        "bool ring_flow = false;",
+        "float ring_load = 0.0f;",
+        f"float {', '.join(f'{name}[{count}]' for name in RING_FRICTION)};",
+        *(f"{' = '.join(f'{name}[{q}]' for name in RING_FRICTION)} = 0.0f;" for q in range(count)),
+        f"if ({rows.ring_word('i', '0')} > 0) {{",
+        f"    const int rk = {rows.ring_word('i', '0')};",
+    ]
+    for q, (s, at) in enumerate(lanes):
+        lines += [
+            f"    const int index{s} = support_i[{q}];",
+            f"    const float velocity{s} = support_v[{q}];",
+            f"    const float* const zb{s} = &{op.element('i', lane + at)};",
+        ]
+    lines += [
+        f"    const bool rspin = i + rk + 2 < {end} && {rows.kind('i + rk + 2')} == {ROW_TORSION};",
+        f"    float {', '.join(f'{name} = 0.0f' for name in normals)};",
+    ]
+    for q, (s, _) in enumerate(lanes):
+        put = "=" if q == 0 else "+="
+        lines += [
+            f"    float {', '.join(f'{name}{s} = 0.0f' for name in friction)};",
+            f"    if (index{s} >= 0) {{",
+            f"        d0 {put} zb{s}[0] * velocity{s};",
+            *(f"        if (rk > {k}) d{k} {put} zb{s}[{k * width}] * velocity{s};" for k in range(1, RING_NORMALS)),
+            f"        rz0{s} = zb{s}[rk * {width}]; rz1{s} = zb{s}[(rk + 1) * {width}]; "
+            f"if (rspin) rz2{s} = zb{s}[(rk + 2) * {width}];",
+            "    }",
+        ]
+    lines += [
+        f"    if (rk <= 2) {{ {rows.lanes.reduce(*normals[:2])} }} else if (rk == 3) {{ {rows.lanes.reduce(*normals[:3])} }}"
+        f" else {{ {rows.lanes.reduce(*normals)} }}",
+        f"    float {', '.join(f'vnew{s} = velocity{s}' for s, _ in lanes)}, anchor_lam = 0.0f, rest_lam = 0.0f;",
+        "    for (int b = 0; b < rk; ++b) {",
+        "        const int row = i + b;",
+        f"        const float old_impulse = {rows.load('row')};",
+        f"        const float rdenom = {rows.diag('row')};",
+        f"        const float rhs = {rows.rhs_of('row')};",
+        "        float c = 0.0f, now = old_impulse;",
+        f"        {rows.lanes.sync()}",
+        "        if (!(rdenom <= 0.0f)) {",
+        "            const float jv = d0;",
+        "            const float residual = jv + rhs;",
+        f"            const float row_bound = {diagonal.bound('rhs', 'fabsf(jv)', 'old_impulse', 'row')};",
+        *(f"            {line}" for line in regularized),
+        f"            float new_impulse = ProjectionLaw::relaxed_step(old_impulse, {step}, omega);",
+        "            new_impulse = ProjectionLaw::unilateral(new_impulse);",
+        "            c = new_impulse - old_impulse; now = new_impulse;",
+        f"            {rows.store('row', 'new_impulse')}",
+        f"            if (c != 0.0f) {{\n{change_vote(laws, (change,), '                ')}\n            }}",
+        "        }",
+        "        if (b == rk - 1) anchor_lam = now; else rest_lam = (b == 0) ? now : rest_lam + now;",
+        "        if (c != 0.0f) {",
+        *(f"            if (index{s} >= 0) vnew{s} += zb{s}[b * {width}] * c;" for s, _ in lanes),
+        *(
+            f"            if (b + {j} < rk) {{ const int cp = {ring_slot(f'b + {j}', 'b')}; "
+            f"d{j} += __int_as_float({rows.ring_word('i', 'cp')}) * c; }}"
+            for j in range(1, RING_NORMALS)
+        ),
+        "        }",
+        f"        {' '.join(f'{normals[k]} = {normals[k + 1]};' for k in range(RING_NORMALS - 1))} {normals[-1]} = 0.0f;",
+        "    }",
+        "    ring_load = rk > 1 ? anchor_lam + rest_lam : anchor_lam;",
+    ]
+    for q, (s, _) in enumerate(lanes):
+        lines += [
+            f"    if (vnew{s} != velocity{s} && index{s} >= 0) {op.velocity.at(f'index{s}')} = vnew{s};",
+            f"    support_v[{q}] = vnew{s};",
+            "    " + " ".join(f"{held}[{q}] = {name}{s};" for held, name in zip(RING_FRICTION, friction, strict=True)),
+        ]
+    lines += [
+        f"    {rows.lanes.sync()}",
+        "    // The ring's first tangent, whose step follows with the ring's load and entries.",
+        "    i += rk;",
+        indent(rows.load_record(rows.registers, "i", ""), "    "),
+        "    visit_next = i + 1;",
+        "    ring_flow = true;",
+        "}",
+    ]
+    return indent("\n".join(lines), pad)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The exit: the end of every sweep
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -2344,6 +2509,7 @@ def friction_record_stage(
     units: tuple[str, str, str] | None = None,
     block: bool = False,
     spread: bool = False,
+    rings: bool = False,
     pad: str,
 ) -> str:
     """Before the sweeps, form the record of every friction contact of a class's rows ``[0, end)`` at
@@ -2356,7 +2522,10 @@ def friction_record_stage(
     row, with ``W_nt1, W_nt2, W_ns`` last: a unit moves its rows' terms by its normal's change (:class:`UnitZ`).
     A ``block``'s threads (a world a block) form a contact each, else the world's lanes; with ``spread`` (a ``block``'s,
     or the ``units``') the world's group of blocks (:func:`.sweep_routes.worlds`' ranks, ``rank`` of ``group``) form
-    them, each block a share, a contact a thread."""
+    them, each block a share, a contact a thread. With ``rings`` (a grouped world's split records) a contact also
+    writes its patch ring's words where its ring takes one visit (:func:`ring_words`)."""
+    if rings and units:
+        raise ValueError("a patch ring's words are the dense rows' records'")
     kind, parent = rows.scan()
     serial = dataclasses.replace(op, lanes=Lanes(1, "0"))
     sums = (
@@ -2392,6 +2561,7 @@ def friction_record_stage(
         f"    {at(12)} = formed.v3[0];",
         "}",
         f"{at(13)} = gram_n1; {at(14)} = gram_n2; {at(15)} = gram_n3;" if units else "",
+        ring_words(rows, serial) if rings else "",
     ]
     contact = indent("\n".join(line for line in lines if line), "    ")
     if units:
@@ -2417,12 +2587,68 @@ def friction_record_stage(
         stride = "group * (int)blockDim.x"
     head = [
         f"const int head = first + {thread};",
+        *(["bool ring_here = false;", "int ring_first_here = 0, ring_k_here = 0;"] if rings else []),
         f"if (head < {end} && {kind('head')} == {ROW_FRICTION} && ({parent('head')}) + 1 == head) {{",
         contact,
         "}",
+        *([ring_couplings(rows, serial)] if rings else []),
     ]
     text = f"for (int first = {start}; first < {end}; first += {stride}) " + _block(head, "")
     return indent(f"{text}\n{sync}", pad)
+
+
+def ring_words(rows: WorldRows, op) -> str:
+    """A friction contact's patch ring (:meth:`WorldRows.ring_word`), at the records stage's contact (its rows
+    ``normal``, ``tangent`` and ``spun``, :func:`friction_record_stage`): where the ring's normals sit right before its
+    first tangent, the anchor (the contact's normal) last, each normal's parent the next and the anchor's the first, of
+    one support, at most :data:`RING_NORMALS` of them, and it is no contact unit (one normal without a spin row), its
+    size on its first normal, and the lane's ring for :func:`ring_couplings` (``ring_here``). The writer zeroes the
+    words each step (:func:`.row_metadata.pack_row_record`), so no ring's words outlive its rows. Its visit:
+    :func:`ring_visit`."""
+    same = " && ".join(f"{a} == {b}" for a, b in zip(op.key("row"), op.key("normal"), strict=True))
+    lines = [
+        "{",
+        f"    const int ring_next = {rows.parent('normal')};",
+        "    const bool ring_lone = ring_next < 0 || ring_next == normal;",
+        "    const int ring_first = ring_lone ? normal : ring_next, ring_k = normal - ring_first + 1;",
+        f"    bool ring = ring_lone ? spun >= 0 : ring_first < normal && ring_k <= {RING_NORMALS};",
+        f"    for (int row = ring_first; ring && row < normal; ++row) ring = {rows.parent('row')} == row + 1 && {same};",
+        "    if (ring) {",
+        f"        {rows.ring_word('ring_first', '0')} = ring_k;",
+        "        ring_here = ring_k > 1; ring_first_here = ring_first; ring_k_here = ring_k;",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
+def ring_couplings(rows: WorldRows, op) -> str:
+    """The couplings ``Z_a . Z_b`` of every patch ring the warp's lanes found (:func:`ring_words`), a ring at a time,
+    its lanes over its pairs: pair ``p = a(a-1)/2 + b`` on lane ``p`` (at most ten), its dot summed over the ring's
+    support in entry order (``op``'s, one thread), as the record's Gram sums are, at slot :func:`ring_slot`. A warp
+    waits for one pair's dot a ring, not for its slowest lane's ten."""
+    coupling = op.dot((("ring_coupling", "ring_a", "ring_b"),), {"ring_a": "ring_a", "ring_b": "ring_b"}, " " * 12)
+    lines = [
+        "{",
+        "    unsigned ring_found = __ballot_sync(0xffffffffu, ring_here);",
+        "    const int ring_lane = (int)(threadIdx.x & 31);",
+        "    while (ring_found) {",
+        "        const int ring_src = __ffs(ring_found) - 1;",
+        "        ring_found &= ring_found - 1;",
+        "        const int ring_first = __shfl_sync(0xffffffffu, ring_first_here, ring_src);",
+        "        const int ring_k = __shfl_sync(0xffffffffu, ring_k_here, ring_src);",
+        "        if (ring_lane < ring_k * (ring_k - 1) / 2) {",
+        "            int a = 1;",
+        "            while ((a + 1) * a / 2 <= ring_lane) ++a;",
+        "            const int b = ring_lane - a * (a - 1) / 2;",
+        "            const int ring_a = ring_first + a, ring_b = ring_first + b;",
+        coupling,
+        f"            {rows.ring_word('ring_first', ring_slot('a', 'b'))} = __float_as_int(ring_coupling);",
+        "        }",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines)
 
 
 def formed_friction_laws(name: str, pad: str) -> str:
@@ -2588,6 +2814,7 @@ def row_step(
     reach: str | None = None,
     pipelined: bool = False,
     block: bool = False,
+    ring: bool = False,
     pad: str = "            ",
 ) -> str:
     """Row ``i``'s step in a row loop over a store's rows ``[0, end)``: its kind read from the store, the schedule's
@@ -2613,7 +2840,9 @@ def row_step(
     - ``block``: a first tangent's visit (``kind`` friction) reads its block's impulses, its row's, its pair's second
       tangent's and its spin row's, at its admission, ahead of its ring's walk, where its zero pair's test and law
       read them as the pipelined visit's (``held_row``, ``held_sib``, ``held_spin``), and steps its run past the block
-      (``visit_next``: the plain run, :func:`_plain_run`).
+      (``visit_next``: the plain run, :func:`_plain_run`);
+    - ``ring``: a first tangent's step may follow its patch ring's visit (:func:`ring_visit`), whose pooled load and
+      entries it then reads (:func:`ring_step`).
 
     A spin row is skipped first (solved with its pair, here or in the triple phase), then ``admission``, the
     schedule's own skips; with ``reach`` (the live order's bound of the
@@ -2657,6 +2886,10 @@ def row_step(
             "hold": f"visit_next = {after};\n"
             f"const float held_row = {rows.load('i')}, held_sib = {rows.load('i + 1')}, held_spin = {spin};"
         }
+    if ring:
+        if not block:
+            raise ValueError("a patch ring's visit flows into its first tangent's step in a plain run")
+        ctx = ring_step(rows, op, ctx)
     if held:
         registers = {"i": "row_impulse", "sib": "pair_impulse"}
         ctx = dataclasses.replace(ctx, load=lambda row: registers.get(row) or rows.load(row))
@@ -2827,7 +3060,9 @@ def _plain_run(
             "const auto UNIT_TAKEN = [&](const int row) { visit_next = row; }; "
             f"const auto UNIT_IMPULSE = [&](const int k) {{ return {impulse}; }};"
         )
-    first_tangent = {"parent": rows.parent("i"), "block": True}
+    # A windowed run of split records visits a patch ring at once where the records stage named it (ring_visit).
+    ring = rows.window and rows.split and op.carries and ROW_CONTACT in kinds and ROW_FRICTION in kinds
+    first_tangent = {"parent": rows.parent("i"), "block": True, "ring": ring}
     steps = {
         k: row_step(rows, op, laws, **step, kind=k, **(first_tangent if k == ROW_FRICTION else {}), pad=inner + "    ")
         for k in kinds
@@ -2835,7 +3070,11 @@ def _plain_run(
     }
     branches = " else ".join(f"if (row_kind == {k}) {{\n{text}\n{inner}}}" for k, text in steps.items())
     visit = f"{inner}const int row_kind = {rows.kind('i')};\n{inner}{branches}"
+    if unit and ring:
+        # A patch ring's visit flows straight into its first tangent's step, past the unit's tests.
+        unit = f"if (!ring_flow) {{\n{indent(unit, '    ')}\n}}"
     visit = f"{indent(unit, inner)}\n{visit}" if unit else visit
+    visit = f"{ring_visit(rows, op, laws, end=step['end'], pad=inner)}\n{visit}" if ring else visit
     body = indent("\n".join(top), inner) + "\n" + visit
     carry = f"{op.carry_state(pad)}\n" if op.carries else ""
     end = step["end"]
