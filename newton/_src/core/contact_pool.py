@@ -377,10 +377,14 @@ def _record_demand(
     clamp: int,
     extent: wp.array[int],
     extent_limit: int,
+    marks: int,
 ):
     demand = count[0]
     rows = ready_rows[0]
-    if high_water.shape[0] > 0:
+    if high_water.shape[0] > 0 and marks == 0:
+        # A predicted state's pass (ContactPool.record_demand's ``marks``): only its count, which ContactPool.fit reads.
+        mirror[1] = demand
+    elif high_water.shape[0] > 0:
         mark = wp.atomic_max(high_water, 0, demand)
         mirror[0] = wp.max(mark, demand)
         mirror[1] = demand
@@ -434,7 +438,7 @@ def _record_demand(
                 mirror[5] = tally[2]
                 mirror[6] = passed
     held = wp.min(demand, rows)
-    if rows_used.shape[0] > 0:
+    if rows_used.shape[0] > 0 and marks != 0:
         wp.atomic_max(rows_used, 0, held)
     if extent.shape[0] > 0:
         # The pass's live contacts as a sort extent (live_sort.publish_live), ahead of the pass's updater.
@@ -1334,6 +1338,7 @@ class ContactPool:
         beat: bool = True,
         extent: wp.array | None = None,
         extent_limit: int = -1,
+        marks: bool = True,
     ) -> None:
         """Record a pass's contact count as demand, then clamp a growable stream's count to the rows the writers held.
 
@@ -1361,6 +1366,9 @@ class ContactPool:
                 contacts in, at most ``extent_limit`` (when not negative), in the same launch: a sort that follows the
                 pass's updater (:meth:`begin_updates`) then needs no publication of its own.
             extent_limit: The most contacts the sort holds; negative: no limit.
+            marks: Whether the count is a pass's demand. A pass over a predicted state
+                (:meth:`newton.CollisionPipeline.service_capacity`) sizes the rows but is no pass: it writes only its
+                count, for :meth:`fit`, and leaves the high-water mark, the passes, the forecast and the used rows.
         """
         self._note_reader()
         owner = _capture_owner(self.device)
@@ -1388,6 +1396,7 @@ class ContactPool:
                 int(not self.fixed),
                 empty if extent is None else extent,
                 int(extent_limit),
+                int(marks),
             ],
             device=self.device,
             record_tape=False,

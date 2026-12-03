@@ -1298,6 +1298,41 @@ def _forecast_terrain(model: Model) -> _ForecastTerrain:
     )
 
 
+def _floating_bodies(model: Model) -> np.ndarray:
+    """Return whether each body floats (bool, one a body, at least one entry): gravity moves it, unless it is a link
+    of an articulation whose root joint holds it to the world (any root but a free or distance joint)."""
+    floating = np.ones(max(model.body_count, 1), dtype=bool)
+    if model.joint_count:
+        joint_articulation = model.joint_articulation.numpy()
+        roots = model.joint_type.numpy()[model.articulation_start.numpy()[:-1]]
+        anchored = np.flatnonzero((roots != int(JointType.FREE)) & (roots != int(JointType.DISTANCE)))
+        held = np.isin(joint_articulation, anchored)
+        floating[model.joint_child.numpy()[held]] = False
+    return floating
+
+
+@wp.kernel(enable_backward=False)
+def _predict_body_poses(
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_world: wp.array[int],
+    floating: wp.array[wp.int32],
+    gravity: wp.array[wp.vec3],
+    horizon: float,
+    # outputs
+    predicted: wp.array[wp.transform],
+):
+    """Each body's pose after ``horizon`` seconds of its own motion: a floating body translates by its velocity and
+    its world's gravity over the horizon, ``v h + g h^2 / 2``; every orientation and every held body stays."""
+    b = wp.tid()
+    pose = body_q[b]
+    if floating[b] != 0:
+        world = wp.clamp(body_world[b], 0, gravity.shape[0] - 1)
+        travel = wp.spatial_top(body_qd[b]) * horizon + 0.5 * horizon * horizon * gravity[world]
+        pose = wp.transform(wp.transform_get_translation(pose) + travel, wp.transform_get_rotation(pose))
+    predicted[b] = pose
+
+
 def _shape_forecast_words(model: Model, terrain: _ForecastTerrain) -> np.ndarray:
     """Return each shape's forecast word: its forecast bits, and the terrain law's walk rows for a heightfield pair
     of it (:class:`~newton._src.geometry.broad_phase_common.ShapeForecast`)."""
@@ -1307,13 +1342,7 @@ def _shape_forecast_words(model: Model, terrain: _ForecastTerrain) -> np.ndarray
     shape_flags = getattr(model, "shape_flags", None)
     if shape_flags is not None:
         words[(shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0] |= int(FORECAST_HYDROELASTIC)
-    floating = np.ones(max(model.body_count, 1), dtype=bool)
-    if model.joint_count:
-        joint_articulation = model.joint_articulation.numpy()
-        roots = model.joint_type.numpy()[model.articulation_start.numpy()[:-1]]
-        anchored = np.flatnonzero((roots != int(JointType.FREE)) & (roots != int(JointType.DISTANCE)))
-        held = np.isin(joint_articulation, anchored)
-        floating[model.joint_child.numpy()[held]] = False
+    floating = _floating_bodies(model)
     bodies = model.shape_body.numpy()
     words[floating[np.maximum(bodies, 0)] & (bodies >= 0)] |= int(FORECAST_FLOATS)
     words[terrain.shapes >= 0] |= int(FORECAST_TERRAIN)
@@ -4510,7 +4539,10 @@ class CollisionPipeline:
             pool.request_forecast()
             pool.restart_transit()
             demand = self._measure_rigid_contacts(state, dt=dt)
-            pool.size(max(demand, pool.high_water))
+            # The replays before the next service can grow the rows: size for the state they reach as well, which
+            # counts a landing the state's own contacts and the forecast's measured share cannot see yet.
+            reached = self._measure_rigid_contacts(self._predicted_state(state, pool.horizon()), dt=dt, marks=False)
+            pool.size(max(demand, reached, pool.high_water))
             logger.debug(
                 "Measured %d rigid contacts in a state, %d forecast; the contact buffers hold %d rows",
                 demand,
@@ -4542,12 +4574,37 @@ class CollisionPipeline:
         """
         return self._contact_pool.drops()
 
-    def _measure_rigid_contacts(self, state: State, *, dt: float | None) -> int:
-        """Count the rigid contacts of ``state`` into scratch rows, recording them as demand, and return the count.
+    def _predicted_state(self, state: State, horizon: float) -> State:
+        """Return ``state`` with each floating body moved by its velocity and gravity over ``horizon`` seconds
+        (:func:`_predict_body_poses`): a copy that shares every array but the body poses, which are scratch."""
+        model = self.model
+        predicted = copy.copy(state)
+        if not model.body_count or state.body_q is None or model.gravity is None:
+            return predicted
+        scratch = getattr(self, "_predicted_q", None)
+        if scratch is None or scratch.shape != state.body_q.shape:
+            floating = _floating_bodies(model)[: model.body_count].astype(np.int32)
+            self._predicted_floating = wp.array(floating, dtype=wp.int32, device=self.device)
+            self._predicted_q = scratch = wp.empty_like(state.body_q)
+        wp.launch(
+            _predict_body_poses,
+            dim=model.body_count,
+            inputs=[state.body_q, state.body_qd, model.body_world, self._predicted_floating, model.gravity, horizon],
+            outputs=[scratch],
+            device=self.device,
+        )
+        predicted.body_q = scratch
+        return predicted
+
+    def _measure_rigid_contacts(self, state: State, *, dt: float | None, marks: bool = True) -> int:
+        """Count the rigid contacts of ``state`` into scratch rows, recording them as demand (with ``marks``), and
+        return the count.
 
         Writes no :class:`~newton.Contacts` of the caller and leaves the
         pipeline's state across passes as it was. The scratch rows grow (and
-        the pass reruns) only when the contacts do not fit them.
+        the pass reruns) only when the contacts do not fit them. Without
+        ``marks`` the count records no pass (a predicted state's,
+        :meth:`ContactPool.record_demand`).
         """
         scratch = Contacts(
             0,
@@ -4556,7 +4613,7 @@ class CollisionPipeline:
             per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
             rigid_contact_pool=self._contact_pool,
         )
-        self._detect_rigid_contacts(state, scratch, dt=0.0 if dt is None else dt)
+        self._detect_rigid_contacts(state, scratch, dt=0.0 if dt is None else dt, marks=marks)
         wp.copy(self.narrow_phase._buffer_capacity_status, self._capacity_status_before_pass)
         return int(scratch.rigid_contact_count.numpy()[0])
 
@@ -5164,7 +5221,7 @@ class CollisionPipeline:
         rows = contacts._rigid_contact_rows
         return rows if rows < self._contact_sorter.sorted_keys_view.shape[0] else -1
 
-    def _detect_rigid_contacts(self, state: State, contacts: Contacts, *, dt: float | None) -> None:
+    def _detect_rigid_contacts(self, state: State, contacts: Contacts, *, dt: float | None, marks: bool = True) -> None:
         """Write and count the rigid contacts of ``state`` in ``contacts``; outside capture, grow until they fit.
 
         Every rigid writer counts its contacts, also those past the rows, and
@@ -5211,6 +5268,7 @@ class CollisionPipeline:
                 beat=in_graph,
                 extent=self._contact_sorter.extent if sorts else None,
                 extent_limit=self._sort_limit(contacts) if sorts else -1,
+                marks=marks,
             )
             if not (grows and pool.fit()):
                 break

@@ -42,6 +42,7 @@ from newton._src.geometry.terrain_contacts import TERRAIN_PARTNER_BOX, TERRAIN_P
 from newton._src.geometry.types import GeoType
 from newton._src.sim.collide import (
     _estimate_rigid_contact_max,
+    _floating_bodies,
     _forecast_terrain,
     _shape_forecast_words,
 )
@@ -464,6 +465,43 @@ class TestContactPoolPolicy(unittest.TestCase):
             "fields.withdraw(protected_count_host)",
             logs.output[0],
         )
+
+    def test_prediction_moves_each_floating_body_by_its_velocity_and_gravity(self):
+        """Move a floating body by ``v h + g h^2 / 2`` over the horizon; a link that a fixed-base articulation holds
+        stays, and so does every orientation."""
+        turn = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        free = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), turn))
+        builder.add_shape_box(free, hx=0.1, hy=0.1, hz=0.1)
+        link = builder.add_link(xform=wp.transform((2.0, 0.0, 1.0), turn))
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(
+            parent=-1,
+            child=link,
+            axis=(0.0, 1.0, 0.0),
+            parent_xform=wp.transform((2.0, 0.0, 1.0), turn),
+            child_xform=wp.transform_identity(),
+        )
+        builder.add_articulation([joint])
+        model = builder.finalize(device="cpu")
+        self.assertEqual(_floating_bodies(model).tolist(), [True, False])
+        state = model.state()
+        velocity = np.array((1.0, -2.0, 0.5), dtype=np.float32)
+        body_qd = state.body_qd.numpy()
+        body_qd[:] = (*velocity, 0.3, 0.2, 0.1)
+        state.body_qd.assign(body_qd)
+        before = state.body_q.numpy()
+        horizon = 0.25
+        predicted = newton.CollisionPipeline(model)._predicted_state(state, horizon)
+        after = predicted.body_q.numpy()
+        gravity = model.gravity.numpy()[0]
+        np.testing.assert_allclose(
+            after[free, :3], before[free, :3] + velocity * horizon + 0.5 * horizon * horizon * gravity, rtol=1.0e-6
+        )
+        np.testing.assert_array_equal(after[link], before[link])
+        np.testing.assert_array_equal(after[:, 3:], before[:, 3:])
+        np.testing.assert_array_equal(state.body_q.numpy(), before, "the state itself stays")
+        self.assertIs(predicted.body_qd, state.body_qd)
 
 
 def test_default_pipeline_holds_a_fixed_buffer(test, device):
@@ -1049,6 +1087,74 @@ def test_forecast_holds_a_landing_from_the_floor(test, device):
     test.assertEqual(pool.high_water, demand)
     test.assertFalse(pipeline.narrow_phase.buffer_capacity_status()["contacts"])
     solver.check_constraint_capacity()
+
+
+def _build_boxes_over_terrain(device, worlds, hover):
+    """Build ``worlds`` worlds of a heightfield with one box resting on it and three held ``hover`` [m] over it.
+
+    Each box sits flat in the middle of its own forecast tile, and a spike at the tile's outer corner lifts the tile's
+    top over the boxes: their terrain pairs meet now in the forecast's sense, while only the resting box touches.
+    """
+    heights = np.zeros((17, 17), dtype=np.float32)
+    heights[::16, ::16] = 1.0
+    field = newton.Heightfield(data=heights, nrow=17, ncol=17, hx=1.0, hy=1.0, min_z=0.0, max_z=0.5)
+    template = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    template.rigid_gap = 0.01
+    template.add_shape_heightfield(heightfield=field)
+    for k, (x, y) in enumerate(((-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5))):
+        body = template.add_body(xform=wp.transform((x, y, 0.1 + (hover if k else 0.0)), wp.quat_identity()))
+        template.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.01
+    builder.replicate(template, worlds, spacing=(3.0, 3.0, 0.0))
+    return builder.finalize(device=device)
+
+
+def test_rows_hold_a_landing_the_forecast_cannot_see(test, device):
+    """Capture with three boxes a world held just over terrain whose tiles' tops their boxes already reach, beside
+    one resting box, and publish only the rows the pool sizes (no slack of whole pages): nothing drops.
+
+    The forecast's share is measured where the hovering boxes' pairs meet without touching, so it holds about the
+    resting boxes' contacts, and the boxes land within the first replays, before a service can grow the rows. The
+    rows hold the landing only when they are sized for the state those replays reach.
+    """
+    worlds = 1024
+    with mock.patch.object(contact_pool.ContactRows, "covered_rows", lambda self: self.rows):
+        model = _build_boxes_over_terrain(device, worlds, hover=0.04)
+        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=4)
+        pipeline = newton.CollisionPipeline(model, growable_contacts=True)
+        contacts = pipeline.contacts()
+        pool = pipeline._contact_pool
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        if not pool.bindable:
+            test.skipTest("only CUDA virtual memory follows growth in a graph")
+        dt = 1.0 / 240.0
+
+        def simulate():
+            for _ in range(4):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, dt)
+                for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                    wp.copy(getattr(state_0, name), getattr(state_1, name))
+
+        simulate()  # load the modules outside capture
+        wp.synchronize_device(device)
+        with wp.ScopedCapture(device=device) as capture:
+            simulate()
+        pipeline.service_capacity(state_0, dt=dt)
+        resting = pool.high_water
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for _ in range(12):
+                wp.capture_launch(capture.graph)
+                if pipeline.service_capacity():
+                    with wp.ScopedCapture(device=device) as capture:
+                        simulate()
+        wp.synchronize_device(device)
+        landed = pool.high_water
+        test.assertGreater(landed, contact_pool.HEADROOM * resting, "the boxes landed past the resting rows' headroom")
+        test.assertEqual(pool.drops().contacts, 0, f"{landed} contacts landed, {resting} measured resting")
+        test.assertFalse(pipeline.narrow_phase.buffer_capacity_status()["contacts"])
 
 
 # NIST's landing, 4,096 worlds, seed 1 (GPU GB300, Newton 52911e7d4, a forecast every pass over a 6-pass horizon): per
@@ -2052,6 +2158,7 @@ for name, function in (
     ("test_debug_clear_follows_growth", test_debug_clear_follows_growth),
     ("test_capture_after_measuring_holds_every_contact", test_capture_after_measuring_holds_every_contact),
     ("test_a_replay_past_its_rows_latches_its_worlds", test_a_replay_past_its_rows_latches_its_worlds),
+    ("test_rows_hold_a_landing_the_forecast_cannot_see", test_rows_hold_a_landing_the_forecast_cannot_see),
 ):
     add_function_test(TestContactPool, name, function, devices=cuda_devices, check_output=False)
     add_function_test(
