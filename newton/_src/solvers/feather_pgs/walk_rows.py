@@ -464,7 +464,7 @@ def walked_rows_kernel(
     ``refreshed``: every walked tree's factor took the step's geometry before the writer (the factor refreshes at every
     step, :attr:`.tree_factor.TreeFactor.refreshes_every_step`), so the rows' walk reads only the factor
     (:func:`.factor.walk.walk_prelude`)."""
-    write_row_record, write_world_records = record_writers(split)
+    write_row_record, write_world_records, ring_words = record_writers(split)
     has_blocks = blocks > 0
     if has_blocks:
         close = close_world(blocks, entries, mimic_blocks, WRITERS["packed_blocks"].block, closure)
@@ -546,7 +546,7 @@ def walked_rows_kernel(
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
                     if wp.static(not has_blocks):
-                        write_row_record(records, rows, incident, line, slot)
+                        write_row_record(records, rows, incident, line, slot, wp.vec2i(0, 0))
             return
         # The sink, by the reading tier (emits): STORE walks the row here; EMIT leaves its law to the tier's prologue
         # (emit_rows), and writes here a contact row's kind, which the patch link and the warm start read before it.
@@ -558,16 +558,25 @@ def walked_rows_kernel(
                         index = source & ((1 << UNIT_SHIFT) - 1)
                         contact_row_kind(data, law, ContactFrame(), index // 4, index - 4 * (index // 4), False)
                 return
+        # A split line's contact rows keep their records' patch ring words from the pass's first step that wrote them
+        # (.placement.CONTACT_PASS): this step writes the world's.
+        if wp.static(split and not has_blocks):
+            if part != WRITE_TOPOLOGY and lane == 0:
+                records.writes[1, world] = 1
         for slot in range(first + lane, end, lanes):
             source = support.units[line, slot]
             unit = read_unit(rows, data, law, seeds, line, slot, source)
             if unit.rows > 0:
+                ring = wp.vec2i(0, 0)
+                if wp.static(split and not has_blocks):
+                    if part != WRITE_TOPOLOGY:
+                        ring = ring_words(records, world, line, slot)
                 walk(sink, unit)
                 incident = sink.row_incident[line, slot]
                 row_bias(rows, bias, line, slot, incident)
                 # A row no closure follows is final here: its lane stores its record.
                 if wp.static(not has_blocks):
-                    write_row_record(records, rows, incident, line, slot)
+                    write_row_record(records, rows, incident, line, slot, ring)
         if wp.static(has_blocks):
             # The closure reads every row of the world: the launch that writes the last of them closes.
             if part != WRITE_TOPOLOGY:
@@ -1906,7 +1915,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
             walk_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
             incident = sink.row_incident[line, slot + row]
             row_bias(rows, bias, line, slot + row, incident)
-            write_row_record(records, rows, incident, line, slot + row)
+            write_row_record(records, rows, incident, line, slot + row, wp.vec2i(0, 0))
 
     name = "free_body_contact_rows" + ("_split" if split else "")
     free_body_contact_rows.__name__ = free_body_contact_rows.__qualname__ = name

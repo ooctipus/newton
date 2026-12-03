@@ -33,7 +33,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs import row_metadata, row_slots, sweep_routes
+from newton._src.solvers.feather_pgs import row_metadata, row_slots, sweep, sweep_routes
 from newton._src.solvers.feather_pgs.row_metadata import record_views, record_words, split_word
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -699,17 +699,40 @@ def test_pile_of_figures_past_its_rows_grows_and_repeats(test, device):
     np.testing.assert_array_equal(velocities, velocities_sized)
 
 
-def _ring_heads(solver) -> int:
-    """The patch rings the last step's records named (their size in a split record's first free word,
-    :meth:`.sweep.WorldRows.ring_word`), at the pile's line."""
+def _ring_words_of(solver) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The pile line's dense records (split, ``[rows, words]``), its packed rows ``Z`` (``[rows, support]``) and the
+    first normals of the patch rings the records name (:meth:`.sweep.WorldRows.ring_word`), found as the sweep finds
+    them: a ring's size on its first normal, its later rows' words its couplings."""
     placement = solver.placement
+    line = int(placement.dense_first.numpy()[0])
     dense = record_views(
         placement.row_record.numpy(), placement.body_base.numpy() * placement.dense_record_words, split=True
-    )[0]
-    rows = int(placement.constraint_count.numpy()[0])
-    return int(
-        (dense[int(placement.dense_first.numpy()[0])][:rows, split_word(record_words(False, True), 2)] > 0).sum()
-    )
+    )[0][line]
+    rows, ring = int(placement.constraint_count.numpy()[0]), split_word(record_words(False, True), 2)
+    heads, row = [], 0
+    while row < rows:
+        size = int(dense[row, ring])
+        if 0 < size <= sweep.RING_NORMALS:
+            heads.append(row)
+            row += size
+        else:
+            row += 1
+    return dense, placement.packed_Z.numpy()[line], np.array(heads)
+
+
+def _fused_dot(a: np.ndarray, b: np.ndarray) -> np.float32:
+    """``sum_e a_e b_e`` in entry order as the device forms it: a float32 fused multiply-add an entry (each product
+    exact, one rounding a step; the entries a row does not hold are zero and add nothing)."""
+    total = np.float32(0.0)
+    for x, y in zip(a, b, strict=True):
+        if x != 0.0 and y != 0.0:
+            total = np.float32(np.longdouble(x) * np.longdouble(y) + np.longdouble(total))
+    return total
+
+
+def _ring_heads(solver) -> int:
+    """The patch rings the last step's records named, at the pile's line (:func:`_ring_words_of`)."""
+    return _ring_words_of(solver)[2].size
 
 
 def test_pile_of_figures_steps_alike_on_split_records(test, device):
@@ -784,6 +807,41 @@ def _ring_launches(solver, steps: int, model):
             solver.step(state_in, state_out, control, contacts, _DT)
         state_in, state_out = state_out, state_in
     return runs
+
+
+def test_pile_of_figures_forms_patch_rings_once_a_pass(test, device):
+    """On split records (here forced on the pile) the records stage writes each patch ring's size on its first normal
+    and its normals' couplings ``Z_a . Z_b`` in its rows' free record words (:func:`.sweep.ring_words`): at a collision
+    pass's first step they are the sums over the rows' entries in entry order, bit for bit; the pass's later steps,
+    whose rows keep their slots and rings, keep them as that step formed them, while the rows move."""
+    ring = split_word(record_words(False, True), 2)
+    with mock.patch.object(row_metadata, "_RECORD_MAX_DOFS", -1):
+        model, solver = _figure_pile(device)
+        test.assertTrue(solver.placement.split_records)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        passes = []
+        for step in range(94):
+            if step < 91:
+                pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, _DT)
+            state_in, state_out = state_out, state_in
+            if step >= 90:
+                passes.append(_ring_words_of(solver))
+    dense, z, heads = passes[0]
+    test.assertGreater(heads.size, 0, "the landing pile's patches form rings")
+    for first in heads:
+        k = int(dense[first, ring])
+        for a in range(1, k):
+            for b in range(a):
+                slot = a * (a - 1) // 2 + b + 1
+                word = dense[first + slot // 2, ring + slot % 2 : ring + slot % 2 + 1].view(np.float32)[0]
+                test.assertEqual(word.tobytes(), _fused_dot(z[first + a], z[first + b]).tobytes(), (first, a, b))
+    for later, z_later, heads_later in passes[1:]:
+        np.testing.assert_array_equal(heads_later, heads)
+        np.testing.assert_array_equal(later[:, ring:], dense[:, ring:])
+        test.assertFalse(np.array_equal(z_later, z), "the pass's rows move")
 
 
 def test_pile_of_figures_visits_a_patch_ring_at_once(test, device):
@@ -917,6 +975,7 @@ for _fn in (
     test_pile_of_figures_past_its_rows_grows_and_repeats,
     test_pile_of_figures_steps_alike_on_split_records,
     test_pile_of_figures_visits_a_patch_ring_at_once,
+    test_pile_of_figures_forms_patch_rings_once_a_pass,
 ):
     add_function_test(
         TestFeatherPGSLooseBodies,

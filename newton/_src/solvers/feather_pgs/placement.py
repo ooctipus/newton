@@ -113,11 +113,15 @@ CONTACT_PASS = FieldGroup(
     Field("contact_rows_kept", wp.int32, (ROW_CLASSES, "world"), owner="placement"),
     Field("world_held", wp.int32, ("world",), owner="placement"),
     Field("pass_words", wp.int32, (1,), owner="placement"),
+    Field("world_writes", wp.int32, (2, "world"), owner="placement"),
 )
 """The contact set's work once a collision pass (:func:`_bound_topology`): each world's contact rows by class that its
 last reservation added (``contact_rows_kept``; -1 in the dense class where it rejected a row), whether the step keeps
-the world's contact rows (``world_held``), and whether the step's contact frame is the last step's (``pass_words[0]``:
-no collision pass since)."""
+the world's contact rows (``world_held``), whether the step's contact frame is the last step's (``pass_words[0]``:
+no collision pass since), and whether the one writer wrote the world's rows at an earlier step of the pass whose rows
+and patch regions the step holds (``world_writes[0]``) and at this step (``world_writes[1]``, the writer's): a pass's
+words of a world's records are fixed from the first step that writes them (the writer skips a world none of whose rows
+can act), which the writer keeps from then (:func:`.response_builds_rows.record_writers`)."""
 
 ROW_WATERMARKS = FieldGroup(
     *(
@@ -231,7 +235,7 @@ def _accumulate_row_capacity_telemetry(
 def _bound_topology(
     slot_counter: wp.array2d[int],
     cleared: int,
-    kept_frame: wp.array[int],
+    frame: wp.array[int],
     home: wp.array[int],
     # outputs
     topology_rows: wp.array[int],
@@ -239,6 +243,7 @@ def _bound_topology(
     contact_rows_kept: wp.array2d[int],
     world_held: wp.array[int],
     pass_words: wp.array[int],
+    world_writes: wp.array2d[int],
     world_run: wp.array[wp.vec2i],
     arena_cursor: wp.array[int],
     body_base: wp.array[int],
@@ -251,10 +256,11 @@ def _bound_topology(
     contiguous row range. The raw counter is stored; consumers clamp against the per-world constraint count.
 
     The contact set changes only at a collision pass, so its admission, the rows' reservation and their units are a
-    pass's (:data:`CONTACT_PASS`): where the frame is the last step's (``kept_frame``, the word this step's patch build
+    pass's (:data:`CONTACT_PASS`): where the frame is the last step's (``frame[0]``, the word this step's patch build
     published, :func:`.friction_patches.frame_kept`), a world whose topology rows end where they ended last step and
     whose last reservation fit keeps its contacts' slots, and its counters advance by the rows that reservation added.
-    Any other world reserves (``reserve_world_rows``).
+    Any other world reserves (``reserve_world_rows``). Where the world keeps its slots and the patch build held its
+    regions (``frame[1]``), its writes at earlier steps of the pass take in the last step's; elsewhere none is held.
 
     One linear launch of ``worlds * max(cleared, 1)`` threads: thread ``t`` below the worlds decides world ``t`` (whole
     warps of worlds), and every thread clears row ``t % cleared`` of world ``t // cleared``'s home line. On a new frame
@@ -265,12 +271,16 @@ def _bound_topology(
     worlds = topology_rows.shape[0]
     if t < worlds:
         world = t
-        kept = kept_frame[0]
+        kept = frame[0]
         dense = slot_counter[0, world]
         held = int(0)
+        regions = int(0)
         if kept != 0 and topology_rows[world] == dense and contact_rows_kept[0, world] >= 0:
             held = 1
+            regions = frame[1]
         world_held[world] = held
+        world_writes[0, world] = (world_writes[0, world] | world_writes[1, world]) * regions
+        world_writes[1, world] = 0
         topology_rows[world] = dense
         # The one writer's topology part, beside the contact pass, writes the topology rows' records at the home line,
         # whose body base must not fall inside them, whichever of this or the reservation's base it reads.
@@ -1559,26 +1569,27 @@ class Placement:
         """The one writer's unit sources (:mod:`.walk_rows`): an int per row, by world line and row."""
         self.unit_source = self.line_array("unit_source", wp.int32, rows=self.dense_max_constraints, fill=0)
 
-    def bound_topology(self, kept_frame) -> None:
+    def bound_topology(self, frame) -> None:
         """Snapshot where each world's topology rows end (:meth:`.rows.RowLaws.bound_topology`) and, where the packed
         rows hold the response (:attr:`clears_diagonals`), zero the dense rows' diagonals for the one writer's
         ``|Z|^2 + cfm``, in one launch (:func:`_bound_topology`). The sparse diagonal's and native sparse factors'
         writers store theirs with its CFM. The free bodies' rows, from ``body_base``, keep theirs: their writers stored
         them in the row pass (:mod:`.walk_rows`). No producer between the topology rows and the one writer reads or
         writes the dense rows' diagonals. The same launch decides which worlds keep their contacts' rows this step
-        (``kept_frame``: the word whether the step's contact frame is the last step's,
-        :meth:`.friction_patches.FrictionPatches.kept_frame`)."""
+        (``frame``: the words whether the step's contact frame is the last step's and whether its patch build held the
+        frame's regions, :meth:`.friction_patches.FrictionPatches.frame_words`)."""
         cleared = min(int(self.dense_max_constraints), int(self.line_rows)) if self.clears_diagonals else 0
         wp.launch(
             _bound_topology,
             dim=self.forest.world_count * max(cleared, 1),
-            inputs=[self.row_slot_counter, cleared, kept_frame, self.home_first],
+            inputs=[self.row_slot_counter, cleared, frame, self.home_first],
             outputs=[
                 self.topology_rows,
                 self.diag,
                 self.contact_rows_kept,
                 self.world_held,
                 self.pass_words,
+                self.world_writes,
                 self.world_run,
                 self.arena_cursor,
                 self.body_base,

@@ -128,6 +128,7 @@ def pack_row_record(
     mu: str = "mu",
     key: str = "key",
     root: str = "root",
+    ring: tuple[str, str] = ("0", "0"),
     indent: str = "    ",
 ) -> str:
     """Store a row's record of ``words`` words (:func:`record_words`) at the ``int`` pointer ``record``: its header, its
@@ -139,8 +140,10 @@ def pack_row_record(
     ``words`` a class's count or, a native expression, the row's.
 
     A ``split`` record (:func:`split_records`, the line's) holds ``dof_a`` whole in the header's first word and no
-    parent in its kind word, then a last quad of ``dof_b`` and ``parent`` (:func:`split_word`) and two words written
-    zero, which a grouped world's records stage fills with its patch rings' words (:meth:`.sweep.WorldRows.ring_word`)."""
+    parent in its kind word, then a last quad of ``dof_b`` and ``parent`` (:func:`split_word`) and the two words
+    ``ring``, which a grouped world's records stage fills with its patch rings' words (:meth:`.sweep.WorldRows.ring_word`):
+    zero, or the words the record holds, kept for its collision pass. The quad is stored whole: a partial store leaves
+    partial 32-byte sectors, which the L2 merges with memory."""
     if words not in (HEADER_WORDS, RECORD_WORDS) and not isinstance(words, str) and not split:
         raise ValueError(f"a record holds {HEADER_WORDS} or {RECORD_WORDS} words, not {words}")
     firsts, kind_parent = (dof_a, "-1") if split else (f"({dof_a} << 16) | ({dof_b} & 0xFFFF)", parent)
@@ -159,7 +162,7 @@ def pack_row_record(
     elif words - extra != HEADER_WORDS:
         text += f"\n{indent}" + tail
     if split:
-        text += f"\n{indent}*reinterpret_cast<int4*>({record} + ({words}) - {SPLIT_WORDS}) = make_int4({dof_b}, {parent}, 0, 0);"
+        text += f"\n{indent}*reinterpret_cast<int4*>({record} + ({words}) - {SPLIT_WORDS}) = make_int4({dof_b}, {parent}, {ring[0]}, {ring[1]});"
     return text
 
 

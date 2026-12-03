@@ -684,12 +684,12 @@ class RowLaws:
         (``topology_rows``), where the row pass holds the dense rows' order, and decide which worlds keep their
         contacts' rows (the contact set is a collision pass's); the placement clears the dense rows' diagonals in the
         same launch (:meth:`.placement.Placement.bound_topology`). Whether the contact set is the last step's is the
-        word the patch build published (:meth:`build_patches`, before this); no frame is kept where it did not
-        run."""
+        word the patch build published (:meth:`build_patches`, before this), with whether it held the frame's regions;
+        no frame is kept where it did not run."""
         placement = solver.placement
         holds = _holds_contact_rows(contacts)
         placement.bound_topology(
-            self.friction_patches.kept_frame() if holds else placement.arrays.placeholder(wp.int32)
+            self.friction_patches.frame_words() if holds else placement.arrays.placeholder(wp.int32)
         )
 
     def write_contacts(

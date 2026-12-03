@@ -2602,8 +2602,11 @@ def ring_words(rows: WorldRows, op) -> str:
     ``normal``, ``tangent`` and ``spun``, :func:`friction_record_stage`): where the ring's normals sit right before its
     first tangent, the anchor (the contact's normal) last, each normal's parent the next and the anchor's the first, of
     one support, at most :data:`RING_NORMALS` of them, and it is no contact unit (one normal without a spin row), its
-    size on its first normal, and the lane's ring for :func:`ring_couplings` (``ring_here``). The writer zeroes the
-    words each step (:func:`.row_metadata.pack_row_record`), so no ring's words outlive its rows. Its visit:
+    size on its first normal, and the lane's ring for :func:`ring_couplings` (``ring_here``), once a collision pass:
+    the writer zeroes the words at the pass's first step that writes the world's rows and keeps them at its later
+    steps (:func:`.response_builds_rows.record_writers`), whose rows keep their slots and their rings, so a ring whose
+    first normal holds its size holds its pass's words. The couplings only correct later normals' terms inside one
+    visit, which starts from fresh terms: the iteration's fixed point is the fresh couplings'. Its visit:
     :func:`ring_visit`."""
     same = " && ".join(f"{a} == {b}" for a, b in zip(op.key("row"), op.key("normal"), strict=True))
     lines = [
@@ -2612,6 +2615,8 @@ def ring_words(rows: WorldRows, op) -> str:
         "    const bool ring_lone = ring_next < 0 || ring_next == normal;",
         "    const int ring_first = ring_lone ? normal : ring_next, ring_k = normal - ring_first + 1;",
         f"    bool ring = ring_lone ? spun >= 0 : ring_first < normal && ring_k <= {RING_NORMALS};",
+        # A ring whose first normal holds its size holds its words from its collision pass's first step that wrote it.
+        f"    if (ring && {rows.ring_word('ring_first', '0')} == ring_k) ring = false;",
         f"    for (int row = ring_first; ring && row < normal; ++row) ring = {rows.parent('row')} == row + 1 && {same};",
         "    if (ring) {",
         f"        {rows.ring_word('ring_first', '0')} = ring_k;",

@@ -2168,6 +2168,11 @@ class _FrictionPatchState:
         """Whether the last build kept the frame of the build before it (one word on the device, :func:`_prepare`)."""
         return self.extent[_KEPT_EXTENT : _KEPT_EXTENT + 1]
 
+    def frame_words(self) -> wp.array:
+        """Whether the last build kept the frame of the build before it and whether it held the frame's regions (two
+        words on the device, :func:`_prepare`)."""
+        return self.extent[_KEPT_EXTENT : _HELD_EXTENT + 1]
+
     def forget_frame(self):
         """Make the next build write its keys and make its regions, as it does for a new contact frame: the record
         names no frame."""
