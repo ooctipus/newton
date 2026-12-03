@@ -3,10 +3,11 @@
 
 """The row-activation gates: which rows a step builds, read from the step's data.
 
-A joint-limit row exists where its coordinate is within joint_limit_activation_gap of a finite bound; a row that may act
-at the predictor marks its world's acts word. The rows the general route's warp builds are checked against the row law on both devices.
+A joint-limit row exists where its coordinate is within joint_limit_activation_gap of a bound that limits (inside
+Newton's range: +/-MAXVAL is no limit); a row that may act at the predictor marks its world's acts word. The rows the general route's warp builds are checked against the row law on both devices.
 """
 
+import dataclasses
 import unittest
 
 import numpy as np
@@ -15,7 +16,8 @@ import warp as wp
 import newton
 from newton._src.core.types import MAXVAL
 from newton._src.sim.enums import JointType
-from newton._src.solvers.feather_pgs.row_laws import ROW_JOINT_LIMIT
+from newton._src.solvers.feather_pgs.row_laws import ROW_JOINT_LIMIT, TOPOLOGY_KINDS
+from newton._src.solvers.feather_pgs.sweep_routes import GeneralSweep
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_law_harness import PREFIX_RECORDS, prefix_warp_rows
 
@@ -44,12 +46,12 @@ def _built_rows(q: float, *, gap: float, lower: float = -1.0, upper: float = 1.0
 
 def _limit_law(q: np.ndarray, lower: np.ndarray, upper: np.ndarray, gap: float) -> list:
     """The joint-limit rows' phi the row law gives (:func:`.row_laws.joint_limit_side`), in row order: each coordinate's
-    lower side (``q - lower``), then its upper side (``upper - q``), where its bound is finite and ``q`` within ``gap``."""
+    lower side (``q - lower``), then its upper side (``upper - q``), where its bound limits and ``q`` lies within ``gap``."""
     phi = []
     for value, low, high in zip(q.astype(np.float32), lower.astype(np.float32), upper.astype(np.float32), strict=True):
-        if np.isfinite(low) and value <= low + np.float32(gap):
+        if abs(low) < MAXVAL and value <= low + np.float32(gap):
             phi.append(value - low)
-        if np.isfinite(high) and value >= high - np.float32(gap):
+        if abs(high) < MAXVAL and value >= high - np.float32(gap):
             phi.append(high - value)
     return phi
 
@@ -161,6 +163,11 @@ class TestFeatherPGSJointLimitActivationGap(unittest.TestCase):
     def test_finite_gap_does_not_activate_unlimited_sentinel_limits(self):
         self.assertEqual(_built_rows(0.0, gap=0.2, lower=-MAXVAL, upper=MAXVAL), ([], []))
 
+    def test_infinite_gap_does_not_activate_unlimited_sentinel_limits(self):
+        self.assertEqual(_built_rows(0.0, gap=float("inf"), lower=-MAXVAL, upper=MAXVAL), ([], []))
+        jacobian, _ = _built_rows(0.0, gap=float("inf"), lower=-MAXVAL, upper=1.0)
+        self.assertEqual(jacobian, [-1.0])
+
     def test_infinite_gap_preserves_historical_always_allocate_behavior(self):
         jacobian, phi = _built_rows(0.0, gap=float("inf"))
 
@@ -198,6 +205,80 @@ class TestFeatherPGSJointLimitWarp(unittest.TestCase):
                 np.testing.assert_array_equal(rows["acts"], acting)
                 for name in ("count", "J", *PREFIX_RECORDS):
                     np.testing.assert_array_equal(rows[name], plain[name], err_msg=name)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Newton's "no limit"
+#
+# An axis whose bound is +/-MAXVAL (newton.MAXVAL, the builder's default and JointDofConfig.create_unlimited) holds no
+# limit row: the solver counts none, a grouped sweep compiles no visit of a kind no world holds, and a change that
+# gives such an axis a limit asks for a new solver.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _figures(limited: bool):
+    """Two figures on the CPU, each a box on a free joint and three children on D6 joints of two angular axes built
+    ``create_unlimited``; ``limited``: each child's first axis limited to [-0.5, 0.5]."""
+    builder = newton.ModelBuilder()
+    for figure in range(2):
+        root = builder.add_link(xform=wp.transform(wp.vec3(2.0 * figure, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_box(root, hx=0.2, hy=0.1, hz=0.3)
+        joints = [builder.add_joint_free(root)]
+        for child in range(3):
+            axes = [
+                newton.ModelBuilder.JointDofConfig.create_unlimited(axis) for axis in (newton.Axis.X, newton.Axis.Y)
+            ]
+            if limited:
+                axes[0] = newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, limit_lower=-0.5, limit_upper=0.5)
+            link = builder.add_link(
+                xform=wp.transform(wp.vec3(2.0 * figure + 0.3 * child, 0.0, 0.5), wp.quat_identity())
+            )
+            builder.add_shape_box(link, hx=0.05, hy=0.05, hz=0.2)
+            joints.append(
+                builder.add_joint_d6(
+                    parent=root,
+                    child=link,
+                    angular_axes=axes,
+                    parent_xform=wp.transform(wp.vec3(0.3 * child, 0.0, -0.3), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()),
+                )
+            )
+        builder.add_articulation(joints)
+    model = builder.finalize(device="cpu")
+    return model, SolverFeatherPGS(model, enable_joint_limits=True)
+
+
+class TestFeatherPGSNoLimit(unittest.TestCase):
+    def test_unlimited_axes_hold_no_limit_rows(self):
+        """D6 axes built ``create_unlimited`` hold no limit row; one limited axis a child holds its two sides'."""
+        _, solver = _figures(limited=False)
+        placement = solver.placement
+        self.assertEqual((placement.topology_bound, placement.dense_internal_max_rows), (0, 0))
+        self.assertEqual(placement.topology_kinds, ())
+        _, solver = _figures(limited=True)
+        placement = solver.placement
+        self.assertEqual((placement.topology_bound, placement.dense_internal_max_rows), (12, 12))
+        self.assertEqual(placement.topology_kinds, (ROW_JOINT_LIMIT,))
+
+    def test_a_grouped_head_run_visits_the_kinds_a_world_holds(self):
+        """A grouped sweep's head run (the topology rows before its groups) visits the kinds its worlds hold
+        (:attr:`.sweep_routes.GeneralSweep.topology`), and is not compiled where they hold none."""
+        grouped = GeneralSweep(64, 32, 12, "120", grouped=True, free_rows=False)
+        visits = {}
+        for kinds in ((), (ROW_JOINT_LIMIT,), TOPOLOGY_KINDS):
+            text, _ = dataclasses.replace(grouped, topology=kinds).source()
+            visits[kinds] = [text.count(f"row_kind == {kind}") for kind in TOPOLOGY_KINDS]
+        self.assertEqual(visits, {(): [0, 0, 0], (ROW_JOINT_LIMIT,): [1, 0, 0], TOPOLOGY_KINDS: [1, 1, 1]})
+
+    def test_a_limit_on_an_unlimited_axis_asks_for_a_new_solver(self):
+        """A notification that gives an axis built without a limit one raises; one that leaves the limits does not."""
+        model, solver = _figures(limited=False)
+        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+        lower = model.joint_limit_lower.numpy()
+        lower[model.joint_qd_start.numpy()[1]] = -0.5
+        model.joint_limit_lower.assign(lower)
+        with self.assertRaisesRegex(RuntimeError, "reconstruct the solver"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
 
 
 if __name__ == "__main__":

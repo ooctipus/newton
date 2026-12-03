@@ -35,7 +35,7 @@ from .factor.walk import walk_tables
 from .field_group import Field, FieldGroup, SolverArrays, fields_of
 from .forest_plan import RowLaw
 from .route_table import first_failed
-from .row_laws import LINK_ROWS
+from .row_laws import LINK_ROWS, NO_LIMIT, ROW_JOINT_LIMIT, ROW_LINK, ROW_MIMIC, TOPOLOGY_KINDS
 from .row_metadata import RECORD_WORDS, SPLIT_WORDS, record_layout, record_words, split_records
 from .row_records import DENSE_ROWS, ROW_RECORDS, RowSupport
 from .row_slots import ROW_SLOT_UNBOUNDED, RowGroups, RowOrder, reserve_group, row_groups, turn_words
@@ -603,8 +603,17 @@ class Placement:
         # The row store's line: the dense class's rows, then (with free rigid bodies) the free bodies' from the line's
         # body base (lay_out_lines), at most the capacities' line.
         self.row_pitch = spec.capacities.row_pitch
-        # The most topology rows (mimics, links, joint limits) a world can hold in one step: the model's exact bound.
+        # The most topology rows (mimics, links, joint limits) a world can hold in one step: the model's exact bound;
+        # and the kinds a world can hold, the only ones the sweeps visit before a world's contacts.
         self.topology_bound = self.internal_rows_per_world(model, at_once=True)
+        self.topology_kinds = tuple(k for k in TOPOLOGY_KINDS if self.internal_rows_per_world(model, kinds=(k,)))
+        # The axis sides that hold no limit row, their dofs (lower, upper), which no model change may give one
+        # (check_limits).
+        self.unlimited_sides = ()
+        if (axes := self.limit_axes(model)) is not None:
+            dof = axes[1]
+            bounds = (model.joint_limit_lower, model.joint_limit_upper)
+            self.unlimited_sides = tuple(dof[~(np.abs(bound.numpy()[dof]) < NO_LIMIT)] for bound in bounds)
         self.lay_out_lines(self.row_pitch, 0)
         self.lay_out_live_lines(model)
         # All inactive weight arguments alias this one element. Their producer kernels skip stores and their consumer
@@ -624,50 +633,21 @@ class Placement:
     # Construction
     # ---------------------------------------------------------------------------------------------------------------
 
-    def internal_rows_per_world(self, model, at_once: bool = False) -> int:
-        """The most mimic, link and limit rows any world can hold, from the topology; ``at_once``: the most it can hold
-        in one step, where a coordinate's two position limits are one row unless both sides lie within the activation
-        gap at once (``upper - lower <= 2 gap``, :func:`.row_laws.joint_limit_side`)."""
+    def limit_axes(self, model) -> tuple[np.ndarray, np.ndarray] | None:
+        """The axes whose position limits take rows, ``(articulation, dof)``: every axis of every dense joint in each
+        articulation's joint range whose limits the diagonal does not fuse; ``None`` where no limit takes a row."""
         if not model.articulation_count or not model.joint_count or self.forest.art_to_world is None:
-            return 0
-
-        has_position_limit_rows = self.options.enable_joint_limits and model.joint_dof_count > 0
-        has_mimic_rows = self.laws.mimic_count > 0
-        if not (has_position_limit_rows or has_mimic_rows or self.laws.link_count):
-            return 0
-
-        art_to_world = self.forest.art_to_world.numpy().astype(np.int32, copy=False)
-        per_world = np.zeros(max(int(self.forest.world_count), 1), dtype=np.int64)
-
-        if has_mimic_rows and self.laws.mimic_world_np is not None:
-            valid_worlds = self.laws.mimic_world_np[self.laws.mimic_valid_np != 0]
-            in_range = valid_worlds[(valid_worlds >= 0) & (valid_worlds < per_world.shape[0])]
-            np.add.at(per_world, in_range, 1)
-        if self.laws.link_count:
-            np.add.at(per_world, self.laws.link_world_np[self.forest.cut.enabled != 0], LINK_ROWS)
-
+            return None
+        if not (self.options.enable_joint_limits and model.joint_dof_count > 0):
+            return None
+        if getattr(model, "joint_limit_lower", None) is None or getattr(model, "joint_limit_upper", None) is None:
+            return None
         articulation_start = model.articulation_start.numpy().astype(np.int32, copy=False)
         joint_type = model.joint_type.numpy().astype(np.int32, copy=False)
         joint_qd_start = model.joint_qd_start.numpy().astype(np.int32, copy=False)
         joint_dof_dim = model.joint_dof_dim.numpy().astype(np.int32, copy=False)
+        dense_joint_types = (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
 
-        joint_limit_lower_arr = getattr(model, "joint_limit_lower", None)
-        joint_limit_upper_arr = getattr(model, "joint_limit_upper", None)
-        if joint_limit_lower_arr is None or joint_limit_upper_arr is None:
-            has_position_limit_rows = False
-        if not has_position_limit_rows:
-            return int(np.max(per_world)) if per_world.size else 0
-
-        joint_limit_lower = joint_limit_lower_arr.numpy()
-        joint_limit_upper = joint_limit_upper_arr.numpy()
-
-        dense_joint_types = (
-            int(JointType.PRISMATIC),
-            int(JointType.REVOLUTE),
-            int(JointType.D6),
-        )
-
-        # Every axis of every dense joint in each articulation's joint range, by articulation.
         articulation_count = int(model.articulation_count)
         first_joint = articulation_start[:articulation_count]
         art, position = host_index.expand(np.maximum(articulation_start[1 : articulation_count + 1] - first_joint, 0))
@@ -677,21 +657,53 @@ class Placement:
         axis_joint, axis = host_index.expand(joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1])
         art = art[axis_joint]
         dof = joint_qd_start[joint][axis_joint] + axis
+        rows = ~np.isin(self.forest.response_dof_count[art], list(self.classes.fused_sizes))
+        return art[rows], dof[rows]
 
-        rows = np.zeros(dof.size, dtype=np.int64)
-        fuse_position_limits = np.isin(self.forest.response_dof_count[art], list(self.classes.fused_sizes))
-        lower, upper = joint_limit_lower[dof], joint_limit_upper[dof]
-        rows += ~fuse_position_limits & np.isfinite(lower)
-        rows += ~fuse_position_limits & np.isfinite(upper)
-        if at_once:
-            both = ~fuse_position_limits & np.isfinite(lower) & np.isfinite(upper)
-            gap = 2.0 * self.options.joint_limit_activation_gap
-            rows -= both & (np.where(both, upper - lower, 0.0) > gap)
-        world = art_to_world[art]
-        in_range = (world >= 0) & (world < per_world.size)
-        np.add.at(per_world, world[in_range], rows[in_range])
+    def internal_rows_per_world(self, model, at_once: bool = False, kinds: tuple[int, ...] = TOPOLOGY_KINDS) -> int:
+        """The most topology rows of ``kinds`` (limit, mimic and link rows) any world can hold, from the topology; a
+        side of an axis (:meth:`limit_axes`) holds a limit row where its bound limits (inside
+        :data:`.row_laws.NO_LIMIT`); ``at_once``: the most it can hold in one step, where a coordinate's two position
+        limits are one row unless both sides lie within the activation gap at once (``upper - lower <= 2 gap``,
+        :func:`.row_laws.joint_limit_side`)."""
+        if not model.articulation_count or not model.joint_count or self.forest.art_to_world is None:
+            return 0
+        per_world = np.zeros(max(int(self.forest.world_count), 1), dtype=np.int64)
+        if ROW_MIMIC in kinds and self.laws.mimic_count > 0 and self.laws.mimic_world_np is not None:
+            valid_worlds = self.laws.mimic_world_np[self.laws.mimic_valid_np != 0]
+            in_range = valid_worlds[(valid_worlds >= 0) & (valid_worlds < per_world.shape[0])]
+            np.add.at(per_world, in_range, 1)
+        if ROW_LINK in kinds and self.laws.link_count > 0:
+            np.add.at(per_world, self.laws.link_world_np[self.forest.cut.enabled != 0], LINK_ROWS)
+        axes = self.limit_axes(model) if ROW_JOINT_LIMIT in kinds else None
+        if axes is not None:
+            art, dof = axes
+            lower, upper = model.joint_limit_lower.numpy()[dof], model.joint_limit_upper.numpy()[dof]
+            limits_lower, limits_upper = np.abs(lower) < NO_LIMIT, np.abs(upper) < NO_LIMIT
+            rows = limits_lower.astype(np.int64) + limits_upper
+            if at_once:
+                both = limits_lower & limits_upper
+                gap = 2.0 * self.options.joint_limit_activation_gap
+                rows -= both & (np.where(both, upper - lower, 0.0) > gap)
+            world = self.forest.art_to_world.numpy().astype(np.int32, copy=False)[art]
+            in_range = (world >= 0) & (world < per_world.size)
+            np.add.at(per_world, world[in_range], rows[in_range])
+        return int(np.max(per_world))
 
-        return int(np.max(per_world)) if per_world.size else 0
+    def check_limits(self, model) -> None:
+        """Refuse a model change that gives a limit to an axis side built without one (Newton's "no limit",
+        :data:`.row_laws.NO_LIMIT`): the placement holds no row for it, nor the sweeps a visit where none was held.
+
+        Raises:
+            RuntimeError: For such a limit; reconstruct the solver for it.
+        """
+        if not self.unlimited_sides:
+            return
+        for sides, bound in zip(self.unlimited_sides, (model.joint_limit_lower, model.joint_limit_upper), strict=True):
+            if sides.size and np.any(np.abs(bound.numpy()[sides]) < NO_LIMIT):
+                raise RuntimeError(
+                    "A joint limit was given to an axis built without one (newton.MAXVAL); reconstruct the solver."
+                )
 
     def allocate_contact_rows(self, model):
         """The per-contact buffers (the contact pool's ready rows), the row reservation and the contact runs."""

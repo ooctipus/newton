@@ -40,7 +40,7 @@ from .region_sweep import (
 )
 from .response_operator import Lanes, SparseFactor, Velocity
 from .row_inputs import RowArgument
-from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_LINK, ROW_MIMIC, ROW_TORSION
+from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION, TOPOLOGY_KINDS
 from .row_metadata import record_word, record_words
 from .row_records import line_size
 from .solve_policy import QUIET_LITERAL, block_argmax, sweep_exit
@@ -292,9 +292,6 @@ GROUP_KINDS = (ROW_CONTACT, ROW_FRICTION, ROW_TORSION)
 """The kinds of a grouped world's group rows: its contact rows. The claim takes a world whose groups hold every row past
 its topology rows (:func:`.sweep_levels.claim_worlds`), and a group's rows are its body pairs' contacts
 (:class:`.row_slots.RowGroups`)."""
-
-TOPOLOGY_KINDS = (ROW_JOINT_LIMIT, ROW_MIMIC, ROW_LINK)
-"""The kinds of a grouped world's topology rows, the rows before its groups (:data:`GROUP_KINDS`)."""
 
 WINDOW_AHEAD = 3
 """The rows past a group's last whose words a grouped run's visits read: a contact unit's test of its pair and of a
@@ -2430,9 +2427,10 @@ def group_rows(
 ) -> str:
     """A grouped world's dense rows (:class:`.row_slots.RowGroups`) by its block: the rows before its first group (the
     topology's: limits, links, mimics) in order on the first warp, then its colors in turn, a color's groups a warp
-    each, its rows in order (``loop(begin, end, pad)``: the rows ``[begin, end)``), a barrier after each. A color's
-    groups share no tree, so they write no coordinate another reads: the colors' order is the sweep's. A group's rows
-    are contact rows (:data:`GROUP_KINDS`, ``loop(..., group=True)``), the topology rows' any kind.
+    each, its rows in order (``loop(begin, end, pad)``: the rows ``[begin, end)``; none where the world holds no
+    topology rows), a barrier after each. A color's groups share no tree, so they write no coordinate another reads:
+    the colors' order is the sweep's. A group's rows are contact rows (:data:`GROUP_KINDS`, ``loop(..., group=True)``),
+    the topology rows' any kind.
 
     Over a world's ``group`` of blocks (:func:`worlds`' ranks) the world's block (rank 0) runs the topology rows, then
     opens the sweep (its job words, :data:`WIDE_JOB`), which the other blocks take, the world's end last. The world's
@@ -2448,12 +2446,15 @@ def group_rows(
     ``window`` (:func:`row_window`: its text at a group's start) each group reads its rows at its warp's window
     (``loop(begin, end, pad, ready, windowed=True)``)."""
     inner = "        "
-    topology = f"""    if (warp == 0{" && rank == 0" if group else ""}) {{
+    head = loop("row_begin", "row_end", inner)
+    topology = "    __syncthreads();"
+    if head:
+        topology = f"""    if (warp == 0{" && rank == 0" if group else ""}) {{
         const int row_begin = 0;
         const int row_end = min(group_rows[group_offsets[0]], m_dense);
-{loop("row_begin", "row_end", inner)}
+{head}
     }}
-    __syncthreads();"""
+{topology}"""
     if not group:
         run = loop("row_begin", "row_end", inner + "    ", group=True)
         colors = f"""    for (int color = 0; color < group_colors; ++color) {{
@@ -2940,8 +2941,8 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     )
     if grouped:
         # A run of the world's rows in plain slot order, a visit loading its own record (the block's other warps hide a
-        # warp's latency): the topology rows on the first warp, then each group's contact rows on its warp, every row
-        # by its kind's step (TOPOLOGY_KINDS, GROUP_KINDS). Where the velocity lies in global memory, a group's visits
+        # warp's latency): the topology rows on the first warp, of the kinds a world can hold (GeneralSweep.topology;
+        # none, no run), then each group's contact rows on its warp, every row by its kind's step (GROUP_KINDS). Where the velocity lies in global memory, a group's visits
         # carry the velocity they kept (Velocity.carried); the topology rows' run, a few rows of their own supports,
         # carries none (its carried state would hold registers across the groups' runs).
         run_rows, group_op = dataclasses.replace(dense, pipelined=False), dense_op
@@ -2961,8 +2962,10 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
             begin: str, end: str, pad: str, ready: str = "", windowed: bool = False, group: bool = False
         ) -> str:
             if not group:
+                if not sweep.topology:
+                    return ""
                 return rows_block(
-                    run_rows, dense_op, laws, end=end, begin=begin, ready=ready, kinds=TOPOLOGY_KINDS, pad=pad
+                    run_rows, dense_op, laws, end=end, begin=begin, ready=ready, kinds=sweep.topology, pad=pad
                 )
             return rows_block(
                 windowed_rows if windowed else run_rows,
@@ -3234,6 +3237,9 @@ class GeneralSweep(SweepConfig):
     """The colored units' block beside their group form (``world_blocks``): each takes the colored worlds
     :func:`.sweep_units.takes_group` gives it at the pass, the other returns."""
     grouped: bool = False
+    topology: tuple[int, ...] = TOPOLOGY_KINDS
+    """The topology row kinds a world can hold (:attr:`.placement.Placement.topology_kinds`), which a grouped world's
+    head run visits before its groups (:func:`group_rows`); none: no head run."""
     group_warps: int = GROUP_WARPS
     """The warps of a grouped world's block, a group each at once (:func:`group_rows`): :data:`GROUP_WARPS`, or up to
     :data:`GROUP_WARPS_MOST` where the device holds fewer of the world's blocks than its trees want

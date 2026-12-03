@@ -45,6 +45,7 @@ from . import host_index
 from .body_cut import BodyCut
 from .body_mapping import build_body_maps
 from .field_group import Field, FieldGroup, SolverArrays
+from .row_laws import NO_LIMIT
 from .tree_kinetic_plan import index_tables
 from .tree_plan import TreePlan
 
@@ -763,8 +764,10 @@ def _world_classes(plan, model):
         joint, axis = host_index.expand(model.joint_dof_dim.numpy()[limited].sum(axis=1))
         dof = model.joint_qd_start.numpy()[limited[joint]] + axis
         trees = joint_tree[limited[joint]]
-        finite = np.isfinite(model.joint_limit_lower.numpy()[dof]) | np.isfinite(model.joint_limit_upper.numpy()[dof])
-        present(RowLaw.LIMIT, trees[finite])
+        bounded = (np.abs(model.joint_limit_lower.numpy()[dof]) < NO_LIMIT) | (
+            np.abs(model.joint_limit_upper.numpy()[dof]) < NO_LIMIT
+        )
+        present(RowLaw.LIMIT, trees[bounded])
         for joints in (plan.mimics.follower, plan.mimics.reference):
             present(RowLaw.MIMIC, joint_tree[joints[joints >= 0]])
     if plan.cut.tree_primary.size:

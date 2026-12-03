@@ -372,11 +372,12 @@ class SolverFeatherPGS(SolverBase):
                 the closed-loop response, ``Z' = (I - Q Q^T) Z``, and the predictor velocity is projected onto the
                 closures once per step. Blocks are sized from the model; a row that depends on the others leaves
                 its block. Defaults to False.
-            joint_limit_activation_gap (float, optional): Distance from a finite lower or upper
-                position limit at which a joint-limit PGS row becomes active. A lower row is
-                allocated when ``q <= lower + gap``; an upper row is allocated when
-                ``q >= upper - gap``. ``inf`` preserves the historical behavior of allocating all
-                finite limit rows every step. Must be non-negative and not NaN. Defaults to ``inf``.
+            joint_limit_activation_gap (float, optional): Distance from a lower or upper position
+                limit at which a joint-limit PGS row becomes active; a bound at ``newton.MAXVAL`` or past
+                it in magnitude is no limit and takes no row. A lower row is allocated when
+                ``q <= lower + gap``; an upper row is allocated when ``q >= upper - gap``. ``inf``
+                preserves the historical behavior of allocating every limit row every step. Must be
+                non-negative and not NaN. Defaults to ``inf``.
             pgs_iterations (int, optional): Number of Gauss-Seidel iterations to apply per frame. Defaults to 12.
             pgs_beta (float, optional): ERP style position correction factor for contact, joint-limit,
                 mimic and loop-closing rows. Defaults to 0.2.
@@ -807,7 +808,8 @@ class SolverFeatherPGS(SolverBase):
         an explicit episode reset. Body flags that make a DOF of a
         prescribed-response articulation dynamic, or a DOF of a sparse split or
         velocity-limit response kinematic, raise before any solver state
-        changes; reconstruct the solver for them.
+        changes; reconstruct the solver for them, as for a joint limit given to
+        an axis built without one (``newton.MAXVAL``, Newton's "no limit").
 
         With cached dynamics active, a notification whose only flag among the
         cached inputs is :attr:`~newton.ModelFlags.JOINT_PROPERTIES` keeps the
@@ -839,6 +841,9 @@ class SolverFeatherPGS(SolverBase):
             if flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_DOF_PROPERTIES)
             else None
         )
+        if flags & ModelFlags.JOINT_DOF_PROPERTIES:
+            # A limit given to an axis built without one raises here too: the placement holds no row for it.
+            self.placement.check_limits(self.model)
         if flags & ModelFlags.SHAPE_PROPERTIES:
             # Geometry edits retire affected material points; unrelated shape
             # properties keep their history and live materials are checked per step.

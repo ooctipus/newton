@@ -513,6 +513,7 @@ class Sweep:
                 free_rows=bool(self.placement.free_contact_rows),
                 one_tree=self._one_tree(),
                 split=self.placement.split_records,
+                topology=self.placement.topology_kinds,
                 **self.law_fields,
             )
             # The world's velocity change in the block's stage where the block holds it beside every other operand at

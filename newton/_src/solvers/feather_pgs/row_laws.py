@@ -26,6 +26,7 @@ The row kinds are the solver's constraint types (:data:`ROW_CONTACT` ...).
 
 import warp as wp
 
+from ...core.types import MAXVAL
 from .law_source import LawFamily
 
 ROW_LAW = LawFamily("RowLaw")
@@ -46,6 +47,13 @@ ROW_MIMIC = wp.constant(5)
 ROW_LINK = wp.constant(6)
 ROW_TORSION = wp.constant(7)
 ROW_KINDS = 8
+
+TOPOLOGY_KINDS = (ROW_JOINT_LIMIT, ROW_MIMIC, ROW_LINK)
+"""The topology rows' kinds: a world's rows before its contacts'."""
+
+NO_LIMIT = wp.constant(MAXVAL)
+"""Newton's "no limit" (:data:`newton.MAXVAL`): a coordinate's bound at or past it in magnitude bounds nothing
+(:attr:`newton.Model.joint_limit_lower`), and takes no row."""
 
 LINK_ROWS = wp.constant(6)
 """A link's rows: three linear and three angular, whatever joint made it."""
@@ -295,12 +303,12 @@ def joint_limit_side(
     """Return one side of a coordinate's position limit as a row candidate: ``(active, phi, sign)``.
 
     Side 0 bounds from below (``phi = q - lower``, ``J = +1``), side 1 from above
-    (``phi = upper - q``, ``J = -1``). A side is active when its bound is finite and
+    (``phi = upper - q``, ``J = -1``). A side is active when its bound limits (inside :data:`NO_LIMIT`) and
     ``q`` lies within ``activation_gap`` of it, violated or not.
     """
     if side == 0:
-        return wp.isfinite(lower) and q <= lower + activation_gap, q - lower, 1.0
-    return wp.isfinite(upper) and q >= upper - activation_gap, upper - q, -1.0
+        return wp.abs(lower) < NO_LIMIT and q <= lower + activation_gap, q - lower, 1.0
+    return wp.abs(upper) < NO_LIMIT and q >= upper - activation_gap, upper - q, -1.0
 
 
 @ROW_LAW.law
