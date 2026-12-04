@@ -17,11 +17,11 @@ _H = 0.02
 _DT, _SUBSTEPS = 0.01, 8
 
 
-def _run(model, steps, bind=True, on_step=None):
-    """Step ``model`` at 100 Hz collision and 8 substeps; return the body poses after each step, the asleep flag of
-    each body's tree after each step (``None`` unbound) and the solver."""
+def _run(model, steps, bind=True, on_step=None, **options):
+    """Step ``model`` at 100 Hz collision and 8 substeps (the solver's ``options``); return the body poses after each
+    step, the asleep flag of each body's tree after each step (``None`` unbound) and the solver."""
     pipeline = newton.CollisionPipeline(model, broad_phase="sap", include_static_kinematic_pairs=False)
-    solver = SolverFeatherPGS(model, pgs_iterations=8)
+    solver = SolverFeatherPGS(model, pgs_iterations=8, **options)
     contacts = pipeline.contacts()
     sleep = solver.collision_sleep_filter() if bind else None
     if sleep is not None:
@@ -79,6 +79,12 @@ class TestFeatherPGSSleep(unittest.TestCase):
         self.assertGreater(poses[:, 0, 2].min(), _H - 2.0e-4)
         self.assertGreater(poses[-1, 3, 2], 3.0 * _H - 2.0e-4)
         self.assertTrue(asleep[-1].all())
+
+    def test_the_rest_speed_is_the_scenes(self):
+        """The rest speed is a solver option: at zero no tree is ever quiet, so the boxes that rest and sleep at the
+        default stay awake."""
+        _, asleep, _ = _run(_boxes(), 60, sleep_velocity_threshold=0.0)
+        self.assertFalse(asleep.any())
 
     def test_a_box_creeping_down_a_ramp_slides_as_if_awake(self):
         # 26.7 degrees against a friction angle of 26.57: the box accelerates at 0.026 m/s^2 and stays under 3 mm/s

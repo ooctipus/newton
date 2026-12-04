@@ -4,7 +4,8 @@
 """Sleeping, the rest law of FeatherPGS: a tree at rest is held, and its contacts with what holds it are not made.
 
 **The law.** A tree (a coordinate tree of the forest plan: a free body, or the moving part of an articulation) is
-*quiet* in a substep when its kinetic energy is under ``M V^2 / 2`` (``M`` its mass, ``V`` = :data:`SLEEP_SPEED`, so
+*quiet* in a substep when its kinetic energy is under ``M V^2 / 2`` (``M`` its mass, ``V`` the rest speed, the
+solver's ``sleep_velocity_threshold``, so
 the mass-weighted RMS speed of its material points is under ``V``), its contacts stick (the friction force of its
 contacts within :data:`STICK` of their cone, lumped over the tree), and no *agent* touches it: a body of a tree that
 never rests (a robot) while that tree is commanded or moves, a moving kinematic body, or a tree that moved in the last
@@ -29,15 +30,16 @@ A tree never rests where a row joins it to another tree (a loop's link, a mimic)
 carries a drive gain or has an actuator (``Model.joint_target_mode``: MuJoCo's rule, an actuated tree never sleeps); a
 model notification reads these again. A model in which no tree can rest builds none of this.
 
-**Why these numbers.** ``V`` = 3 mm/s is under one substep of free fall at the 1.25 ms substeps of the tasks
-(``g h`` = 12 mm/s), so a body that loses its support leaves rest within a substep, and above what an unconverged
-solve leaves on a resting part. 16 quiet substeps (two collision passes at 8 substeps a pass) is MuJoCo's order (10
-steps) and rejects the apex of a flight, under ``V`` for less than a substep. The sticking test keeps a body that
-creeps from rest (friction at its cone, any speed) awake. The agent rule is NIST's measured need: a part a gripper
-holds still in its seat was quiet, so the moment the gripper's boxes left it, it slept where the gripper left it,
-before settling its last millimetre (0.12 fewer such seatings a world on 1,024 worlds than without sleeping); a
-gripper that opens is commanded, so it holds the part awake while it lets go. A robot that stands still with its
-drives holding is resting load, as in the warehouse example, where the stock beside still robots sleeps.
+**Why these numbers.** ``V`` = 3 mm/s, the default, is under one substep of free fall at the 1.25 ms substeps of the
+tasks (``g h`` = 12 mm/s), so a body that loses its support leaves rest within a substep, and above what an unconverged
+solve leaves on a resting part; a scene may ask for its own (the warehouse example asks 0.05 m/s). 16 quiet substeps
+(two collision passes at 8 substeps a pass) is MuJoCo's order (10 steps) and rejects the apex of a flight, under ``V``
+for less than a substep. The sticking test keeps a body that creeps from rest (friction at its cone, any speed) awake.
+The agent rule is NIST's measured need: a part a gripper holds still in its seat was quiet, so the moment the gripper's
+boxes left it, it slept where the gripper left it, before settling its last millimetre (0.12 fewer such seatings a world
+on 1,024 worlds than without sleeping); a gripper that opens is commanded, so it holds the part awake while it lets go.
+A robot that stands still with its drives holding is resting load, as in the warehouse example, where the stock beside
+still robots sleeps.
 """
 
 from __future__ import annotations
@@ -54,8 +56,6 @@ from .device_preludes import lane_any, lane_index, lane_read, lane_stride
 
 wp.set_module_options({"enable_backward": False})
 
-SLEEP_SPEED = 3.0e-3
-"""The rest speed ``V`` [m/s]: a tree is quiet when its mass-weighted RMS material speed is under it."""
 QUIET_SUBSTEPS = 16
 """Quiet substeps before a tree is ready to sleep."""
 STICK = 0.9
@@ -780,7 +780,7 @@ class Sleep:
                     self._no_forces if target_qd is None else target_qd,
                     self._no_index if target_index is None else target_index,
                     self.trees,
-                    SLEEP_SPEED * SLEEP_SPEED,
+                    solver.options.sleep_velocity_threshold**2,
                     STICK,
                 ],
                 outputs=[

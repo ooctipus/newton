@@ -246,6 +246,7 @@ class SolverFeatherPGS(SolverBase):
         pgs_warmstart: bool = False,
         mf_max_constraints: int = 512,
         restitution_velocity_threshold: float = 0.5,
+        sleep_velocity_threshold: float = 3.0e-3,
         contact_speculative_scale: float = 1.0,
         contact_gap_gate: float = 0.0,
         enable_restitution: bool = True,
@@ -424,6 +425,10 @@ class SolverFeatherPGS(SolverBase):
                 Restitution coefficients are averaged across the two shapes after clamping finite values to
                 ``[0, 1]``; non-finite values are treated as zero. Set the threshold to zero to apply restitution
                 to every closing impact. Defaults to 0.5 m/s.
+            sleep_velocity_threshold: The rest speed ``V`` of the rest law [m/s]: a tree whose mass-weighted RMS
+                material speed stays under it, its contacts sticking, sleeps (``solvers/feather_pgs/sleep.py``). The
+                default, 3 mm/s, is under one 1.25 ms substep of free fall, so a body that loses its support leaves
+                rest within a substep; a scene may ask for its own. Zero sleeps nothing.
             tracking_volumes: Shapes that detect overlaps without a contact response, such as trigger or scanner
                 volumes. The collision pipeline makes their contacts as usual and the solver builds no row from them:
                 read the overlaps from the :class:`~newton.Contacts` buffer (their solved force is zero). A contact on

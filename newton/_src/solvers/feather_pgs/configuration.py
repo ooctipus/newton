@@ -29,6 +29,7 @@ _NUMBER_RULES = (
     ("joint_limit_activation_gap", float, lambda value: value >= 0.0, "must be non-negative or inf", False),
     ("pgs_contact_regularization", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("restitution_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
+    ("sleep_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("pgs_warmstart_decay", float, _finite_nonnegative, "must be finite and non-negative", True),
     ("dense_max_constraints", int, lambda value: value >= 1, "must be positive", False),
     # The free bodies' rows per world. Every class but native sparse factors and the sparse diagonal runs the
