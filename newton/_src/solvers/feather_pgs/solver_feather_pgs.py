@@ -480,6 +480,10 @@ class SolverFeatherPGS(SolverBase):
         # The rest law (sleep.py), where a tree can rest: its stages hold the asleep trees and count the quiet ones. It
         # reads no row capacity, so a re-plan keeps it, and the collision pipeline's filter on it.
         self.sleep = Sleep.build(self)
+        self.no_sleep_sides = (
+            wp.zeros(0, dtype=wp.vec2i, device=model.device),
+            wp.zeros((0, 0), dtype=wp.int32, device=model.device),
+        )
         self._contact_material_placeholder = self._arrays.placeholder(wp.float32, (1,))
         self._bind_contact_material(None)
         self._allocate_common_buffers(model)
@@ -1070,7 +1074,10 @@ class SolverFeatherPGS(SolverBase):
         mass at 3 mm/s, its contacts sticking, and no drive gain, joint force or body wrench on it. Its contacts with
         static, kinematic and asleep shapes are then not made, and its coordinates are held; it wakes at the pass
         whose grown boxes join it to an awake body or a moving kinematic one, before its contacts are made, and at a
-        reset or a notified state write of its world. A tree joined to another by a loop or a mimic never rests.
+        reset or a notified state write of its world. A tree joined to another by a loop or a mimic never rests. A
+        tree that never rests is resting load while it is neither commanded (its drive targets and joint forces as the
+        last substep's) nor moving: what rests on it may sleep, a static side to it; once commanded or moving it
+        wakes what its grown boxes reach at the next pass.
 
         Only a pass that filters by these arrays puts a tree to sleep, so the law holds and counts from this call on:
         a solver whose pipeline never filters by it pays nothing for it.

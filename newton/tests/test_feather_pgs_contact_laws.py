@@ -187,6 +187,9 @@ def test_contact_endpoints_match_row_allocation(test, device):
         # A collision pass's first step: every contact is admitted afresh.
         pass_words=np.zeros(1, dtype=np.int32),
         world_held=np.zeros(3, dtype=np.int32),
+        # No rest law: no tree asleep, so no side is static by it.
+        shape_sleep_index=np.zeros((0, 2), dtype=np.int32),
+        tree_asleep=np.zeros((0, 0), dtype=np.int32),
         units=np.zeros((0, 0), dtype=np.int32),
         contact_world=np.full(contacts, -7, dtype=np.int32),
         contact_slot=np.full(contacts, -7, dtype=np.int32),

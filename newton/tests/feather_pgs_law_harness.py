@@ -1592,6 +1592,9 @@ def allocate_contacts(operands, device) -> None:
     values["order"] = order
     # No world's dense line by colors of groups (row_slots.RowGroups: the sweep plan's grouped worlds).
     values["groups"] = row_groups(np.zeros(0, dtype=np.int32), 0, 0, 0, 1, 0, 0.0, device)
+    # No rest law: no tree asleep, so no side is static by it (sleep.Sleep.sides without a filtering pipeline).
+    values["shape_sleep_index"] = wp.zeros(0, dtype=wp.vec2i, device=device)
+    values["tree_asleep"] = wp.zeros((0, 0), dtype=wp.int32, device=device)
 
     def args(kernel):
         return [values[name] for name in inspect.signature(kernel.func).parameters]

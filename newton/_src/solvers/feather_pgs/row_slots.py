@@ -111,10 +111,16 @@ def _admit_contact(
     patches: FrictionPatches,
     twists: wp.array[wp.spatial_vector],
     kept: int,
+    shape_sleep_index: wp.array[wp.vec2i],
+    tree_asleep: wp.array2d[wp.int32],
 ):
     """Return whether a contact gets rows, whether its rows keep zero impulse at the predictor, and its articulations,
     world and gap: ``(admitted, separates, art_a, art_b, world, phi)``. A contact its collision pass admitted
     (``kept``: a later step of the pass, :func:`admit_world_contacts`) stays admitted whatever its gap.
+
+    A side on an asleep tree (its shape's tree ``shape_sleep_index`` and ``tree_asleep``, the rest law's, empty where
+    no pipeline filters by it: :meth:`.sleep.Sleep.sides`) is a static side, no articulation: it takes no impulse and
+    its coordinates stay. The pass makes such a contact only with a still tree that never rests (resting load).
 
     A contact needs an endpoint that responds to its impulses, one world (not
     two, nor none without an articulation) and a gap within the normal gap limit. A contact without a responding
@@ -129,6 +135,13 @@ def _admit_contact(
     body_a, body_b, art_a, art_b, world = contact_endpoints(
         data.shape0[c], data.shape1[c], data.shape_body, body_to_articulation, art_to_world
     )
+    if tree_asleep.shape[0] > 0:
+        index_a = shape_sleep_index[data.shape0[c]]
+        index_b = shape_sleep_index[data.shape1[c]]
+        if index_a[1] >= 0 and tree_asleep[index_a[0], index_a[1]] >= 0:
+            art_a = -1
+        if index_b[1] >= 0 and tree_asleep[index_b[0], index_b[1]] >= 0:
+            art_b = -1
     responds_a = contact_responds(art_a, body_a, data.response_dofs, body_has_response_dofs, body_flags)
     responds_b = contact_responds(art_b, body_b, data.response_dofs, body_has_response_dofs, body_flags)
     phi = float(0.0)
@@ -267,6 +280,8 @@ def _admit_world_contact(
     friction_patches: FrictionPatches,
     twists: wp.array[wp.spatial_vector],
     kept: int,
+    shape_sleep_index: wp.array[wp.vec2i],
+    tree_asleep: wp.array2d[wp.int32],
     # outputs
     acts: wp.array[int],
 ) -> int:
@@ -293,6 +308,8 @@ def _admit_world_contact(
         friction_patches,
         twists,
         kept,
+        shape_sleep_index,
+        tree_asleep,
     )
     if data.acts.shape[0] > 0:
         data.acts[c] = wp.where(admitted and not separating, 1, 0)
@@ -352,6 +369,8 @@ def admit_world_contacts(
     twists: wp.array[wp.spatial_vector],
     pass_words: wp.array[int],
     world_held: wp.array[int],
+    shape_sleep_index: wp.array[wp.vec2i],
+    tree_asleep: wp.array2d[wp.int32],
     # outputs
     acts: wp.array[int],
     world_contact_first: wp.array[int],
@@ -403,6 +422,8 @@ def admit_world_contacts(
             friction_patches,
             twists,
             kept,
+            shape_sleep_index,
+            tree_asleep,
             acts,
         )
         if kept != 0 and world >= 0:

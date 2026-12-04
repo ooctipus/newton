@@ -12,22 +12,26 @@ names):
 - ``tree_asleep[world, tree]``: the solver's live state of each tree. A value ``>= 0`` is an asleep tree (the next
   tree of its island's ring, its own index for an island of one); ``-1`` is an awake tree that is ready to sleep; a
   value below ``-1`` is an awake tree that is not (its count of quiet steps still running). :data:`ACTED` marks a tree
-  a drive, a control or a wrench acts on (it never rests while it is); the filter writes :data:`LOADED` to every
+  a joint force or a wrench acts on (it never rests while one does); the filter writes :data:`LOADED` to every
   other tree of an island that holds an acted-on tree (it counts no quiet step: the island sleeps as a whole, and an
   acted-on member never rests), and :data:`RELEASED` to a loaded tree whose island no longer holds one (its count
-  starts again).
+  starts again). :data:`AGENT` and :data:`STILL` mark a tree that never rests (a robot), while it is commanded or
+  moves and while it is not: it joins no island; an agent holds back every tree it reaches, a still one is resting
+  load, as a static body is.
 
 At every pass, after the broad phase and before the narrow phase, :meth:`SleepFilter.apply`:
 
-1. joins two trees whose shapes are a candidate pair with overlapping boxes into one island. The boxes are grown by
-   the contact gap and the speculative margin and swept by the pass's displacement (the broad phase's own test), so
-   they hold every contact that can arise before the next pass;
-2. marks an island *held back* when one of its trees is awake and not ready, or touches a moving body the solver
-   never holds (a kinematic body with a velocity);
+1. joins two trees whose shapes are a candidate pair with overlapping boxes into one island, unless one never rests.
+   The boxes are grown by the contact gap and the speculative margin and swept by the pass's displacement (the broad
+   phase's own test), so they hold every contact that can arise before the next pass;
+2. marks an island *held back* when one of its trees is awake and not ready, or reaches an agent: a tree that never
+   rests while it is commanded or moves (:data:`AGENT`), or a moving body the solver never holds (a kinematic body
+   with a velocity);
 3. puts every tree of a ready island to sleep, and wakes every asleep tree of a held-back island (its quiet count
    kept: it was held at rest), so a woken tree is awake in the pass that makes its first contact, with the contacts
    of its supports; every tree of an island that holds an acted-on tree is loaded;
-4. drops every candidate pair whose two sides are each static, never held or asleep: no contact is made for them.
+4. drops every candidate pair whose two sides are each static, never held or asleep: no contact is made for them. A
+   pair of an asleep tree and a still tree that never rests is made: the asleep side is a static side in it.
 
 The islands are connected components of the overlap graph (:mod:`~newton._src.core.union_find`: hooked lock-free
 in one launch, each tree labelled by its island's lowest tree in the next), so the decision holds at any island size,
@@ -56,6 +60,12 @@ LOADED = wp.constant(-(1 << 29))
 """A tree whose island held an acted-on tree at the last pass, in ``tree_asleep`` (the filter writes it)."""
 RELEASED = wp.constant(-(1 << 28))
 """A loaded tree whose island no longer holds an acted-on tree, in ``tree_asleep`` (the filter writes it)."""
+AGENT = wp.constant(-(1 << 27))
+"""A tree that never rests and was commanded or moved since the last pass, in ``tree_asleep`` (the solver writes it):
+it joins no island and holds back every tree it reaches; the pass then writes :data:`STILL`."""
+STILL = wp.constant(-(1 << 27) - 1)
+"""A tree that never rests and was neither commanded nor moving since the last pass, in ``tree_asleep``: it joins no
+island and holds nothing back, so what rests on it may sleep."""
 
 
 @wp.func
@@ -83,13 +93,15 @@ def _join(
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
+    tree_asleep: wp.array2d[wp.int32],
     trees: int,
     threads: int,
     parent: wp.array[wp.int32],
     held_back: wp.array[wp.int32],
 ):
     """Join the trees of every candidate pair whose boxes overlap over the pass (swept by ``displacement``, empty
-    without speculation); hold back a tree a moving unheld body reaches."""
+    without speculation), but a tree that never rests, which joins none; hold back a tree an agent (an acting tree
+    that never rests, a moving unheld body) reaches."""
     n = wp.min(pair_count[0], pairs.shape[0])
     for k in range(wp.tid(), n, threads):
         pair = pairs[k]
@@ -109,7 +121,14 @@ def _join(
         if not check_aabb_overlap_moving(sa, sb, lower, upper, 0.0, 0.0, displacement):
             continue
         if ia[1] >= 0 and ib[1] >= 0:
-            union_find.union(parent, a, b)
+            state_a = tree_asleep[ia[0], ia[1]]
+            state_b = tree_asleep[ib[0], ib[1]]
+            if state_a == AGENT:
+                held_back[b] = 1
+            if state_b == AGENT:
+                held_back[a] = 1
+            if state_a != AGENT and state_a != STILL and state_b != AGENT and state_b != STILL:
+                union_find.union(parent, a, b)
         elif ia[1] >= 0:
             if ib[1] == UNHELD and _moving(sb, shape_body, body_qd):
                 held_back[ia[0] * trees + ia[1]] = 1
@@ -149,12 +168,15 @@ def _decide(
     tree_asleep: wp.array2d[wp.int32],
 ):
     """A ready island sleeps (each tree a ring of one); an asleep tree of a held-back island wakes, ready; the other
-    trees of an island that holds an acted-on tree are loaded, and released when it no longer does."""
+    trees of an island that holds an acted-on tree are loaded, and released when it no longer does. An agent the pass
+    read is still until the solver finds it acting again."""
     i = wp.tid()
     w = i // trees
     t = i % trees
     state = tree_asleep[w, t]
-    if state == ACTED:
+    if state == AGENT:
+        tree_asleep[w, t] = STILL
+    if state == ACTED or state == AGENT:
         return
     back = held_back[root[i]] != 0
     if acted[root[i]] != 0:
@@ -263,6 +285,7 @@ class SleepFilter:
                 lower,
                 upper,
                 displacement,
+                self.tree_asleep,
                 self.trees,
                 threads,
             ],

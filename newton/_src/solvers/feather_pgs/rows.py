@@ -68,6 +68,7 @@ from .row_slots import (
     reserve_warps,
     reserve_world_rows_kernel,
 )
+from .sleep import Sleep
 from .sweep_plan import FREE_ROUTE
 
 MIMIC_PLAN = FieldGroup(
@@ -755,6 +756,7 @@ class RowLaws:
                     solver.placement.acts_twists,
                     solver.placement.pass_words,
                     solver.placement.world_held,
+                    *Sleep.sides(solver),
                 ],
                 outputs=[
                     solver.placement.world_acts,

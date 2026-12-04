@@ -7,13 +7,18 @@
 *quiet* in a substep when its kinetic energy is under ``M V^2 / 2`` (``M`` its mass, ``V`` = :data:`SLEEP_SPEED`, so
 the mass-weighted RMS speed of its material points is under ``V``), its contacts stick (the friction force of its
 contacts within :data:`STICK` of their cone, lumped over the tree), and no *agent* touches it: a body of a tree that
-never rests (a robot), a moving kinematic body, or a tree that moved in the last substep. A tree a joint force or a
-body wrench acts on is *acted on* (:data:`~newton._src.geometry.sleep_filter.ACTED`), as is a tree that never rests;
-an island sleeps as a whole and an acted-on member never rests, so every other tree of an island that held an
-acted-on tree at the last pass is *loaded* and counts no quiet substep until a pass finds its island free of one (a
-cube in a hand, a part near a robot). After :data:`QUIET_SUBSTEPS` quiet substeps a tree is *ready*. At the next collision pass an island of ready trees
-(trees joined by candidate pairs whose grown boxes overlap) falls asleep, and an asleep tree whose island holds an
-awake tree that is not ready, or a moving kinematic body, wakes, before the narrow phase makes its contacts
+never rests (a robot) while that tree is commanded or moves, a moving kinematic body, or a tree that moved in the last
+substep. A tree that never rests is an agent (:data:`~newton._src.geometry.sleep_filter.AGENT`) while it is commanded
+(a coordinate's drive targets or joint force differ from the last substep's) or moves (its own rest
+test: its RMS speed at ``V`` or past it), else it is still (:data:`~newton._src.geometry.sleep_filter.STILL`):
+resting load, which joins no island, so what rests on a still robot may sleep, and an asleep tree is a static side in
+its contacts with it (:mod:`.row_slots`). A tree a joint force or a body wrench acts on is *acted on*
+(:data:`~newton._src.geometry.sleep_filter.ACTED`); an island sleeps as a whole and an acted-on member never rests, so
+every other tree of an island that held an acted-on tree at the last pass is *loaded* and counts no quiet substep until
+a pass finds its island free of one. After :data:`QUIET_SUBSTEPS` quiet substeps a tree is *ready*. At the next
+collision pass an island of ready trees (trees joined by candidate pairs whose grown boxes overlap) falls asleep, and
+an asleep tree whose island holds an awake tree that is not ready, or that an agent reaches, wakes, before the narrow
+phase makes its contacts
 (:mod:`newton._src.geometry.sleep_filter`, which the collision pipeline runs on :meth:`Sleep.collision_sleep_filter`'s
 arrays). An asleep tree's solved velocity is zero (:meth:`Sleep.hold`), so its coordinates stay bit for bit; no contact
 is made between two held sides, so it holds no row. A reset or a notified state write wakes the trees of its worlds,
@@ -30,7 +35,9 @@ solve leaves on a resting part. 16 quiet substeps (two collision passes at 8 sub
 steps) and rejects the apex of a flight, under ``V`` for less than a substep. The sticking test keeps a body that
 creeps from rest (friction at its cone, any speed) awake. The agent rule is NIST's measured need: a part a gripper
 holds still in its seat was quiet, so the moment the gripper's boxes left it, it slept where the gripper left it,
-before settling its last millimetre (0.12 fewer such seatings a world on 1,024 worlds than without sleeping).
+before settling its last millimetre (0.12 fewer such seatings a world on 1,024 worlds than without sleeping); a
+gripper that opens is commanded, so it holds the part awake while it lets go. A robot that stands still with its
+drives holding is resting load, as in the warehouse example, where the stock beside still robots sleeps.
 """
 
 from __future__ import annotations
@@ -38,11 +45,12 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
-from ...geometry.sleep_filter import ACTED, LOADED
+from ...geometry.sleep_filter import ACTED, AGENT, LOADED, STILL
 from ...sim.enums import BodyFlags, JointTargetMode
 from .contact_forces import contact_linear_force
 from .contact_input import ContactRoutes, bind_routes
 from .contact_laws import contact_friction
+from .device_preludes import lane_any, lane_index, lane_read, lane_stride
 
 wp.set_module_options({"enable_backward": False})
 
@@ -57,28 +65,21 @@ READY = wp.constant(-1)
 AWAKE = wp.constant(-(QUIET_SUBSTEPS + 1))
 """An awake tree's state with no quiet substep counted (``tree_asleep``)."""
 _KINEMATIC = wp.constant(int(BodyFlags.KINEMATIC))
-AGENT = wp.constant(1)
-"""A body's kind in ``body_agent``: a movable body of a tree that never rests (it acts on what it touches)."""
-KINEMATIC_AGENT = wp.constant(2)
-"""A body's kind in ``body_agent``: a kinematic body (it acts on what it touches while it moves)."""
 
 
 @wp.func
 def _agent(
     body: int,
-    body_agent: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
     body_slot: wp.array[wp.int32],
     body_qd: wp.array[wp.spatial_vector],
     moving: wp.array[wp.int32],
 ) -> bool:
-    """Whether ``body`` acts on what it touches: a movable body of a tree that never rests, a kinematic body with a
-    velocity, or a body of a tree that moved in the last substep."""
+    """Whether ``body`` acts on what it touches: a kinematic body with a velocity, or a body of a tree that moved in
+    the last substep (a tree that never rests: was commanded or moved, :func:`_rest_test`)."""
     if body < 0:
         return False
-    kind = body_agent[body]
-    if kind == AGENT:
-        return True
-    if kind == KINEMATIC_AGENT:
+    if (body_flags[body] & _KINEMATIC) != 0:
         v = body_qd[body]
         return v[0] != 0.0 or v[1] != 0.0 or v[2] != 0.0 or v[3] != 0.0 or v[4] != 0.0 or v[5] != 0.0
     s = body_slot[body]
@@ -87,11 +88,12 @@ def _agent(
 
 @wp.func
 def _counting(s: int, trees: int, tree_asleep: wp.array2d[wp.int32]) -> int:
-    """``s`` where its tree can count a quiet substep (awake, not acted on, not loaded), else -1."""
+    """``s`` where its tree can count a quiet substep (awake, not acted on, not loaded, not one that never rests), else
+    -1."""
     if s < 0:
         return -1
     state = tree_asleep[s // trees, s % trees]
-    if state >= 0 or state == ACTED or state == LOADED:
+    if state >= 0 or state == ACTED or state == LOADED or state == AGENT or state == STILL:
         return -1
     return s
 
@@ -189,7 +191,7 @@ def _contact_load(
     shape_body: wp.array[wp.int32],
     shape_mu: wp.array[float],
     body_slot: wp.array[wp.int32],
-    body_agent: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
     body_qd: wp.array[wp.spatial_vector],
     moving: wp.array[wp.int32],
     trees: int,
@@ -225,9 +227,9 @@ def _contact_load(
     )
     capacity, f_t = _contact_cone(c, routes, shape0, shape1, shape_mu, rigid_contact_force)
     finite = wp.isfinite(capacity) and wp.isfinite(f_t)
-    if a >= 0 and (not finite or _agent(body_b, body_agent, body_slot, body_qd, moving)):
+    if a >= 0 and (not finite or _agent(body_b, body_flags, body_slot, body_qd, moving)):
         pressed[a] = 1
-    if b >= 0 and (not finite or _agent(body_a, body_agent, body_slot, body_qd, moving)):
+    if b >= 0 and (not finite or _agent(body_a, body_flags, body_slot, body_qd, moving)):
         pressed[b] = 1
     if finite:
         wp.atomic_max(load_bound, 0, wp.max(capacity, wp.max(wp.abs(f_t))))
@@ -280,8 +282,42 @@ def _lump_contact_load(
         wp.atomic_add(load_n, b, q_n)
 
 
+@wp.func
+def _twice_energy(
+    i: int,
+    lane: int,
+    lanes: int,
+    slot_body_start: wp.array[wp.int32],
+    slot_bodies: wp.array[wp.int32],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+) -> float:
+    """Twice the kinetic energy of slot ``i``'s tree, on every lane of its group: under ``M V^2`` its mass-weighted RMS
+    speed is under ``V``. Each lane forms its own bodies' terms; the group adds them in body order (one serial sum)."""
+    twice_energy = float(0.0)
+    end = slot_body_start[i + 1]
+    for base in range(slot_body_start[i], end, lanes):
+        term = float(0.0)
+        k = base + lane
+        if k < end:
+            b = slot_bodies[k]
+            v = body_qd[b]
+            linear = wp.spatial_top(v)
+            angular = wp.quat_rotate_inv(wp.transform_get_rotation(body_q[b]), wp.spatial_bottom(v))
+            term = body_mass[b] * wp.dot(linear, linear) + wp.dot(angular, body_inertia[b] * angular)
+        for j in range(wp.min(lanes, end - base)):
+            twice_energy += lane_read(term, j, lanes)
+    return twice_energy
+
+
 @wp.kernel
 def _rest_test(
+    test_order: wp.array[wp.int32],
+    rest_count: int,
+    rest_threads: int,
+    agent_lanes: int,
     slot_never: wp.array[wp.int32],
     slot_mass: wp.array[float],
     slot_body_start: wp.array[wp.int32],
@@ -294,6 +330,9 @@ def _rest_test(
     body_mass: wp.array[float],
     body_inertia: wp.array[wp.mat33],
     joint_f: wp.array[float],
+    joint_target_q: wp.array[float],
+    joint_target_qd: wp.array[float],
+    target_index: wp.array[wp.int32],
     trees: int,
     speed_squared: float,
     stick: float,
@@ -303,47 +342,107 @@ def _rest_test(
     pressed: wp.array[wp.int32],
     moving: wp.array[wp.int32],
     tree_asleep: wp.array2d[wp.int32],
+    command: wp.array2d[float],
 ):
     """Count each awake tree's quiet substeps (see the module docstring); consume its contact load; say whether it
     moved (for the next substep's :func:`_agent`). A tree that can count had its contacts' load this substep, so every
-    counted substep is checked."""
-    i = wp.tid()
-    unit = load_unit[0]
-    capacity = float(load_n[i]) * unit
-    friction = wp.vec3(float(load_t[i, 0]), float(load_t[i, 1]), float(load_t[i, 2])) * unit
-    touched = pressed[i] != 0
-    load_n[i] = wp.int64(0)
-    for k in range(3):
-        load_t[i, k] = wp.int64(0)
-    pressed[i] = 0
-    moving[i] = 0
-    if slot_never[i] != 0:
+    counted substep is checked. A tree that never rests is an agent where it is commanded (a coordinate's drive
+    target, velocity target or joint force differs from the last substep's, kept in ``command``) or moves (twice its
+    energy at ``M V^2`` or past it): it acts on what it touches in the next substep, and on what it reaches at the next
+    pass. A lane group tests a tree (``lanes`` lanes, its coordinates and bodies a lane each)."""
+    # One launch of two shapes: the trees that can rest a thread each (whole warps), then the agents a lane group each.
+    t = wp.tid()
+    lanes = int(1)
+    i = int(-1)
+    if t < rest_threads:
+        if t < rest_count:
+            i = test_order[t]
+    else:
+        lanes = agent_lanes
+        i = test_order[rest_count + (t - rest_threads) // lane_stride(lanes)]
+    if i < 0:
         return
+    group = lane_stride(lanes)
+    lane = lane_index(lanes)
+    first = lane == 0
+    capacity = float(0.0)
+    friction = wp.vec3(0.0)
+    touched = bool(False)
+    if first:
+        unit = load_unit[0]
+        capacity = float(load_n[i]) * unit
+        friction = wp.vec3(float(load_t[i, 0]), float(load_t[i, 1]), float(load_t[i, 2])) * unit
+        touched = pressed[i] != 0
+        load_n[i] = wp.int64(0)
+        for k in range(3):
+            load_t[i, k] = wp.int64(0)
+        pressed[i] = 0
+        moving[i] = 0
     w = i // trees
     t = i % trees
+    never = slot_never[i] != 0
     state = tree_asleep[w, t]
-    if state >= 0:
+    if never and state == AGENT:
+        # Acting since the last pass: an agent until the pass reads it, so nothing to test.
+        if first:
+            moving[i] = 1
         return
-    moving[i] = 1
-    if state == LOADED:
-        # Its island held an acted-on tree at the last pass: it counts nothing until the pass releases it.
+    if not never:
+        if state >= 0:
+            return
+        if first:
+            moving[i] = 1
+        if state == LOADED:
+            # Its island held an acted-on tree at the last pass: it counts nothing until the pass releases it.
+            return
+    # A coordinate a lane: commanded (a tree that never rests) or under a joint force (any other tree).
+    flag = bool(False)
+    for k in range(slot_dof_start[i] + lane, slot_dof_start[i + 1], group):
+        d = slot_dofs[k]
+        if never:
+            q = float(0.0)
+            qd = float(0.0)
+            f = float(0.0)
+            if target_index.shape[0] > 0 and joint_target_q.shape[0] > 0:
+                if target_index[d] >= 0:
+                    q = joint_target_q[target_index[d]]
+            if joint_target_qd.shape[0] > 0:
+                qd = joint_target_qd[d]
+            if joint_f.shape[0] > 0:
+                f = joint_f[d]
+            if q != command[d, 0] or qd != command[d, 1] or f != command[d, 2]:
+                flag = True
+                command[d, 0] = q
+                command[d, 1] = qd
+                command[d, 2] = f
+        elif joint_f.shape[0] > 0:
+            if joint_f[d] != 0.0:
+                flag = True
+    flag = lane_any(flag, lanes)
+    if never:
+        twice_energy = _twice_energy(
+            i, lane, group, slot_body_start, slot_bodies, body_q, body_qd, body_mass, body_inertia
+        )
+        if first and (flag or not (twice_energy < slot_mass[i] * speed_squared)):
+            # An agent until the next pass has read it (the filter then writes it still).
+            moving[i] = 1
+            tree_asleep[w, t] = AGENT
         return
-    acted = bool(False)
-    for k in range(slot_dof_start[i], slot_dof_start[i + 1]):
-        if joint_f.shape[0] > 0:
-            if joint_f[slot_dofs[k]] != 0.0:
-                acted = True
+    acted = flag
     twice_energy = float(0.0)
     if not acted:
-        for k in range(slot_body_start[i], slot_body_start[i + 1]):
-            b = slot_bodies[k]
-            v = body_qd[b]
-            linear = wp.spatial_top(v)
-            angular = wp.quat_rotate_inv(wp.transform_get_rotation(body_q[b]), wp.spatial_bottom(v))
-            twice_energy += body_mass[b] * wp.dot(linear, linear) + wp.dot(angular, body_inertia[b] * angular)
-            if body_f.shape[0] > 0:
+        twice_energy = _twice_energy(
+            i, lane, group, slot_body_start, slot_bodies, body_q, body_qd, body_mass, body_inertia
+        )
+        if body_f.shape[0] > 0:
+            wrenched = bool(False)
+            for k in range(slot_body_start[i] + lane, slot_body_start[i + 1], group):
+                b = slot_bodies[k]
                 if wp.length_sq(wp.spatial_top(body_f[b])) + wp.length_sq(wp.spatial_bottom(body_f[b])) != 0.0:
-                    acted = True
+                    wrenched = True
+            acted = lane_any(wrenched, lanes)
+    if not first:
+        return
     if acted:
         # A joint force or a body wrench acts on it: it never rests while one does, nor does its island.
         tree_asleep[w, t] = ACTED
@@ -369,9 +468,9 @@ def _hold(dof_slot: wp.array[wp.int32], trees: int, tree_asleep: wp.array2d[wp.i
 
 @wp.func
 def _awake(i: int, slot_never: wp.array[wp.int32]) -> int:
-    """A tree's state when it wakes with its count restarted: acted on where it never rests."""
+    """A tree's state when it wakes with its count restarted: an agent where it never rests."""
     if slot_never[i] != 0:
-        return ACTED
+        return AGENT
     return AWAKE
 
 
@@ -419,7 +518,7 @@ class Sleep:
         self.world_count, self.trees = layout["shape"]
         with wp.ScopedDevice(device):
             never = layout["slot_never"].reshape(layout["shape"]) != 0
-            self.tree_asleep = wp.array(np.where(never, int(ACTED), int(AWAKE)).astype(np.int32), dtype=wp.int32)
+            self.tree_asleep = wp.array(np.where(never, int(AGENT), int(AWAKE)).astype(np.int32), dtype=wp.int32)
             self._every_world = wp.zeros(0, dtype=wp.bool)
             self.shape_sleep_index = wp.array(layout["shape_sleep_index"], dtype=wp.vec2i)
             self.slot_never = wp.array(layout["slot_never"], dtype=wp.int32)
@@ -428,10 +527,14 @@ class Sleep:
             self.slot_bodies = wp.array(layout["slot_bodies"], dtype=wp.int32)
             self.slot_dof_start = wp.array(layout["slot_dof_start"], dtype=wp.int32)
             self.slot_dofs = wp.array(layout["slot_dofs"], dtype=wp.int32)
+            self.test_order = wp.array(layout["test_order"], dtype=wp.int32)
+            self.test_split = layout["test_split"]
             self.body_slot = wp.array(layout["body_slot"], dtype=wp.int32)
             self.dof_slot = wp.array(layout["dof_slot"], dtype=wp.int32)
             slots = int(self.world_count * self.trees)
-            self.body_agent = wp.array(layout["body_agent"], dtype=wp.int32)
+            # The last substep's control of each coordinate (drive target, velocity target, joint force), which a
+            # tree that never rests is commanded by where it differs.
+            self.command = wp.zeros((max(int(model.joint_dof_count), 1), 3), dtype=wp.float32)
             self.load_n = wp.zeros(slots, dtype=wp.int64)
             self.load_t = wp.zeros((slots, 3), dtype=wp.int64)
             self.load_bound = wp.zeros(1, dtype=wp.float32)
@@ -439,6 +542,7 @@ class Sleep:
             self.pressed = wp.zeros(slots, dtype=wp.int32)
             self.moving = wp.zeros(slots, dtype=wp.int32)
             self._no_forces = wp.zeros(0, dtype=wp.float32)
+            self._no_index = wp.zeros(0, dtype=wp.int32)
             self._no_wrenches = wp.zeros(0, dtype=wp.spatial_vector)
         # Whether a collision pipeline filters by the law (:meth:`collision_sleep_filter` handed its arrays out): a tree
         # falls asleep only at a pass that filters by it, so without one the law neither holds nor counts.
@@ -455,8 +559,9 @@ class Sleep:
         are read again into the same arrays, and every tree wakes. A model built with no tree that can rest keeps
         none."""
         layout = self.layout(self.solver)
-        for name in ("shape_sleep_index", "slot_never", "body_slot", "dof_slot", "body_agent"):
+        for name in ("shape_sleep_index", "slot_never", "body_slot", "dof_slot", "test_order"):
             getattr(self, name).assign(layout[name])
+        self.test_split = layout["test_split"]
         self.wake(None)
 
     @staticmethod
@@ -503,7 +608,6 @@ class Sleep:
         slots = world_count * width
         slot_never = np.ones(slots, dtype=np.int32)
         slot_never[slot] = never.astype(np.int32)
-        resting = np.where(never, -1, slot).astype(np.int32)
 
         def members(of_tree):
             keep = of_tree >= 0
@@ -529,8 +633,18 @@ class Sleep:
         on_tree = (tree_of >= 0) & ~(on_body & kinematic_body[np.maximum(shape_body, 0)])
         index[on_tree, 0] = world[tree_of[on_tree]]
         index[on_tree, 1] = rank[tree_of[on_tree]]
-        body_slot = np.where(body_tree >= 0, resting[np.maximum(body_tree, 0)], -1).astype(np.int32)
+        body_slot = np.where(body_tree >= 0, slot[np.maximum(body_tree, 0)], -1).astype(np.int32)
+        # The rest test's one launch of two shapes, by the law's own split (``test_order``, every slot once): the trees
+        # that can rest a thread each, then the trees that never rest (agents) a lane group each, its lanes the widest
+        # agent's coordinates or bodies (a power of two up to a warp; one on the CPU), then the empty slots.
+        bodies, dofs = np.diff(slot_body_start), np.diff(slot_dof_start)
+        rest, agents = slot_never == 0, (slot_never != 0) & (bodies > 0)
+        widest = int(max(bodies[agents].max(initial=1), dofs[agents].max(initial=1)))
+        lanes = min(1 << max(widest - 1, 0).bit_length(), 32) if wp.get_device(model.device).is_cuda else 1
+        test_order = np.concatenate([np.flatnonzero(m) for m in (rest, agents, ~rest & ~agents)]).astype(np.int32)
         return {
+            "test_order": test_order,
+            "test_split": (int(rest.sum()), int(agents.sum()), lanes),
             "shape": (world_count, width),
             "shape_sleep_index": index,
             "slot_never": slot_never,
@@ -540,10 +654,7 @@ class Sleep:
             "slot_dof_start": slot_dof_start,
             "slot_dofs": slot_dofs,
             "body_slot": body_slot,
-            "body_agent": np.where(
-                kinematic_body, int(KINEMATIC_AGENT), np.where((body_tree >= 0) & (body_slot < 0), int(AGENT), 0)
-            ).astype(np.int32),
-            "dof_slot": np.where(dof_tree >= 0, resting[np.maximum(dof_tree, 0)], -1).astype(np.int32),
+            "dof_slot": np.where(dof_tree >= 0, slot[np.maximum(dof_tree, 0)], -1).astype(np.int32),
         }
 
     def collision_sleep_filter(self) -> tuple[wp.array, wp.array]:
@@ -551,6 +662,16 @@ class Sleep:
         from here on the law holds and counts (``filtered``)."""
         self.filtered = True
         return self.shape_sleep_index, self.tree_asleep
+
+    @staticmethod
+    def sides(solver) -> tuple[wp.array, wp.array]:
+        """The contact admission's view of the law (:func:`.row_slots._admit_contact`: a side on an asleep tree is a
+        static side): the shapes' sleep index and the live sleep state where a pipeline filters by the law, else empty
+        arrays (no tree is asleep)."""
+        rest = solver.sleep
+        if rest is not None and rest.filtered:
+            return rest.shape_sleep_index, rest.tree_asleep
+        return solver.no_sleep_sides
 
     def hold(self, v_out: wp.array) -> None:
         """Zero the solved velocity of every asleep tree (after the sweep, before the finish), where a pipeline filters
@@ -596,7 +717,7 @@ class Sleep:
                     model.shape_body,
                     solver.laws.shape_material_mu,
                     self.body_slot,
-                    self.body_agent,
+                    model.body_flags,
                     state_out.body_qd,
                     self.moving,
                     self.trees,
@@ -625,31 +746,54 @@ class Sleep:
                 extent=contacts.rigid_contact_count,
                 max_blocks=placement.contact_capacity_blocks,
             )
-        joint_f = getattr(control, "joint_f", None) if control is not None else None
-        body_f = state_in.body_f
-        wp.launch(
-            _rest_test,
-            dim=self.slot_never.shape[0],
-            inputs=[
-                self.slot_never,
-                self.slot_mass,
-                self.slot_body_start,
-                self.slot_bodies,
-                self.slot_dof_start,
-                self.slot_dofs,
-                state_out.body_q,
-                state_out.body_qd,
-                self._no_wrenches if body_f is None else body_f,
-                model.body_mass,
-                model.body_inertia,
-                self._no_forces if joint_f is None else joint_f,
-                self.trees,
-                SLEEP_SPEED * SLEEP_SPEED,
-                STICK,
-            ],
-            outputs=[self.load_n, self.load_t, self.load_unit, self.pressed, self.moving, self.tree_asleep],
-            device=device,
+        joint_f, target_q, target_qd = (
+            (None, None, None)
+            if control is None
+            else (control.joint_f, control.joint_target_q, control.joint_target_qd)
         )
+        target_index = solver.factor.drive_target_index_by_dof
+        body_f = state_in.body_f
+        rest, agents, lanes = self.test_split
+        rest_threads = (rest + 31) // 32 * 32 if wp.get_device(device).is_cuda else rest
+        if rest + agents > 0:
+            wp.launch(
+                _rest_test,
+                dim=rest_threads + agents * lanes,
+                inputs=[
+                    self.test_order,
+                    rest,
+                    rest_threads,
+                    lanes,
+                    self.slot_never,
+                    self.slot_mass,
+                    self.slot_body_start,
+                    self.slot_bodies,
+                    self.slot_dof_start,
+                    self.slot_dofs,
+                    state_out.body_q,
+                    state_out.body_qd,
+                    self._no_wrenches if body_f is None else body_f,
+                    model.body_mass,
+                    model.body_inertia,
+                    self._no_forces if joint_f is None else joint_f,
+                    self._no_forces if target_q is None else target_q,
+                    self._no_forces if target_qd is None else target_qd,
+                    self._no_index if target_index is None else target_index,
+                    self.trees,
+                    SLEEP_SPEED * SLEEP_SPEED,
+                    STICK,
+                ],
+                outputs=[
+                    self.load_n,
+                    self.load_t,
+                    self.load_unit,
+                    self.pressed,
+                    self.moving,
+                    self.tree_asleep,
+                    self.command,
+                ],
+                device=device,
+            )
 
     def wake(self, world_mask: wp.array | None) -> None:
         """Wake every tree of the worlds ``world_mask`` selects (``None``: every tree), its quiet count restarted."""

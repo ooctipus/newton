@@ -1645,7 +1645,9 @@ def count_units(
     world = candidate_worlds[item]
     end = wp.min(mf_contact_rows_end[world], wp.min(mf_constraint_count[world], mf_rows))
     first = chunk * wp.block_dim()
-    if (end < min_units and wp.min(constraint_count[world], dense_rows) <= _SWEEP_WARPS) or (first >= end and chunk > 0):
+    if (end < min_units and wp.min(constraint_count[world], dense_rows) <= _SWEEP_WARPS) or (
+        first >= end and chunk > 0
+    ):
         return
     head = int(0)
     row = first + t

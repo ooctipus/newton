@@ -33,7 +33,7 @@ def _run(model, steps, bind=True, on_step=None):
     poses, asleep = [], []
     for step in range(steps):
         if on_step is not None:
-            on_step(step, solver, s0)
+            on_step(step, solver, s0, control)
         pipeline.collide(s0, contacts, dt=_DT / _SUBSTEPS)
         for _ in range(_SUBSTEPS):
             solver.step(s0, s1, control, contacts, _DT / _SUBSTEPS)
@@ -123,9 +123,11 @@ class TestFeatherPGSSleep(unittest.TestCase):
         self.assertFalse(asleep[:, 0].any(), "the driven link never sleeps")
         self.assertTrue(asleep[-1, 1], "the box beside it does")
 
-    def test_a_box_a_driven_body_holds_never_sleeps(self):
-        # A box resting on a platform that a drive holds still is loaded by it, not at rest (as a part a gripper
-        # holds): its count restarts while the platform touches it. A box beside it on the ground sleeps.
+    def test_a_box_on_a_still_driven_body_rests_until_it_is_commanded(self):
+        # A platform a drive holds still is resting load: the box on it sleeps, as the box beside it on the ground
+        # does. A new drive target 1 cm up commands the platform: the pass after the command wakes the box, which
+        # rides the platform up without sinking into it (an asleep box is a static side to a still platform), then
+        # rests on it again.
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         platform = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
@@ -143,12 +145,22 @@ class TestFeatherPGSSleep(unittest.TestCase):
         builder.add_shape_box(held, hx=_H, hy=_H, hz=_H)
         free = builder.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, _H), wp.quat_identity()))
         builder.add_shape_box(free, hx=_H, hy=_H, hz=_H)
-        _, asleep, _ = _run(builder.finalize(device="cpu"), 40)
-        self.assertFalse(asleep[:, held].any())
-        self.assertTrue(asleep[-1, free])
+
+        def raise_at(step, solver, state, control):
+            if step == 40:
+                control.joint_target_q.assign(np.array([0.01], dtype=np.float32))
+
+        poses, asleep, _ = _run(builder.finalize(device="cpu"), 100, on_step=raise_at)
+        self.assertTrue(asleep[39, held], "the box on the still platform sleeps")
+        self.assertTrue(asleep[39, free])
+        self.assertFalse(asleep[41:50, held].any(), "the pass after the command wakes it")
+        gap = (poses[:, held, 2] - _H) - (poses[:, platform, 2] + 0.01)
+        self.assertGreater(gap.min(), -1.0e-4, "the box never sinks into the platform")
+        self.assertGreater(poses[-1, held, 2] - poses[39, held, 2], 0.009, "it rides the platform up")
+        self.assertTrue(asleep[-1, held], "and rests on it again")
 
     def test_a_reset_wakes_its_worlds(self):
-        def reset_at(step, solver, state):
+        def reset_at(step, solver, state, control):
             if step == 30:
                 solver.reset(state, wp.array([True], dtype=wp.bool, device="cpu"))
 
@@ -168,7 +180,7 @@ class TestFeatherPGSSleep(unittest.TestCase):
         builder.replicate(world, 2)
         model = builder.finalize(device="cpu")
 
-        def lower_gravity(step, solver, state):
+        def lower_gravity(step, solver, state, control):
             if step == 40:
                 gravity = model.gravity.numpy()
                 gravity[1, 2] *= 0.5
