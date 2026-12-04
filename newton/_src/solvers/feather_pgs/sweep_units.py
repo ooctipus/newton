@@ -151,8 +151,11 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
     rows, a tree's limits), each run once the latest earlier run on each of its sides ran. Rows on other sides share
     no coordinate, so every coordinate takes the same updates in the same order as one warp walking the line: the
     same arithmetic, bit for bit. A run's sides are its first row's (their first world coordinates, -1 for none); its
-    warp is its first side's (a Fibonacci hash of the side's first coordinate over the warps), so a tree's runs follow
-    one another on one warp and wait for no other.
+    warp is its first side's (its tree's), so a tree's runs follow one another on one warp and wait for no other. The
+    trees take the warps by their rank in run order, from the last warp the runs spread over down: the islands' units
+    take the group's blocks from the first, so the two meet only when the warps run out, and while the trees number no
+    more than the warps the busiest warp holds one tree (a hash of the side stacked two to five trees on some warps with
+    about as many trees as warps, and the sweep waits for its busiest warp: the 1,024-robot warehouse 18% slower).
 
     The block's threads find the runs' first rows by a block scan, then each run's latest earlier run on each side
     (:func:`latest`, which the kernel declares: the block's threads a batch of runs at a time) and, a thread a run in
@@ -172,6 +175,30 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
         }};
         const int chunk = (m_dense + (int)blockDim.x - 1) / (int)blockDim.x;
         const int lo = min(tid * chunk, m_dense), hi = min(lo + chunk, m_dense);
+        // A count a thread's place among the block's, the threads in order (a block scan; each warp's sum in the line's
+        // scan words, the total in the last).
+        const auto SCAN = [&](const int count) -> int {{
+            int scan = count;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {{
+                const int y = __shfl_up_sync(0xffffffffu, scan, o);
+                if (lane >= o) scan += y;
+            }}
+            __syncthreads();
+            if (lane == 31) run_scan[warp] = scan;
+            __syncthreads();
+            if (tid == 0) {{
+                int total = 0;
+                for (int w = 0; w < (int)(blockDim.x >> 5); ++w) {{
+                    const int t = run_scan[w];
+                    run_scan[w] = total;
+                    total += t;
+                }}
+                run_scan[32] = total;
+            }}
+            __syncthreads();
+            return run_scan[warp] + scan - count;
+        }};
         int opens = 0;
         int2 before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
         for (int row = lo; row < hi; ++row) {{
@@ -179,33 +206,15 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
             opens += here.x != before.x || here.y != before.y;
             before = here;
         }}
-        int scan = opens;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {{
-            const int y = __shfl_up_sync(0xffffffffu, scan, o);
-            if (lane >= o) scan += y;
-        }}
-        if (lane == 31) run_scan[warp] = scan;
-        __syncthreads();
-        if (tid == 0) {{
-            int total = 0;
-            for (int w = 0; w < (int)(blockDim.x >> 5); ++w) {{
-                const int t = run_scan[w];
-                run_scan[w] = total;
-                total += t;
-            }}
-            run_scan[32] = total;
-            run_line[0] = total;
-        }}
-        __syncthreads();
-        int at = run_scan[warp] + scan - opens;
+        int at = SCAN(opens);
+        const int runs = run_scan[32];
+        if (tid == 0) run_line[0] = runs;
         before = lo > 0 && lo < hi ? SIDES(lo - 1) : make_int2(-2, -2);
         for (int row = lo; row < hi; ++row) {{
             const int2 here = SIDES(row);
             if (here.x != before.x || here.y != before.y) RUN(at++, 0) = row;
             before = here;
         }}
-        const int runs = run_scan[32];
         __syncthreads();
         // No run yet on any of their sides (the latest table's rows from zero), and none marked.
         for (int k = tid; k < runs; k += (int)blockDim.x) {{
@@ -247,13 +256,35 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
             run_line[1] = ({spreads}) && m_dense > path * {SWEEP_WARPS} ? 1 : 0;
         }}
         __syncthreads();
-        // Each run's warp: its first side's (a Fibonacci hash of the side's first coordinate over the warps it spreads
-        // over), so a tree's runs follow one another on one warp.
+        // Each run's warp: its tree's (its first side's), by the tree's rank among the line's trees in run order counted
+        // from the last warp the runs spread over down, so a tree's runs follow one another on one warp and no warp
+        // takes a second tree before every warp has one. A run's tree opens at its earliest run with its first side
+        // (the chain of latest earlier runs on that side, walked back): the opener's mark -1, a later run's -2 less its
+        // opener; the openers' ranks by a block scan, a chunk of runs a thread; the later runs copy their opener's warp.
         const int spread = run_line[1] != 0 ? {group} * {SWEEP_WARPS} : {SWEEP_WARPS};
-        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+        const auto FIRST = [&](const int2 two) -> int {{ return two.x >= 0 ? two.x : max(two.y, 0); }};
+        const int run_chunk = (runs + (int)blockDim.x - 1) / (int)blockDim.x;
+        const int run_lo = min(tid * run_chunk, runs), run_hi = min(run_lo + run_chunk, runs);
+        int trees = 0;
+        for (int k = run_lo; k < run_hi; ++k) {{
             const int2 two = SIDES(RUN(k, 0));
-            const unsigned side = (unsigned)(two.x >= 0 ? two.x : max(two.y, 0));
-            RUN(k, 4) = (int)(((unsigned long long)(side * 0x9E3779B1u) * (unsigned)spread) >> 32);
+            const int side = FIRST(two);
+            int opener = -1;
+            for (int p = two.x == side ? RUN(k, 1) : RUN(k, 2); p >= 0;) {{
+                const int2 sides = SIDES(RUN(p, 0));
+                if (FIRST(sides) == side) opener = p;
+                p = sides.x == side ? RUN(p, 1) : RUN(p, 2);
+            }}
+            RUN(k, 4) = -2 - opener;
+            trees += opener < 0;
+        }}
+        int rank = SCAN(trees);
+        for (int k = run_lo; k < run_hi; ++k)
+            if (RUN(k, 4) == -1) RUN(k, 4) = spread - 1 - rank++ % spread;
+        __syncthreads();
+        for (int k = tid; k < runs; k += (int)blockDim.x) {{
+            const int opener = -2 - RUN(k, 4);
+            if (opener >= 0) RUN(k, 4) = RUN(opener, 4);
         }}
         __syncthreads();
         // A latest earlier run on the run's own warp ran before it there, in order: the run waits only for the others.
