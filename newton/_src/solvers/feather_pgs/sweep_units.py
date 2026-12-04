@@ -412,6 +412,7 @@ def slot_layout(torsion: bool) -> SlotLayout:
 
 _RING_MEMBERS = wp.constant(RING_MEMBERS)
 _ROW_CONTACT = wp.constant(int(ROW_CONTACT))
+_SWEEP_WARPS = wp.constant(SWEEP_WARPS)
 
 SLOT_FIELDS = FieldGroup(
     # A world's block of each, from its slot's first entry: field f of its unit at place p at (first * fields) + f *
@@ -746,27 +747,40 @@ DENSE_RUN_LINE
     const auto DENSE_RUNS = [&](const bool spreads) {
 DENSE_RUN_BUILD
     };
+    // The claim: a world whose units fit the pool takes the colored mapping where the rule takes its units, or where
+    // its dense rows' runs are wider than its block (WIDE: their rows past the sweep block's warps times their critical
+    // path, the measure TAKES_GROUP's runs read), with any number of units, none included. It builds its runs where it
+    // may take it (``runs_may``: the rule, or more dense rows than the block's warps, a run a row at least).
+    const bool runs_may = m_dense > SWEEP_WARPS;
+    const auto WIDE = [&]() -> bool {
+        return runs_may && m_dense > *reinterpret_cast<volatile int*>(&run_line[2]) * SWEEP_WARPS;
+    };
     if (pass_words.data[0] != 0) {
         // A later step of the collision pass: the world's units, colors and form are the pass's (its rows' slots are),
-        // and only its claim and its dense rows' runs are the step's, as the build below claims it. A world that keeps
-        // its contacts' slots (``world_held``) where no step adds a row (KEPT_RUNS: no limit rows) keeps the pass's
-        // runs too, and clears only their marks (the sweep's stamps restart each step).
+        // and only its claim and its dense rows' runs are the step's. A world that keeps its contacts' slots
+        // (``world_held``) where no step adds a row (KEPT_RUNS: no limit rows) keeps the last step's runs (its claim
+        // built them there, from the same rows), and clears only their marks (the sweep's stamps restart each step).
         if (rank > 0) return;
         const int units = unit_count.data[world];
-        const bool colored = end >= MIN_UNITS && units <= room && COLORED(units, color_count.data[world]);
-        if (colored && KEPT_RUNS && world_held.data[world] != 0) {
-            if (m_dense > 0) {
-                for (int k = tid; k < run_line[0]; k += (int)blockDim.x) RUN(k, 3) = 0;
+        const bool rule = end >= MIN_UNITS && COLORED(units, color_count.data[world]);
+        if (units <= room && (rule || runs_may)) {
+            if (KEPT_RUNS && world_held.data[world] != 0) {
+                if (m_dense > 0) {
+                    for (int k = tid; k < run_line[0]; k += (int)blockDim.x) RUN(k, 3) = 0;
+                }
+            } else {
+                DENSE_RUNS(sweep_blocks > 1 && GROUP_WORD != 0);
             }
-        } else if (colored) {
-            DENSE_RUNS(sweep_blocks > 1 && GROUP_WORD != 0);
         }
+        const bool colored = units <= room && (rule || WIDE());
         if (tid == 0) {
             APPEND_CLAIM(colored ? colored_bucket : GENERAL_CLAIM)
         }
         return;
     }
-    if (end < MIN_UNITS) {
+    if (end < MIN_UNITS && !runs_may) {
+        // Fewer contact rows than the rule's units and dense rows no wider than the block: no units, the one-warp
+        // sweep. A world whose runs may be wide builds its units whatever their count, none included.
         if (rank == 0 && tid == 0) {
             unit_count.data[world] = 0;
             color_count.data[world] = 0;
@@ -1246,13 +1260,14 @@ LEVEL_PASS
     // The world's form at the pass where it takes the colored mapping, after its first block built its dense rows'
     // runs (the step's): its group of blocks where its units' colors or its runs are wider than its block
     // (TAKES_GROUP); its form's word (GROUP_WORD) at the build's end, once its runs are counted.
-    const bool colored = COLORED(units, colors);
-    if (colored && rank == 0) DENSE_RUNS(sweep_blocks > 1);
+    // A world the rule refuses takes it where its dense rows' runs are wide (WIDE, read after the meet).
+    const bool rule = COLORED(units, colors);
+    if ((rule || runs_may) && rank == 0) DENSE_RUNS(sweep_blocks > 1);
     bool takes = false;
-    if (sweep_blocks > 1) {
-        GROUP_MEET();
+    if (sweep_blocks > 1) GROUP_MEET();
+    const bool colored = rule || WIDE();
+    if (sweep_blocks > 1)
         takes = colored && TAKES_GROUP(units, world_colors, m_dense > 0 && *reinterpret_cast<volatile int*>(&run_line[1]) != 0);
-    }
     // Islands to blocks, where the world takes its sweep's group of ``sweep_blocks`` blocks (``takes``; the block form
     // reads no islands) and every island's units
     // fit a block's threads at each of the world's colors, each island a block by its first place (whole islands,
@@ -1508,6 +1523,7 @@ def build_units_kernel(
         f"#define TAKES_GROUP(N_UNITS, N_COLORS, RUNS) {takes_group('N_UNITS', 'N_COLORS', 'RUNS')}\n"
         f"#define TAKES_ROUNDS(OPEN, PUSHING, RUNS) {takes_rounds('OPEN', 'PUSHING', 'RUNS')}\n"
         f"#define GROUP_WORD {group_word()}\n#define DENSE_ROWS {int(dense_rows)}\n#define RUN_LATER ({RUN_LATER})\n"
+        f"#define SWEEP_WARPS {SWEEP_WARPS}\n"
         f"#define ROW_SIDES_LINE {line_size('row_sides')}\n#define KEPT_RUNS {int(kept_runs)}\n"
         f"#define THREADS {32 * BUILD_WARPS}\n#define NODES {dofs // 6 + 1}\n"
         f"#define CONTACT {int(ROW_CONTACT)}\n#define FRICTION {int(ROW_FRICTION)}\n"
@@ -1521,7 +1537,7 @@ def build_units_kernel(
         .replace("DENSE_RUN_BUILD", indent(dense_run_build(spreads="spreads", group="sweep_blocks"), "    "))
         .replace(
             "#endif",
-            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef TAKES_ROUNDS\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef KEPT_RUNS\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
+            "#undef MF_ROWS\n#undef FREE_WORDS\n#undef MIN_UNITS\n#undef COLORED\n#undef TAKES_GROUP\n#undef TAKES_ROUNDS\n#undef GROUP_WORD\n#undef RUN_LATER\n#undef SWEEP_WARPS\n#undef DENSE_ROWS\n#undef ROW_SIDES_LINE\n#undef KEPT_RUNS\n#undef WARPS\n#undef THREADS\n#undef NODES\n"
             "#undef CONTACT\n#undef FRICTION\n#undef ROW_PARENT\n#undef ROW_DOFS\n#undef GENERAL_CLAIM\n#endif",
         )
     )
@@ -1609,13 +1625,16 @@ def count_units(
     free_words: int,
     mf_rows: int,
     min_units: int,
+    constraint_count: wp.array[int],
+    dense_rows: int,
     chunks: int,
     pass_words: wp.array[wp.int32],
     slot_need: wp.array[wp.int32],
 ):
     """Each candidate world's units, as the unit builder counts them (a contact normal row among its free rows before
-    their contact rows' end; none under ``min_units`` such rows), and one more: its entries of the pool, added at its
-    slot (``slot_need``, zero beforehand). A candidate's ``chunks`` blocks of :data:`PLACE_THREADS` (launch tiled over
+    their contact rows' end; none under ``min_units`` such rows unless its ``constraint_count`` dense rows, at most
+    ``dense_rows``, pass the sweep block's warps, where its dense rows' runs may take the colored mapping), and one
+    more: its entries of the pool, added at its slot (``slot_need``, zero beforehand). A candidate's ``chunks`` blocks of :data:`PLACE_THREADS` (launch tiled over
     the slots and the blocks that fill the device, :func:`.core.execution.fill_lanes`) stride over its live rows, a
     thread a row at a time, and each adds its count once, so a world of many rows counts them over the device, not on
     one block, and the launch follows the device, not the row capacity. A later step of the collision pass keeps the
@@ -1626,7 +1645,7 @@ def count_units(
     world = candidate_worlds[item]
     end = wp.min(mf_contact_rows_end[world], wp.min(mf_constraint_count[world], mf_rows))
     first = chunk * wp.block_dim()
-    if end < min_units or first >= end:
+    if (end < min_units and wp.min(constraint_count[world], dense_rows) <= _SWEEP_WARPS) or (first >= end and chunk > 0):
         return
     head = int(0)
     row = first + t
@@ -1790,6 +1809,7 @@ class ColoredUnits:
         self.group = int(group)
         self.island_first = wp.zeros((self.world_count, self.group + 4), dtype=wp.int32, device=device)
         self.dense_runs, self.dense_run_rows, dense_rows = dense_runs
+        self.dense_rows = int(dense_rows)
         self.world_offset = world_offset
         self.rule = rule
         # The free rows' records, packed or split (row_metadata.split_records): the builder, the count and the stage
@@ -1856,6 +1876,8 @@ class ColoredUnits:
                 self.free_words,
                 self.mf_rows,
                 int(self.rule.min_units),
+                constraint_count,
+                self.dense_rows,
                 self.count_chunks,
                 pass_words,
             ],

@@ -648,6 +648,61 @@ class TestColoredSweep(unittest.TestCase):
                 np.testing.assert_array_equal(held, built, err_msg=f"{name} limits={limits}")
             self.assertTrue(np.isfinite(runs[0][0]).all())
 
+    def test_wide_dense_runs_take_the_colored_form_without_units(self):
+        """A world whose free bodies touch nothing (the boxes aloft, as asleep ones) has no units, but its trees' dense
+        rows' runs are wider than its block (150 hinged pairs on the ground): it takes the colored mapping for its runs
+        alone, no colors, on its block or over its group, and a collision pass's later steps keep its runs (a pass
+        every four steps). Each tree's rows keep their order on every form, so the published motion is the one-warp
+        sweep's (pinned: no units), bit for bit."""
+        self._wide_runs_take_the_colored_form(_hinged_pairs(self.device, pairs=150, aloft=True), units=0)
+
+    def test_wide_dense_runs_take_the_colored_form_with_few_units(self):
+        """As :meth:`test_wide_dense_runs_take_the_colored_form_without_units`, with four free boxes on the ground (16
+        contact rows, under the rule's 32 units): the world takes the colored mapping for its runs and solves its few
+        units there. The colored unit visit is not the one-warp sweep's arithmetic for free contacts (a rounding
+        change): the grounded boxes rest on the ground and every pose stays within 1e-5 m of the one-warp sweep's."""
+        self._wide_runs_take_the_colored_form(_hinged_pairs(self.device, pairs=150, aloft=True, grounded=4), units=16)
+
+    def _wide_runs_take_the_colored_form(self, model, units: int):
+        runs = []
+        for pins in ({"velocity": "global"}, {"velocity": "global", "world_group": False}, {"units": False}):
+            solver = SolverFeatherPGS(
+                model, pins=SolverFeatherPGS.Pins(**pins), mf_max_constraints=16_384, dense_max_constraints=4_096
+            )
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            control = model.control()
+            for i in range(30):
+                src, dst = states[i % 2], states[(i + 1) % 2]
+                if i % 4 == 0:
+                    pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 1.0 / 240.0)
+            if pins.get("units", True):
+                colored = solver.sweep.colored_units
+                host = colored.host()
+                self.assertEqual(int(host["unit_count"][0]), units)
+                self.assertEqual(int(host["color_count"][0]) > 0, units > 0)
+                count, items = colored.claims.bucket(colored.colored)
+                self.assertEqual(items.numpy()[: int(count.numpy()[0])].tolist(), [0], "the colored bucket holds it")
+                form = int(colored.island_first.numpy()[0, -1])
+                self.assertEqual(form, int(solver.sweep.world_blocks > 1), "the runs take the group where it is built")
+            runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
+        self.assertTrue(np.isfinite(runs[0][0]).all())
+        if units:
+            start = model.body_q.numpy()
+            grounded = (start[:, 2] < 0.5) & np.isclose(np.mod(start[:, 0], 0.5), 0.25)
+            for body_q, _ in runs:
+                np.testing.assert_allclose(body_q[grounded, 2], start[grounded, 2], atol=1e-3, err_msg="grounded box")
+            for body_q, _ in runs[:-1]:
+                np.testing.assert_allclose(body_q, runs[-1][0], rtol=0.0, atol=1e-5, err_msg="body_q")
+            return
+        for other in runs[1:]:
+            for name, a, b in zip(("body_q", "body_qd"), runs[0], other, strict=True):
+                np.testing.assert_array_equal(a, b, err_msg=name)
+
     def test_boxes_on_trees_take_the_world_group(self):
         """Where a free box holds a tree's dense rows and a unit (a second box stacked on each hinged pair's box), the
         group form's warps take their dense rows' runs and then their units in one sweep, a box's first unit waiting
@@ -850,9 +905,9 @@ def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
     test.assertGreater(len(set(warps.tolist())), 1)
 
 
-def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05):
+def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05, lift: float = 0.0):
     """A hinged box pair (an articulation: a free root and a hinged child) lying on the ground at ``(x, y)``, a free box
-    on its root: its contacts are dense rows, a run of them a tree."""
+    on its root (``lift`` above it): its contacts are dense rows, a run of them a tree."""
     root = builder.add_link(xform=wp.transform((x, y, half), wp.quat_identity()), mass=1.0)
     builder.add_shape_box(root, hx=half, hy=half, hz=half)
     child = builder.add_link(xform=wp.transform((x + 2.2 * half, y, half), wp.quat_identity()), mass=1.0)
@@ -868,25 +923,28 @@ def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05):
         ),
     ]
     builder.add_articulation(joints)
-    body = builder.add_body(xform=wp.transform((x, y, 3.0 * half + 0.001), wp.quat_identity()))
+    body = builder.add_body(xform=wp.transform((x, y, 3.0 * half + 0.001 + lift), wp.quat_identity()))
     builder.add_shape_box(body, hx=half, hy=half, hz=half)
 
 
-def _hinged_pairs(device, pairs: int, spheres: int = 0, stacked: bool = False):
+def _hinged_pairs(device, pairs: int, spheres: int = 0, stacked: bool = False, aloft: bool = False, grounded: int = 0):
     """One world of ``pairs`` hinged box pairs (:func:`add_hinged_pair`) lying on the ground apart and, between pairs,
     a free box or ``spheres`` free spheres far from every other body (a contact each). ``stacked``: a second free box
-    on each pair's free box, whose contact with it is a unit of a body that also holds the tree's dense rows."""
+    on each pair's free box, whose contact with it is a unit of a body that also holds the tree's dense rows.
+    ``aloft``: every free box a metre up or more, apart from every other body past the contact margin for an eighth
+    of a second, but the ``grounded`` first boxes between pairs, on the ground."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     half = 0.05
     for k in range(pairs):
         x = 0.5 * k
-        add_hinged_pair(builder, x, half=half)
+        add_hinged_pair(builder, x, half=half, lift=1.0 if aloft else 0.0)
         if stacked:
             body = builder.add_body(xform=wp.transform((x, 0.0, 5.0 * half + 0.002), wp.quat_identity()))
             builder.add_shape_box(body, hx=half, hy=half, hz=half)
         if not spheres:
-            body = builder.add_body(xform=wp.transform((x + 0.25, 0.0, half), wp.quat_identity()))
+            lift = 3.0 if aloft and k >= grounded else half
+            body = builder.add_body(xform=wp.transform((x + 0.25, 0.0, lift), wp.quat_identity()))
             builder.add_shape_box(body, hx=half, hy=half, hz=half)
         for k_sphere in range(spheres):
             body = builder.add_body(xform=wp.transform((x + 0.25, 0.5 * (k_sphere + 1), half), wp.quat_identity()))

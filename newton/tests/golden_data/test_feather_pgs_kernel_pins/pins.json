@@ -363,7 +363,7 @@
   "sweep_routes_tiers.TierSweep[emit](72, 32, 18, '120', inkernel_response=(18, 0, 0, 0), levels=LevelLaw(law='split', budget=24), rows=32)": "c45fb9694f505e8ab92e36e3cd9cca9819c28dbe6de861199dfcf00cb7c562ae",
   "sweep_routes_tiers.TierSweep[emit](72, 32, 18, '120', inkernel_response=(18, 0, 0, 0), levels=LevelLaw(law='split', budget=24), rows=48)": "105d5c328d1ae40904635cf1fb7e275ce54931fd1e485aae50ef9434395d4fea",
   "sweep_units.clear_need": "d175d174504835a5a7f41d43e3f2ccee2d45914ee54ce31d940c7e26cecb5029",
-  "sweep_units.count_units": "42ebe76d4e1da8accc72be76f306fb6311f912943436beca164f075ae01b3148",
+  "sweep_units.count_units": "a4c6d4acff69bfe9fbd555a4696eb5a8487367388c2a022769ce4d3b319a54f6",
   "sweep_units.place_slots": "02cfc34b51662cdee8cd70c64c141e3986b65e2a205ed1f0af9e818f3c4baaf9",
   "sweep_units.stage_slots(False)": "2662cde68ca090535961983d59aa124c9479f8313c7d2e9bf3a44acdf380946a",
   "sweep_units.stage_slots(True)": "a7c197f25d37e588aebd2c48ceda46a9ba69632660a0728a750e8102cc7e777b",
