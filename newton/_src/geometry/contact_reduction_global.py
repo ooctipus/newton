@@ -793,10 +793,10 @@ def _clear_active_kernel(
 ):
     """Clear active hashtable entries, values, hydroelastic aggregates, and counters.
 
-    Small active sets assign one thread per value slot to expose enough work for
-    the GPU. Large active sets assign one thread per entry so adjacent threads
-    write adjacent elements of each slot-major value array. The active count is
-    shared by the launch, so every thread follows the same branch.
+    Small active sets assign one thread per value slot; larger sets assign one
+    thread per entry. Dense non-hydroelastic tables clear contiguous storage to
+    avoid scattered writes. The count is shared by the launch, so every thread
+    follows the same branch.
 
     Thread 0 also zeros contact_count, ht_insert_failures and buffer_overflows (no other thread in this
     kernel reads them, so there is no race). The active-slots count stored at
@@ -820,7 +820,16 @@ def _clear_active_kernel(
     # All threads read this before it is modified by the follow-up zeroing kernel.
     count = ht_active_slots[ht_capacity]
 
-    if count < wp.static(CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD):
+    if agg_force.shape[0] == 0 and count >= wp.max(1, ht_capacity / 4):
+        # At least a quarter of the table is occupied. Streaming the complete
+        # slot-major arrays avoids cache-line amplification from hashed entries.
+        entry_idx = tid
+        while entry_idx < ht_capacity:
+            ht_keys[entry_idx] = HASHTABLE_EMPTY_KEY
+            for local_idx in range(values_per_key):
+                ht_values[local_idx * ht_capacity + entry_idx] = wp.uint64(0)
+            entry_idx += num_threads
+    elif count < wp.static(CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD):
         total_work = count * values_per_key
         i = tid
         while i < total_work:

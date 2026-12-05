@@ -527,67 +527,69 @@ def test_clear_active_coalesced(test, device):
         65537,
     )
     max_active_count = max(active_counts)
-    reducer = GlobalContactReducer(
-        capacity=max_active_count,
-        device=device,
-        store_hydroelastic_data=True,
-        store_moment_data=True,
-        hashtable_size_factor=1.0,
-        enable_contact_reclamation=True,
-    )
-    ht_capacity = reducer.hashtable.capacity
-    test.assertGreaterEqual(ht_capacity, max_active_count)
+    for hydroelastic in (True, False):
+        reducer = GlobalContactReducer(
+            capacity=max_active_count,
+            device=device,
+            store_hydroelastic_data=hydroelastic,
+            store_moment_data=hydroelastic,
+            hashtable_size_factor=1.0,
+            enable_contact_reclamation=True,
+        )
+        ht_capacity = reducer.hashtable.capacity
+        test.assertGreaterEqual(ht_capacity, max_active_count)
 
-    vector_entry_arrays = (
-        reducer.agg_force,
-        reducer.agg_depth_volume,
-        reducer.weighted_pos_sum,
-        reducer.total_normal_reduced,
-    )
-    scalar_entry_arrays = (
-        reducer.weight_sum,
-        reducer.total_depth_reduced,
-        reducer.agg_moment_unreduced,
-        reducer.agg_moment_reduced,
-        reducer.agg_moment2_reduced,
-    )
-    entry_arrays = vector_entry_arrays + scalar_entry_arrays
+        vector_entry_arrays = (
+            reducer.agg_force,
+            reducer.agg_depth_volume,
+            reducer.weighted_pos_sum,
+            reducer.total_normal_reduced,
+        )
+        scalar_entry_arrays = (
+            reducer.weight_sum,
+            reducer.total_depth_reduced,
+            reducer.agg_moment_unreduced,
+            reducer.agg_moment_reduced,
+            reducer.agg_moment2_reduced,
+        )
+        entry_arrays = vector_entry_arrays + scalar_entry_arrays
 
-    for active_count in active_counts:
-        with test.subTest(active_count=active_count):
-            active_entries = np.arange(active_count, dtype=np.int32)
-            keys = np.full(ht_capacity, np.iinfo(np.uint64).max, dtype=np.uint64)
-            keys[active_entries] = np.arange(1, active_count + 1, dtype=np.uint64)
-            active_slots = np.zeros(ht_capacity + 1, dtype=np.int32)
-            active_slots[:active_count] = active_entries
-            active_slots[ht_capacity] = active_count
-            reducer.hashtable.keys.assign(keys)
-            reducer.hashtable.active_slots.assign(active_slots)
-            reducer.ht_values.fill_(wp.uint64(1))
-            reducer.contact_count.fill_(7)
-            reducer.reclaimed_contact_bits.fill_(wp.uint32(0xFFFFFFFF))
-            reducer.reclaimed_contact_cursor.fill_(5)
-            reducer.ht_insert_failures.fill_(3)
-            for values in vector_entry_arrays:
-                values.fill_(wp.vec3(1.0))
-            for values in scalar_entry_arrays:
-                values.fill_(1.0)
+        for active_count in active_counts if hydroelastic else (max_active_count,):
+            with test.subTest(active_count=active_count, hydroelastic=hydroelastic):
+                active_entries = np.arange(active_count, dtype=np.int32)
+                keys = np.full(ht_capacity, np.iinfo(np.uint64).max, dtype=np.uint64)
+                keys[active_entries] = np.arange(1, active_count + 1, dtype=np.uint64)
+                active_slots = np.zeros(ht_capacity + 1, dtype=np.int32)
+                active_slots[:active_count] = active_entries
+                active_slots[ht_capacity] = active_count
+                reducer.hashtable.keys.assign(keys)
+                reducer.hashtable.active_slots.assign(active_slots)
+                reducer.ht_values.fill_(wp.uint64(1))
+                reducer.contact_count.fill_(7)
+                reducer.reclaimed_contact_bits.fill_(wp.uint32(0xFFFFFFFF))
+                reducer.reclaimed_contact_cursor.fill_(5)
+                reducer.ht_insert_failures.fill_(3)
+                for values in vector_entry_arrays:
+                    values.fill_(wp.vec3(1.0))
+                for values in scalar_entry_arrays:
+                    values.fill_(1.0)
 
-            reducer.clear_active()
+                reducer.clear_active()
 
-            test.assertEqual(get_contact_count(reducer), 0)
-            test.assertEqual(int(reducer.ht_insert_failures.numpy()[0]), 0)
-            test.assertEqual(get_active_slot_count(reducer), 0)
-            np.testing.assert_array_equal(reducer.reclaimed_contact_bits.numpy(), 0)
-            test.assertEqual(int(reducer.reclaimed_contact_cursor.numpy()[0]), 0)
-            np.testing.assert_array_equal(
-                reducer.hashtable.keys.numpy()[active_entries],
-                np.full(active_count, np.iinfo(np.uint64).max, dtype=np.uint64),
-            )
-            cleared_values = reducer.ht_values.numpy().reshape(reducer.values_per_key, ht_capacity)[:, active_entries]
-            np.testing.assert_array_equal(cleared_values, 0)
-            for values in entry_arrays:
-                np.testing.assert_array_equal(values.numpy()[active_entries], 0.0)
+                test.assertEqual(get_contact_count(reducer), 0)
+                test.assertEqual(int(reducer.ht_insert_failures.numpy()[0]), 0)
+                test.assertEqual(get_active_slot_count(reducer), 0)
+                np.testing.assert_array_equal(reducer.reclaimed_contact_bits.numpy(), 0)
+                test.assertEqual(int(reducer.reclaimed_contact_cursor.numpy()[0]), 0)
+                np.testing.assert_array_equal(
+                    reducer.hashtable.keys.numpy()[active_entries],
+                    np.full(active_count, np.iinfo(np.uint64).max, dtype=np.uint64),
+                )
+                cleared_values = reducer.ht_values.numpy().reshape(reducer.values_per_key, ht_capacity)
+                np.testing.assert_array_equal(cleared_values[:, active_entries], 0)
+                for values in entry_arrays:
+                    if values.shape[0]:
+                        np.testing.assert_array_equal(values.numpy()[active_entries], 0.0)
 
 
 def test_export_reduced_contacts_kernel(test, device):

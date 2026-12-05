@@ -13,6 +13,8 @@ from ..geometry.collision_convex import ConvexQueryResult, create_write_convex_q
 from ..geometry.collision_core import (
     ENABLE_TILE_BVH_QUERY,
     MeshQueryCache,
+    _compute_mesh_vs_convex_query_aabb,
+    _mesh_triangle_overlaps_query,
     check_infinite_plane_bsphere_overlap,
     compute_bounding_sphere_from_aabb,
     compute_tight_aabb_from_support,
@@ -1507,6 +1509,66 @@ def create_narrow_phase_kernels_gjk_mpr_split(
 
 
 @wp.kernel(enable_backward=False)
+def reuse_mesh_triangle_candidates(
+    types: wp.array[int],
+    transforms: wp.array[wp.transform],
+    sources: wp.array[wp.uint64],
+    gaps: wp.array[float],
+    data: wp.array[wp.vec4],
+    pairs: wp.array[wp.vec2i],
+    pair_count: wp.array[int],
+    cache: MeshQueryCache,
+    triangles: wp.array[wp.vec3i],
+    triangle_count: wp.array[int],
+    misses: wp.array[wp.vec2i],
+    miss_count: wp.array[int],
+    threads: int,
+):
+    """Filter cached primitive/mesh pairs without launching a BVH-query block for every hit."""
+    for i in range(wp.tid(), wp.min(pair_count[0], pairs.shape[0]), threads):
+        pair = pairs[i]
+        mesh, other = pair[0], pair[1]
+        if mesh != cache.mesh_shape:
+            mesh, other = other, mesh
+        slot = int(-1)
+        # Hull queries retain the tiled vertex reduction; heightfields use their grid query.
+        if mesh == cache.mesh_shape and types[other] != GeoType.CONVEX_MESH and types[other] != GeoType.HFIELD:
+            slot = cache.shape_slots[other]
+        reused = False
+        if slot >= 0:
+            count = cache.counts[slot]
+            source = sources[mesh]
+            if count >= 0 and count <= wp.min(128, cache.triangles.shape[1]) and source == cache.sources[slot]:
+                threshold = gaps[mesh] + gaps[other] + data[mesh][3] + data[other][3]
+                lower, upper, center = _compute_mesh_vs_convex_query_aabb(
+                    mesh, other, transforms[mesh], transforms[other], types, data, sources, threshold
+                )
+                reused = True
+                for axis in range(3):
+                    reused = reused and lower[axis] >= cache.lower[slot][axis]
+                    reused = reused and upper[axis] <= cache.upper[slot][axis]
+                if reused:
+                    selected = wp.vec4ui(0)
+                    accepted = int(0)
+                    for j in range(count):
+                        triangle = cache.triangles[slot, j]
+                        if _mesh_triangle_overlaps_query(source, center, triangle, lower, upper):
+                            selected[j / 32] = selected[j / 32] | (wp.uint32(1) << wp.uint32(j % 32))
+                            accepted += 1
+                    if accepted > 0:
+                        offset = wp.atomic_add(triangle_count, 0, accepted)
+                        for j in range(count):
+                            if selected[j / 32] & (wp.uint32(1) << wp.uint32(j % 32)):
+                                if offset < triangles.shape[0]:
+                                    triangles[offset] = wp.vec3i(mesh, other, cache.triangles[slot, j])
+                                offset += 1
+        if not reused:
+            index = wp.atomic_add(miss_count, 0, 1)
+            if index < misses.shape[0]:
+                misses[index] = pair
+
+
+@wp.kernel(enable_backward=False)
 def narrow_phase_find_mesh_triangle_overlaps_kernel(
     shape_types: wp.array[int],
     shape_transform: wp.array[wp.transform],
@@ -2338,6 +2400,9 @@ class NarrowPhase:
         self.mesh_query_cache = mesh_query_cache or MeshQueryCache()
         if mesh_query_cache is None:
             self.mesh_query_cache.mesh_shape = -1
+        if self.mesh_query_cache.mesh_shape >= 0:
+            self.mesh_query_misses = wp.empty(max_candidate_pairs, dtype=wp.vec2i, device=device)
+            self.mesh_query_miss_count = wp.zeros(1, dtype=int, device=device)
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
         if max_mesh_mesh_pairs is not None and max_mesh_mesh_pairs < 0:
@@ -3044,6 +3109,31 @@ class NarrowPhase:
                     record_tape=False,
                 )
 
+            mesh_pairs, mesh_pair_count = self.shape_pairs_mesh, self.shape_pairs_mesh_count
+            if self.mesh_query_cache.mesh_shape >= 0:
+                self.mesh_query_miss_count.zero_()
+                wp.launch(
+                    reuse_mesh_triangle_candidates,
+                    dim=self.total_num_threads,
+                    inputs=[
+                        shape_types,
+                        shape_transform,
+                        shape_source,
+                        shape_gap,
+                        shape_data,
+                        mesh_pairs,
+                        mesh_pair_count,
+                        self.mesh_query_cache,
+                        self.triangle_pairs,
+                        self.triangle_pairs_count,
+                        self.mesh_query_misses,
+                        self.mesh_query_miss_count,
+                        self.total_num_threads,
+                    ],
+                    device=device,
+                )
+                mesh_pairs, mesh_pair_count = self.mesh_query_misses, self.mesh_query_miss_count
+
             # Launch midphase: finds overlapping triangles for both mesh and heightfield pairs
             second_dim = self.tile_size_mesh_convex if ENABLE_TILE_BVH_QUERY else 1
             wp.launch(
@@ -3061,8 +3151,8 @@ class NarrowPhase:
                     shape_heightfield_index,
                     heightfield_data,
                     heightfield_elevations,
-                    self.shape_pairs_mesh,
-                    self.shape_pairs_mesh_count,
+                    mesh_pairs,
+                    mesh_pair_count,
                     self.num_mesh_convex_blocks,
                     self.mesh_query_cache,
                 ],

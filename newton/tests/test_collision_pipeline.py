@@ -3193,6 +3193,8 @@ def test_mesh_query_cache_preserves_contacts_through_motion_and_refit(test, devi
     builder.add_shape_mesh(-1, mesh=mesh, scale=(1.5, 0.75, 1.0))
     small = builder.add_body(xform=wp.transform(wp.vec3(-0.8, 0.0, 0.025)))
     builder.add_shape_sphere(small, radius=0.03)
+    capsule = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.08)))
+    builder.add_shape_capsule(capsule, radius=0.03, half_height=0.1)
     dense = builder.add_body(xform=wp.transform(wp.vec3(0.8, 0.0, 0.1)))
     builder.add_shape_box(dense, hx=0.5, hy=0.5, hz=0.11)
     model = builder.finalize(device=device)
@@ -3240,6 +3242,8 @@ def test_mesh_query_cache_preserves_contacts_through_motion_and_refit(test, devi
     for dx, z, angle in ((0.003, 0.025, 0.0), (0.3, 0.025, 0.2), (0.301, -0.005, 0.2)):
         poses = state.body_q.numpy()
         poses[small, :3] = (-0.8 + dx, 0.0, z)
+        poses[capsule, :3] = (dx, 0.0, z + 0.055)
+        poses[capsule, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle))
         poses[dense, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle))
         state.body_q.assign(poses)
         compare()
