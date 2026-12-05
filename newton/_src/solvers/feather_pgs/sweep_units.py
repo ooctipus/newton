@@ -124,10 +124,11 @@ SWEEP_WARPS = GROUP_WARPS
 """Warps of the colored sweep's block (:data:`.sweep_routes.COLORED_THREADS`), each of which takes a dense run."""
 
 
-def run_head_words(max_world_dofs: int) -> int:
+def run_head_words(max_world_dofs: int, group: int) -> int:
     """Words of a world's head of :func:`dense_run_build`: :data:`RUN_HEAD`, then each side's latest run (by its first
-    coordinate). The runs' records are the row store's (:data:`RUN_WORDS` a row), so the head holds no capacity's."""
-    return RUN_HEAD + int(max_world_dofs)
+    coordinate), then each warp's stretch of the runs, two words a warp of the world's ``group`` of blocks. The runs'
+    records are the row store's (:data:`RUN_WORDS` a row), so the head holds no capacity's."""
+    return RUN_HEAD + int(max_world_dofs) + 2 * max(int(group), 1) * SWEEP_WARPS
 
 
 def dense_run_line(line: str = "line") -> str:
@@ -137,6 +138,9 @@ def dense_run_line(line: str = "line") -> str:
     return f"""    int* const run_line = dense_runs.data + (size_t)world * dense_runs.shape[1];
     int* const run_scan = run_line + 3;
     int* const run_last = run_line + {RUN_HEAD};
+    // A warp's stretch of the runs, the first it takes and one past its last (none: the first past the last), two words
+    // a warp of the world's group at the head's end, the first warp's last.
+    const auto RUN_SPAN = [&](const int of_warp) -> int* {{ return run_line + dense_runs.shape[1] - 2 * (of_warp + 1); }};
     // The runs' records, a row's slot a run of the world's line in the row store (its run of the arena where its rows
     // pass its home line): the store maps the lines the rows take, not the capacity's.
     int* const run_rec = dense_run_rows.data + (size_t){line} * {line_size("dense_run_rows")};
@@ -163,7 +167,8 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
     Where the world takes its ``group`` of blocks (``spreads``, native) and the runs' rows pass the critical path times
     the sweep block's warps (a sweep of the runs takes about the larger of their rows over the warps and their critical
     path, the list schedule's bound), the runs spread over every warp of the group (the head's second word); else over
-    the block's. ``alone``: the condition of the block that builds (a native prefix, ``"rank == 0 && "``)."""
+    the block's. Each warp of the group gets its stretch of the runs (``RUN_SPAN``), which is all the sweep reads of
+    the list. ``alone``: the condition of the block that builds (a native prefix, ``"rank == 0 && "``)."""
     return f"""    if ({alone}m_dense > 0) {{
         // The rows that open a run (their sides differ from the row's before), a chunk of rows a thread, then their
         // places by a block scan (each warp's count in the line's scan words).
@@ -216,12 +221,17 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
             before = here;
         }}
         __syncthreads();
-        // No run yet on any of their sides (the latest table's rows from zero), and none marked.
+        // No run yet on any of their sides (the latest table's rows from zero), none marked, and no warp of the group
+        // with a stretch.
         for (int k = tid; k < runs; k += (int)blockDim.x) {{
             const int2 two = SIDES(RUN(k, 0));
             if (two.x >= 0) run_last[two.x] = 0;
             if (two.y >= 0) run_last[two.y] = 0;
             RUN(k, 3) = 0;
+        }}
+        for (int w = tid; w < {group} * {SWEEP_WARPS}; w += (int)blockDim.x) {{
+            RUN_SPAN(w)[0] = runs;
+            RUN_SPAN(w)[1] = 0;
         }}
         __syncthreads();
         // Each run's latest earlier run on each side (LATEST, the runs in order), then its chain's end, its longest chain
@@ -288,10 +298,15 @@ def dense_run_build(*, alone: str = "", spreads: str = "false", group: str = "1"
         }}
         __syncthreads();
         // A latest earlier run on the run's own warp ran before it there, in order: the run waits only for the others.
+        // Each warp's stretch bounds its runs: a tree takes its warp by its rank in run order, so a warp's runs lie in
+        // one stretch of the list, and the sweep reads that stretch (a warp scanning the whole list paid 13 us a sweep
+        // for it in the 1,024-robot warehouse, a warp that held no run as much as any other).
         for (int k = tid; k < runs; k += (int)blockDim.x) {{
             const int own = RUN(k, 4), prev_a = RUN(k, 1), prev_b = RUN(k, 2);
             if (prev_a >= 0 && RUN(prev_a, 4) == own) RUN(k, 1) = -1;
             if (prev_b >= 0 && RUN(prev_b, 4) == own) RUN(k, 2) = -1;
+            atomicMin(&RUN_SPAN(own)[0], k);
+            atomicMax(&RUN_SPAN(own)[1], k + 1);
         }}
         __syncthreads();
     }}

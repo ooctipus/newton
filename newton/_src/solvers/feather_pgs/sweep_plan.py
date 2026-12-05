@@ -1184,13 +1184,13 @@ class Sweep:
 
     def _dense_runs(self, colored: SweepConfig) -> tuple[wp.array, wp.array]:
         """A colored block's dense rows' runs (:func:`.sweep_units.dense_run_build`): each world's head (its runs'
-        count, the build's scan and its sides' latest runs, :func:`.sweep_units.run_head_words`), and the runs' records, a
-        row's slot a run, laid out by line as the row store's fields are (its lines at the store's line length, the
-        arena's mapped as the store grows): a world's runs are at most its live dense rows, so a capacity past them
-        holds addresses, not memory."""
+        count, the build's scan, its sides' latest runs and the stretches of its group's warps,
+        :func:`.sweep_units.run_head_words`), and the runs' records, a row's slot a run, laid out by line as the row
+        store's fields are (its lines at the store's line length, the arena's mapped as the store grows): a world's runs
+        are at most its live dense rows, so a capacity past them holds addresses, not memory."""
         placement = self.placement
         head = wp.zeros(
-            (self.forest.world_count, sweep_units.run_head_words(colored.max_world_dofs)),
+            (self.forest.world_count, sweep_units.run_head_words(colored.max_world_dofs, self.world_blocks)),
             dtype=int,
             device=self.model.device,
         )

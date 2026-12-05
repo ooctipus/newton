@@ -2279,7 +2279,8 @@ GROUP_BARRIER = """        {{
 
 def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
     """A colored world's sweep of its dense rows' runs (:func:`.sweep_units.dense_run_build`, read from the head and
-    records of :func:`.sweep_units.dense_run_line`): each warp takes its runs in order; its first lane waits for the
+    records of :func:`.sweep_units.dense_run_line`): each warp takes its runs in order, from its stretch of the list
+    alone (``RUN_SPAN``); its first lane waits for the
     latest earlier runs on the run's sides that ran on another warp (one on its own warp ran before it there), the
     warp visits its rows (``visit``: the rows ``[run_begin, run_end)``), its first lane marks it with the sweep's
     stamp; ``sweep_at`` the sweep. Every run waits only for earlier runs and every warp takes its runs in order, so the
@@ -2300,9 +2301,11 @@ def dense_run_share(visit: str, pad: str, *, group: bool = False) -> str:
 {pad}    const int runs = run_line[0];
 {pad}    const int run_stamp = sweep_at + 1;
 {pad}    const int my_runs = {me};
-{pad}    for (int base = 0; base < runs; base += 32) {{
+{pad}    // This warp's stretch of the list (none: past its end), 32 runs at a time.
+{pad}    const int span_lo = RUN_SPAN(my_runs)[0], span_hi = RUN_SPAN(my_runs)[1];
+{pad}    for (int base = span_lo & ~31; base < span_hi; base += 32) {{
 {pad}    // This warp's runs among the next 32, in order.
-{pad}    unsigned mine = __ballot_sync(0xffffffffu, base + lane < runs && RUN(base + lane, 4) == my_runs);
+{pad}    unsigned mine = __ballot_sync(0xffffffffu, base + lane < span_hi && RUN(base + lane, 4) == my_runs);
 {pad}    while (mine) {{
 {pad}        const int run = base + __ffs(mine) - 1;
 {pad}        mine &= mine - 1;

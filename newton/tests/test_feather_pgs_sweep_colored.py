@@ -868,7 +868,9 @@ def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
     rows on the same sides, each with its latest earlier run on each side as the host finds them where that run is on
     another warp (one on its own warp ran before it there: none), its chain's end its latest earlier runs' plus its
     rows (the longest the critical path), taken by the world's block alone and spread over more than one warp: a
-    tree's runs (their first side) on one warp, the k-th tree in run order on the k-th warp from the block's last."""
+    tree's runs (their first side) on one warp, the k-th tree in run order on the k-th warp from the block's last. Each
+    warp holds its stretch of the runs at the head's end (the first it takes and one past its last, the first warp's
+    last; a warp with none the runs' count and zero), which bound exactly its runs."""
     placement = solver.placement
     line = int(placement.dense_first.numpy()[world])
     rows = int(placement.constraint_count.numpy()[world])
@@ -909,6 +911,11 @@ def check_dense_runs(test: unittest.TestCase, solver, world: int = 0):
         tree = trees.setdefault(a if a >= 0 else max(b, 0), len(trees))
         test.assertEqual(int(warps[run]), sweep_units.SWEEP_WARPS - 1 - tree % sweep_units.SWEEP_WARPS, f"run {run}")
     test.assertGreater(len(set(warps.tolist())), 1)
+    for warp in range(sweep_units.SWEEP_WARPS):
+        span = words[words.size - 2 * (warp + 1) :][:2]
+        mine = np.flatnonzero(warps == warp)
+        want = [mine[0], mine[-1] + 1] if mine.size else [runs, 0]
+        np.testing.assert_array_equal(span, want, err_msg=f"warp {warp}")
 
 
 def add_hinged_pair(builder, x: float, y: float = 0.0, half: float = 0.05, lift: float = 0.0):
