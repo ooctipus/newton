@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import io
 import unittest
 from types import SimpleNamespace
@@ -345,6 +346,13 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
 
 
 class TestFeatherPGSTeardown(unittest.TestCase):
+    def setUp(self):
+        # A solver an earlier test left in a reference cycle drains its device when the collector finalizes it: collect
+        # it now and hold the collector off, so the patched drains count this test's calls alone.
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+
     def test_drain_context_without_dereferencing_finalized_streams(self):
         """Drain queued work without trusting a stream's surviving Python wrapper."""
         owner = SimpleNamespace(
