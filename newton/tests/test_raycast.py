@@ -719,6 +719,65 @@ def test_intersect_ray(test: TestRaycast, device: str):
     )
 
 
+def test_intersect_ray_shared_world(test: TestRaycast, device: str):
+    """Scalar world queries preserve transformed mesh hits, misses, and generic BVH fallback."""
+    builder = newton.ModelBuilder()
+    mesh = newton.Mesh(
+        np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype=np.float32),
+        np.array([0, 1, 2, 0, 2, 3], dtype=np.int32),
+        compute_inertia=False,
+    )
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.3))
+    )
+    builder.add_shape_mesh(body=body, mesh=mesh, scale=(2.0, 0.5, 1.0))
+    model = builder.finalize(device=device)
+    origins = wp.array([[1.0, 0.0, 3.0], [2.0, 0.0, 3.0], [8.0, 0.0, 3.0]], dtype=wp.vec3, device=device)
+    directions = wp.array([[0.0, 0.0, -1.0]] * 3, dtype=wp.vec3, device=device)
+    worlds = wp.full(3, -1, dtype=wp.int32, device=device)
+    outputs = [wp.empty(3, dtype=dtype, device=device) for dtype in (float, wp.int32, wp.vec3)]
+    for add_shape in (False, True):
+        if add_shape:
+            builder.add_shape_sphere(
+                body=-1, xform=wp.transform(wp.vec3(1.0, 0.0, 2.0), wp.quat_identity()), radius=0.25
+            )
+            model = builder.finalize(device=device)
+        reference = None
+        for world in (worlds, -1):
+
+            def cast(model=model, world=world):
+                newton.intersect_ray(
+                    model,
+                    ray_origins=origins,
+                    ray_directions=directions,
+                    ray_worlds=world,
+                    out_dist=outputs[0],
+                    out_shape_id=outputs[1],
+                    out_normal=outputs[2],
+                )
+
+            cast()
+            if wp.get_device(device).is_cuda:
+                with wp.ScopedCapture(device=device) as capture:
+                    cast()
+                wp.capture_launch(capture.graph)
+            actual = [array.numpy() for array in outputs]
+            if reference is None:
+                reference = actual
+            else:
+                for expected, value in zip(reference, actual, strict=True):
+                    np.testing.assert_allclose(value, expected, atol=1e-5)
+        test.assertGreater(reference[0][0], 0.0)
+        test.assertEqual(reference[0][2], -1.0)
+    # Scalar non-global world indices take the ordinary per-world path.
+    model = _make_intersection_model(device)
+    newton.intersect_ray(model, ray_origins=origins, ray_directions=directions, ray_worlds=0, out_dist=outputs[0])
+    scalar = outputs[0].numpy()
+    worlds.zero_()
+    newton.intersect_ray(model, ray_origins=origins, ray_directions=directions, ray_worlds=worlds, out_dist=outputs[0])
+    np.testing.assert_allclose(outputs[0].numpy(), scalar)
+
+
 def _make_global_world_model(device: str):
     """Two worlds each with a sphere, plus a global-world box shared by both."""
     builder = newton.ModelBuilder()
@@ -869,6 +928,7 @@ def test_intersect_ray_includes_collision_shapes_on_request(test: TestRaycast, d
 
 
 devices = get_test_devices()
+add_function_test(TestRaycast, "test_intersect_ray_shared_world", test_intersect_ray_shared_world, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_plane", test_ray_intersect_plane, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_sphere", test_ray_intersect_sphere, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_box", test_ray_intersect_box, devices=devices)

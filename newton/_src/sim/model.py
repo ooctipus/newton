@@ -19,6 +19,7 @@ import warp as wp
 
 from ..core.types import Devicelike
 from ..geometry.flags import ShapeFlags
+from ..geometry.types import GeoType
 from ..utils.deprecation import RemovedAttribute
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .contacts import Contacts
@@ -754,6 +755,8 @@ class Model:
         """Per-world BVH group roots for shapes, shape ``[world_count + 1]`` (last slot is global)."""
         self.bvh_shape_enabled: wp.array[wp.uint32] | None = None
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
+        self.bvh_single_global_mesh: int = -1
+        """Only enabled global mesh shape, or -1 when the global BVH cannot be bypassed."""
         self.bvh_shape_count_enabled: int = 0
         """Number of shapes included in the shape BVH."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
@@ -1563,6 +1566,11 @@ class Model:
             device=device,
         )
         self.bvh_shape_count_enabled = int(num_enabled.numpy()[0])
+        enabled = self.bvh_shape_enabled.numpy()[: self.bvh_shape_count_enabled]
+        global_shapes = enabled[self.shape_world.numpy()[enabled] == -1]
+        self.bvh_single_global_mesh = -1
+        if len(global_shapes) == 1 and self.shape_type.numpy()[global_shapes[0]] == GeoType.MESH:
+            self.bvh_single_global_mesh = int(global_shapes[0])
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
 
         if self.bvh_shape_count_enabled == 0:

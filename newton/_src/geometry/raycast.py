@@ -918,7 +918,7 @@ def intersect_ray(
     *,
     ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array[wp.vec3],
-    ray_worlds: wp.array[wp.int32],
+    ray_worlds: wp.array[wp.int32] | int,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
@@ -946,8 +946,9 @@ def intersect_ray(
         ray_origins: Ray origins in world space [m], shape [ray_count, 3].
         ray_directions: Ray directions in world space, shape [ray_count, 3].
             Values must be normalized and nonzero.
-        ray_worlds: Per-ray world index, shape [ray_count]. Use ``-1`` for the
-            global world.
+        ray_worlds: Per-ray world indices, shape [ray_count], or one integer shared
+            by all rays. Use ``-1`` for the global world. A shared global-world query
+            bypasses the shape BVH when it contains exactly one enabled mesh.
         enable_global_world: Whether to enable global world raycasting.
         out_dist: Optional output hit distances [m], shape [ray_count]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [ray_count]. ``-1`` on miss.
@@ -963,6 +964,8 @@ def intersect_ray(
             "model.bvh_refit_shapes(state) after state changes."
         )
 
+    constant_world = ray_worlds if isinstance(ray_worlds, int) else None
+    single_mesh = model.bvh_single_global_mesh if constant_world == -1 else -1
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
@@ -988,61 +991,81 @@ def intersect_ray(
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
 
-        min_dist = float(MAXVAL)
-        min_shape_id = wp.int32(-1)
-        min_normal = wp.vec3(0.0)
+        if wp.static(single_mesh >= 0):
+            shape_id = wp.static(single_mesh)
+            transform = shape_transform_world[shape_id]
+            local_origin, local_direction = map_ray_to_local(transform, origin, direction, shape_scale[shape_id])
+            distance, normal, _u, _v, _face = ray_intersect_mesh(
+                local_origin, local_direction, shape_scale[shape_id], shape_source_ptr[shape_id], False, float(MAXVAL)
+            )
+            if wp.static(write_dist):
+                out_dist[rayid] = distance
+            if wp.static(write_shape_id):
+                out_shape_id[rayid] = wp.where(distance >= 0.0, shape_id, -1)
+            if wp.static(write_normal):
+                out_normal[rayid] = wp.where(
+                    distance >= 0.0, wp.normalize(wp.transform_vector(transform, normal)), wp.vec3(0.0)
+                )
+            return
 
-        # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
-        for i in range(wp.static(2 if enable_global_world else 1)):
-            groupid = ray_world[rayid] if i == 0 else bvh_shapes_group_roots.shape[0] - 1
+        else:
+            min_dist = float(MAXVAL)
+            min_shape_id = wp.int32(-1)
+            min_normal = wp.vec3(0.0)
 
-            bvh_root = bvh_shapes_group_roots[groupid]
-            if bvh_root < 0:
-                continue
-
-            query = wp.bvh_query_ray(bvh_id, origin, direction, bvh_root)
-            bvh_shape_id = wp.int32(0)
-
-            while wp.bvh_query_next(query, bvh_shape_id, min_dist):
-                shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
-                geom_type = shape_type[shape_id]
-
-                if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
-                    geom_to_world = shape_transform_world[shape_id]
-                    ray_origin_local, ray_direction_local = map_ray_to_local(
-                        geom_to_world, origin, direction, shape_scale[shape_id]
-                    )
-                    hit_dist, hit_normal_local, _u, _v, _face = ray_intersect_mesh(
-                        ray_origin_local,
-                        ray_direction_local,
-                        shape_scale[shape_id],
-                        shape_source_ptr[shape_id],
-                        False,
-                        min_dist,
-                    )
-                    hit_normal = wp.vec3(0.0)
-                    if hit_dist >= 0.0:
-                        hit_normal = wp.normalize(wp.transform_vector(geom_to_world, hit_normal_local))
+            # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
+            for i in range(wp.static(2 if enable_global_world else 1)):
+                if wp.static(constant_world is not None):
+                    own_world = wp.static(constant_world)
                 else:
-                    hit_dist, hit_normal = ray_intersect_shape(
-                        shape_transform_world[shape_id],
-                        shape_scale[shape_id],
-                        geom_type,
-                        origin,
-                        direction,
-                        False,
-                    )
-                if hit_dist >= 0.0 and hit_dist < min_dist:
-                    min_dist = hit_dist
-                    min_shape_id = shape_id
-                    min_normal = hit_normal
+                    own_world = ray_world[rayid]
+                groupid = own_world if i == 0 else bvh_shapes_group_roots.shape[0] - 1
 
-        if wp.static(write_dist):
-            out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
-        if wp.static(write_shape_id):
-            out_shape_id[rayid] = min_shape_id
-        if wp.static(write_normal):
-            out_normal[rayid] = min_normal
+                bvh_root = bvh_shapes_group_roots[groupid]
+                if bvh_root >= 0:
+                    query = wp.bvh_query_ray(bvh_id, origin, direction, bvh_root)
+                    bvh_shape_id = wp.int32(0)
+
+                    while wp.bvh_query_next(query, bvh_shape_id, min_dist):
+                        shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
+                        geom_type = shape_type[shape_id]
+
+                        if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
+                            geom_to_world = shape_transform_world[shape_id]
+                            ray_origin_local, ray_direction_local = map_ray_to_local(
+                                geom_to_world, origin, direction, shape_scale[shape_id]
+                            )
+                            hit_dist, hit_normal_local, _u, _v, _face = ray_intersect_mesh(
+                                ray_origin_local,
+                                ray_direction_local,
+                                shape_scale[shape_id],
+                                shape_source_ptr[shape_id],
+                                False,
+                                min_dist,
+                            )
+                            hit_normal = wp.vec3(0.0)
+                            if hit_dist >= 0.0:
+                                hit_normal = wp.normalize(wp.transform_vector(geom_to_world, hit_normal_local))
+                        else:
+                            hit_dist, hit_normal = ray_intersect_shape(
+                                shape_transform_world[shape_id],
+                                shape_scale[shape_id],
+                                geom_type,
+                                origin,
+                                direction,
+                                False,
+                            )
+                        if hit_dist >= 0.0 and hit_dist < min_dist:
+                            min_dist = hit_dist
+                            min_shape_id = shape_id
+                            min_normal = hit_normal
+
+            if wp.static(write_dist):
+                out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
+            if wp.static(write_shape_id):
+                out_shape_id[rayid] = min_shape_id
+            if wp.static(write_normal):
+                out_normal[rayid] = min_normal
 
     wp.launch(
         kernel=_intersect_ray_kernel,
@@ -1057,7 +1080,7 @@ def intersect_ray(
             model.shape_source_ptr,
             ray_origins,
             ray_directions,
-            ray_worlds,
+            ray_worlds if constant_world is None else None,
         ],
         outputs=[
             out_dist,
