@@ -12,12 +12,15 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs import field_group
-from newton._src.solvers.feather_pgs.contact_input import ContactRoutes
+from newton._src.solvers.feather_pgs.contact_input import ContactInput, ContactRoutes
 from newton._src.solvers.feather_pgs.factor.kernels import Clock
+from newton._src.solvers.feather_pgs.factor.walk import WalkTrees
+from newton._src.solvers.feather_pgs.friction_patches import PatchRowLaw
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton._src.solvers.feather_pgs.warm_start import (
     ContactCarry,
     carry_contacts,
+    carry_wrench,
     gather_carried_normals,
     prepare_world_impulses,
 )
@@ -166,8 +169,13 @@ def gather_rows(
             wp.array([current_types], dtype=wp.int32, device=device),
             decay,
             step_clock(dt_scale, device),
+            # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
+            field_group.upload(ContactInput, device, art0=[-1] * n, art1=[-1] * n),
+            PatchRowLaw(),
+            WalkTrees(),
+            wp.zeros(1, dtype=wp.int32, device=device),
         ],
-        outputs=[impulses],
+        outputs=[impulses, wp.zeros((1, 6), dtype=wp.int64, device=device)],
         device=device,
     )
     return impulses.numpy()[0]
@@ -469,6 +477,213 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         solver = newton.solvers.SolverFeatherPGS(model, pgs_warmstart=True, pgs_iterations=4)
         self.assertTrue(solver.options.pgs_warmstart)
         self.assertTrue(solver.options.pgs_warmstart)
+
+
+def _seed_alone(solver, pipeline, contacts, states, control, steps: int) -> np.ndarray:
+    """Step a warm-started solver ``steps`` times at its iterations, then once at none: that step's sweeps run the
+    seed alone (the bodies' carried wrenches walked up their trees, :func:`.factor.walk.walk_seed_kernel`, and the
+    closed loop's kept rows), so the walk's velocity change after it is ``sum_i Z_i lambda_i`` over the rows' carried
+    impulses. Returns that change (the walk's ``du``)."""
+    for i in range(steps + 1):
+        if i == steps:
+            solver.options = solver.laws.options = solver.factor.options = solver.placement.options = (
+                solver.sweep.options
+            ) = dataclasses.replace(solver.options, pgs_iterations=0)
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        solver.step(states[0], states[1], control, contacts, 1.0 / 240.0)
+        states.reverse()
+    return solver.factor.walk_view().du.numpy()
+
+
+def _row_order_seed(solver) -> tuple[np.ndarray, float]:
+    """The seed's velocity change on the host, ``sum_i Z_i lambda_i`` over each world's dense rows, then its free
+    bodies' rows, row by row in order, from the rows' stored footprints (a closed loop's corrected rows and kept
+    rows among them). Returns it at the walk's coordinates and its terms' largest size."""
+    from newton.tests.feather_pgs_law_harness import free_body_Z, free_rows, packed_coordinates  # noqa: PLC0415
+
+    forest, placement = solver.forest, solver.placement
+    du = np.zeros(solver.factor.walk_view().du.shape[0], np.float64)
+    dofs, D = forest.world_dof_indices.numpy().reshape(-1), int(forest.max_world_dofs)
+    offsets = forest.articulation_world_dof_offset.numpy()
+    impulses, first = placement.impulses.numpy(), placement.dense_first.numpy()
+    Z, coordinates = placement.packed_Z.numpy(), packed_coordinates(solver)
+    largest = 0.0
+
+    def add(world, local, z, lam):
+        nonlocal largest
+        largest = max(largest, abs(float(z) * float(lam)))
+        du[int(dofs[world * D + local])] += float(z) * float(lam)
+
+    for world in range(int(forest.world_count)):
+        line = int(first[world])
+        for row in range(int(placement.constraint_count.numpy()[world])):
+            lam = impulses[line, row]
+            if lam != 0.0:
+                for e in np.flatnonzero(coordinates[line, row] >= 0):
+                    add(world, int(coordinates[line, row, e]), Z[line, row, e], lam)
+    if placement.free_contact_rows:
+        free_Z, free_sides = free_body_Z(solver), free_rows(placement, placement.row_sides.numpy())
+        free_impulses = free_rows(placement, impulses)
+        for world in range(int(forest.world_count)):
+            for row in range(int(placement.mf_constraint_count.numpy()[world])):
+                lam = free_impulses[world, row]
+                if lam == 0.0:
+                    continue
+                for side, art in enumerate(free_sides[world, row]):
+                    if art >= 0:
+                        for k in range(6):
+                            add(world, int(offsets[art]) + k, free_Z[world, row, 6 * side + k], lam)
+    return du, largest
+
+
+@wp.kernel
+def _add_wrenches(order: wp.array[int], joints: wp.array[int], forces: wp.array[wp.vec3], wrench: wp.array2d[wp.int64]):
+    i = order[wp.tid()]
+    carry_wrench(wrench, joints[i], forces[i], wp.cross(forces[i], wp.vec3(0.3, -0.2, 0.1)))
+
+
+class TestFeatherPGSCarriedWrench(unittest.TestCase):
+    def test_sums_do_not_depend_on_order(self):
+        """A body's carried wrench sums its contacts' wrenches as integers: any order, the same bits."""
+        rng = np.random.default_rng(7)
+        n = 4096
+        forces = wp.array(rng.normal(scale=3.0, size=(n, 3)).astype(np.float32), dtype=wp.vec3)
+        joints = wp.array(rng.integers(0, 5, size=n).astype(np.int32), dtype=wp.int32)
+        sums = []
+        for order in (np.arange(n), rng.permutation(n), np.arange(n)[::-1].copy()):
+            wrench = wp.zeros((5, 6), dtype=wp.int64)
+            wp.launch(
+                _add_wrenches, dim=n, inputs=[wp.array(order.astype(np.int32), dtype=wp.int32), joints, forces, wrench]
+            )
+            sums.append(wrench.numpy())
+        for other in sums[1:]:
+            np.testing.assert_array_equal(sums[0], other)
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "the colored and grouped forms need CUDA")
+class TestFeatherPGSSeedPass(unittest.TestCase):
+    """The warm start's seed, the bodies' carried wrenches walked up their trees into the walk's du
+    (:func:`.factor.walk.walk_seed_kernel`), from which every sweep form starts: the row-order sum of the rows'
+    footprints times their carried impulses, to rounding, on each form."""
+
+    def setUp(self):
+        self.device = wp.get_cuda_device()
+
+    def _run(self, model, pins=None, matching="sticky", **options):
+        solver = newton.solvers.SolverFeatherPGS(
+            model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=True, pgs_iterations=4, **options
+        )
+        pipeline = newton.CollisionPipeline(model, contact_matching=matching)
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        return solver, pipeline, pipeline.contacts(), states, model.control()
+
+    def _assert_row_order(self, solver, du):
+        host, largest = _row_order_seed(solver)
+        self.assertGreater(largest, 0.0, "the rows carry impulses")
+        np.testing.assert_allclose(du, host, rtol=0.0, atol=1.0e-5 * largest)
+
+    def test_colored_units_start_from_the_seed(self):
+        """Free boxes on the ground: the colored units on the world's block and over its group of blocks, and the warp
+        mapping (no units)."""
+        from newton.tests.test_feather_pgs_sweep_colored import _box_floor  # noqa: PLC0415
+
+        model = _box_floor(self.device, side=18)
+        Pins = newton.solvers.SolverFeatherPGS.Pins
+        for name, pins in (
+            ("group", Pins(velocity="global", world_group=True)),
+            ("block", Pins(velocity="global", world_group=False)),
+            ("warp", Pins(units=False)),
+        ):
+            with self.subTest(form=name):
+                run = self._run(model, pins)
+                self._assert_row_order(run[0], _seed_alone(*run, steps=12))
+
+    def test_colored_dense_runs_start_from_the_seed(self):
+        """Hinged pairs on the ground among free boxes: a colored world's dense rows and units."""
+        from newton.tests.test_feather_pgs_sweep_colored import _hinged_pairs  # noqa: PLC0415
+
+        model = _hinged_pairs(self.device, pairs=150)
+        Pins = newton.solvers.SolverFeatherPGS.Pins
+        for world_group in (True, False):
+            with self.subTest(world_group=world_group):
+                run = self._run(model, Pins(velocity="global", world_group=world_group), dense_max_constraints=4_096)
+                du = _seed_alone(*run, steps=12)
+                self.assertGreater(int(run[0].placement.constraint_count.numpy()[0]), 0, "the world holds dense rows")
+                self._assert_row_order(run[0], du)
+
+    def test_grouped_pile_starts_from_the_seed(self):
+        """Figures on ball joints dropped onto the floor: the grouped sweep builds warm, on the world's block and over
+        its group of blocks, and the pile lands finite, every joint closed."""
+        from newton.tests.test_feather_pgs_scene_features import _figure_pile, _joint_gaps  # noqa: PLC0415
+
+        Pins = newton.solvers.SolverFeatherPGS.Pins
+        for world_group in (True, False):
+            with self.subTest(world_group=world_group):
+                model, solver = _figure_pile(
+                    self.device, pins=Pins(world_group=world_group), pgs_warmstart=True, pgs_iterations=4
+                )
+                self.assertIsNotNone(solver.sweep.mf_grouped_kernel, "the pile builds the grouped sweep warm")
+                pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+                states = [model.state(), model.state()]
+                du = _seed_alone(solver, pipeline, pipeline.contacts(), states, model.control(), steps=150)
+                self.assertGreater(int(solver.placement.row_groups.colors.numpy()[0]), 0)
+                self._assert_row_order(solver, du)
+                poses = states[0].body_q.numpy()
+                self.assertTrue(np.isfinite(poses).all())
+                self.assertLess(float(_joint_gaps(model, poses).max()), 1.0e-4)
+
+    def test_sparse_fork_starts_from_the_seed(self):
+        """A forked tree hinged above the ground falls onto it (case K1, native sparse factors: its two legs share no
+        factor entry), whose sweep starts from the seed."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_ground_plane()
+        z = 0.12
+        root = builder.add_link(xform=wp.transform(wp.vec3(0.1, 0.0, z), wp.quat_identity()))
+        builder.add_shape_box(root, hx=0.1, hy=0.03, hz=0.03)
+        joints = [
+            builder.add_joint_revolute(
+                parent=-1,
+                child=root,
+                axis=wp.vec3(0.0, 1.0, 0.0),
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+            )
+        ]
+        for side in (-1.0, 1.0):
+            leg = builder.add_link(xform=wp.transform(wp.vec3(0.2, 0.1 * side, z), wp.quat_identity()))
+            builder.add_shape_box(leg, hx=0.03, hy=0.1, hz=0.03)
+            joints.append(
+                builder.add_joint_revolute(
+                    parent=root,
+                    child=leg,
+                    axis=wp.vec3(1.0, 0.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, -0.1 * side, 0.0), wp.quat_identity()),
+                )
+            )
+        builder.add_articulation(joints, label="fork")
+        model = builder.finalize(device=self.device)
+        run = self._run(model)
+        self.assertEqual(run[0].spec.classes.support, "factor")
+        self._assert_row_order(run[0], _seed_alone(*run, steps=40))
+
+    def test_closed_loop_starts_from_the_closed_seed(self):
+        """A box resting on a four-bar's coupler (pre-elimination on): the seed's carried contact on the closed loop
+        is the corrected row's response (the block closes the walk's du before its kept rows seed)."""
+        from newton.tests.test_feather_pgs_contract_loops import _build_four_bar  # noqa: PLC0415
+
+        builder = _build_four_bar()
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.2, 0.0, 0.47), wp.quat_identity()))
+        builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05)
+        model = builder.finalize(device=self.device)
+        run = self._run(model, enable_bilateral_preelimination=True)
+        targets = model.joint_target_q.numpy().copy()
+        targets[0] = 0.0
+        run[4].joint_target_q.assign(targets)
+        self.assertTrue(run[0].factor.eliminates)
+        self._assert_row_order(run[0], _seed_alone(*run, steps=60))
 
 
 if __name__ == "__main__":

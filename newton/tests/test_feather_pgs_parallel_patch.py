@@ -826,6 +826,7 @@ class TestTierRule(unittest.TestCase):
             pins=SolverFeatherPGS.Pins(),
             dense_rows=192,
             forest=SimpleNamespace(world_count=4, max_world_dofs=22, shape=None, contact_hub=hub),
+            options=SimpleNamespace(pgs_warmstart=False),
         )
         for name, value in changes.items():
             setattr(inputs, name, value)

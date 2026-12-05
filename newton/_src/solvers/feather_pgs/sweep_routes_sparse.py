@@ -24,8 +24,8 @@ configuration chooses:
   block (:func:`contact_units`): one load group with the contact's record, one reduction of the three residuals,
   the normal step, the pair's residuals moved by the normal change through the record's couplings, the pair law from
   the record's metric, and one apply;
-- the **laws**: the shared row visit and law (:func:`.sweep.row_visit`) for every other row, the warm-start seed
-  (``warm_start``), and the exit under the solve policy.
+- the **laws**: the shared row visit and law (:func:`.sweep.row_visit`) for every other row, the warm start's
+  start from the walk's change (``carried``), and the exit under the solve policy.
 
 :class:`SparseSweep` is the configuration the one factory builds (:func:`.sweep.sweep_kernel`: :data:`SPARSE_ABI`,
 tiles of 64 threads); its working set (:attr:`SparseSweep.staging`) is what the solver's admission and the factory
@@ -71,7 +71,6 @@ from .sweep import (
     formed_friction_laws,
     friction_metric,
     idle_reach,
-    impulse_seed,
     level_loop,
     row_step,
     triple_phase,
@@ -141,7 +140,8 @@ class SparseSweep(SweepConfig):
     - the contact unit: ``contact_triplets``, a contact normal and its friction pair on their Gram block, with the
       active scan or linked rows, three rows (four with torsion) at least; ``linked_rows``
       (patch rings) take part only in an active scan or a contact unit;
-    - ``warm_start``: the seed.
+    - ``carried``: the warm start's seed, the walk's ``du`` (:func:`.factor.walk.walk_seed_kernel`), from which the
+      delta starts and to which it goes back.
 
     The configuration resolves its request: a contact unit or linked rows it cannot hold are off.
     """
@@ -155,7 +155,7 @@ class SparseSweep(SweepConfig):
     contact_triplets: bool = False
     lanes_per_world: int = 32
     local_factors: bool = False
-    warm_start: bool = False
+    carried: bool = False
     linked_rows: bool = False
     device_arch: str | None = None
 
@@ -186,7 +186,7 @@ class SparseSweep(SweepConfig):
             "contact_triplets": triplets,
             "linked_rows": bool(self.linked_rows) and (active or triplets),
             "local_factors": bool(self.local_factors),
-            "warm_start": bool(self.warm_start),
+            "carried": bool(self.carried),
             "torsion": bool(self.torsion),
             "weighted": bool(self.weighted),
             "material": bool(self.material),
@@ -217,7 +217,7 @@ class SparseSweep(SweepConfig):
         suffix += "_linked" if self.linked_rows else ""
         suffix += f"_lanes{self.lanes}" if self.lanes != 32 else ""
         suffix += "_local_factors" if self.local_factors else ""
-        suffix += "_warm_start" if self.warm_start else ""
+        suffix += "_carried" if self.carried else ""
         suffix += "_weighted" if self.weighted else ""
         suffix += "_material" if self.material else ""
         suffix += "_torsion" if self.torsion else ""
@@ -303,14 +303,6 @@ def _row_preludes(sweep: SparseSweep) -> tuple:
 # ---------------------------------------------------------------------------------------------------------------------
 # Schedules
 # ---------------------------------------------------------------------------------------------------------------------
-
-
-def warm_start_seed(op: SparseFactor, pad: str) -> str:
-    """Give the delta the response of the impulses the row buffer carries, before the first sweep
-    (:func:`.sweep.impulse_seed`)."""
-    return impulse_seed(
-        "count", "s_impulse[i]", op.axpy((("row", "seed"),), "        ", row="i"), op.lanes.sync(), pad=pad
-    )
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -415,8 +407,6 @@ def _source(sweep: SparseSweep) -> tuple[str, Staging]:
         setup.append(formed_friction_laws("FRICTION", "    "))
     if sweep.active_rows:
         setup.append(active_selection(rows, count="count", linked=sweep.linked_rows, pad="    "))
-    if sweep.warm_start:
-        setup.append(warm_start_seed(op, "    "))
     # The row loop's enumeration: the rows the active scan selected, or every row in slot order stepping to the rows
     # that can act (LiveOrder), whose applies are then the only ones inside the loop.
     live = sweep.live
@@ -436,7 +426,7 @@ def _source(sweep: SparseSweep) -> tuple[str, Staging]:
                 rows,
                 op,
                 count="count",
-                seeded=sweep.warm_start,
+                seeded=sweep.carried,
                 linked=sweep.linked_rows,
                 torsion=sweep.torsion,
                 parallel=False,
@@ -487,6 +477,13 @@ def _source(sweep: SparseSweep) -> tuple[str, Staging]:
         violation=active_violation(rows, op, count="count", parallel=False) if sweep.active_rows else None,
     )
     sweeps = level_loop((*scan, row_loop, triples), exit=exit_)
+    # The delta starts at zero, or where the warm start carried at the walk's change (its seed pass's).
+    start = f"    for (int d = lane; d < {D}; d += {L}) s_delta[d] = 0.0f;"
+    if sweep.carried:
+        start = f"""    for (int d = lane; d < {D}; d += {L}) {{
+        const int global_dof = world_dof_indices.data[world * {D} + d];
+        s_delta[d] = global_dof >= 0 ? walk.du.data[global_dof] : 0.0f;
+    }}"""
     body = f"""    const int lane = LANE;
     const int line = dense_first.data[world];
     __builtin_assume(line >= 0);
@@ -496,7 +493,7 @@ def _source(sweep: SparseSweep) -> tuple[str, Staging]:
 {staging.declarations("    ")}
 {rows.rings("    ")}
 
-    for (int d = lane; d < {D}; d += {L}) s_delta[d] = 0.0f;
+{start}
 {rows.loads("    ")}
 {chr(10).join(setup)}
 
@@ -505,7 +502,7 @@ def _source(sweep: SparseSweep) -> tuple[str, Staging]:
     // The change into the walk's du at the world's coordinates, which the step's one leave walks down.
     for (int d = lane; d < {D}; d += {L}) {{
         const int global_dof = world_dof_indices.data[world * {D} + d];
-        if (global_dof >= 0) walk.du.data[global_dof] += s_delta[d];
+        if (global_dof >= 0) walk.du.data[global_dof] {"=" if sweep.carried else "+="} s_delta[d];
     }}
 {rows.stores("    ")}
 """

@@ -46,7 +46,6 @@ from .sweep import (
     friction_metric,
     friction_metric_law,
     friction_metric_stage,
-    impulse_seed,
     indent,
     level_loop,
     row_step,
@@ -307,9 +306,7 @@ def sparse_diagonal_source(sweep: DiagonalSweep) -> tuple[str, Staging]:
     Every sweep runs the world's fused diagonal joint limits (one lane per coordinate), then its independent scalar
     contacts (a level at a time, one lane per contact: a contact whose coordinate no coupled row touches commutes with
     the coupled rows, and its one-product residual rounds as the warp's sum of it does), then the coupled rows in row order with
-    :func:`slot_rows`' warp layout, all on the velocity change in factor coordinates, from zero, or with ``seeded``
-    from the response of the impulses the rows carry (:func:`.sweep.impulse_seed`: the warm start's; the fused limits
-    start from zero), left once before it is added to the predictor. The exact level law (``levels``) schedules the
+    :func:`slot_rows`' warp layout, all on the velocity change in factor coordinates, from zero, left once before it is added to the predictor. The exact level law (``levels``) schedules the
     contacts (:func:`.sweep_levels._sparse_contact_levels_kernel`). Every schedule solves a loaded coupled contact unit
     by the unit law (:func:`.sweep.contact_unit`) and visits an unloaded one, and a level's contacts a lane each. With
     ``speculative_contact_batches`` the coupled contacts come from the world's serial list, and a batch of them
@@ -568,12 +565,6 @@ const unsigned noop_lanes = BALLOT(candidate_noop);"""
             + friction_metric_law("ROW_TRIPLE", friction_metric, "    ")
             + "\n"
         )
-    # The impulses the rows carry into the first sweep, row by row in slot order through both slots and the dense part
-    # (a marked slot names no coordinate), as the general sweep's seed.
-    seed = ""
-    if sweep.seeded:
-        apply = pair_op.axpy((("row", "seed"),), "        ", row="i")
-        seed = impulse_seed("row_count", rows.peek("i"), apply, warp.sync()) + "\n"
     # The topology bound is the raw slot watermark: consumers clamp it to the world's rows.
     contact_start = "min(topology_rows.data[world], row_count)" if scheduled else "row_count"
     body = f"""    const int line = dense_first.data[world];
@@ -598,7 +589,7 @@ const unsigned noop_lanes = BALLOT(candidate_noop);"""
     for (int d = lane; d < {D}; d += {L}) s_v[d] = 0.0f;
 {limit_loads}
     SYNC();
-{seed}{metric}
+{metric}
 {level_loop((limit_rows, "        SYNC();", independent_phase, serial), exit=sweep_end)}
 
     for (int i = lane; i < row_count; i += {L}) world_impulses.data[off_dense + i] = {rows.peek("i")};
@@ -632,8 +623,9 @@ class DiagonalSweep(SweepConfig):
     - the levels: under the exact law (``levels``, :class:`.sweep.LevelLaw`) the independent scalar contacts a level
       at a time, a lane a contact (the diagonal choice's ``units``); with
       ``speculative_contact_batches`` its serial contacts tested a batch at a time (at most 16 response entries);
-    - the fused limits: each diagonal coordinate's joint limits, a lane a coordinate, exact;
-    - ``seeded``: the first sweep starts from the response of the impulses the rows carry.
+    - the fused limits: each diagonal coordinate's joint limits, a lane a coordinate, exact.
+
+    Every row starts from zero: the class rule declines a closed loop and the warm start (:func:`.class_plan.diagonal_rule`).
 
     A world is a warp on CUDA and one thread on the CPU (:meth:`work`); weighted rows
     (:func:`.sweep.weight_arguments`) and material contacts (:func:`.sweep.material_arguments`) add their operands.
@@ -645,7 +637,6 @@ class DiagonalSweep(SweepConfig):
     device_arch: str
     _: dataclasses.KW_ONLY
     speculative_contact_batches: bool = False
-    seeded: bool = False
     dense_rows: int = 0
     """The rows this launch's stage holds, a head of the capacity (their impulses and staged metadata): the launch
     sweeps the worlds whose live rows pass ``dense_floor`` and fit it (:meth:`.sweep_plan.Sweep._dense_heads`). ``0``:
@@ -717,7 +708,6 @@ class DiagonalSweep(SweepConfig):
             + ("_weighted" if self.weighted else "")
             + ("_material" if self.material else "")
             + ("_torsion" if self.torsion else "")
-            + ("_seeded" if self.seeded else "")
             + (f"_d{self.dense_floor}to{self.dense_rows or 'all'}" if self.dense_rows or self.dense_floor else "")
             + ("" if self.lanes == 32 else f"_lanes{self.lanes}")
             + self.solve_policy.suffix

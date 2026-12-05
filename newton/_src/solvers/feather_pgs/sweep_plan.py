@@ -43,9 +43,10 @@ from . import (
     walk_rows,
 )
 from .contact_forces import compute_contact_linear_force_from_impulses, pack_contact_linear_force_as_spatial
+from .contact_input import bind as bind_contact_input
 from .contact_input import bind_routes as bind_contact_routes
 from .field_group import Field, FieldGroup
-from .friction_patches import patch_routes
+from .friction_patches import patch_routes, patch_row_law
 from .path_selection import json_value, kernel_key
 from .region_sweep import PAIR_SIDE, Regions
 from .solve_policy import QUIET_UNITS, UNIT_ROUNDOFF, SolvePolicy, SolveReadoutRecord
@@ -99,6 +100,7 @@ def group_velocity(
     island_first: wp.array2d[wp.int32],
     forms: int,
     turns: int,
+    carried: int,
     dofs: int,
     world_dof_indices: wp.array2d[int],
     sweep_velocity: wp.array2d[float],
@@ -108,7 +110,9 @@ def group_velocity(
     """A group form's start (``back`` 0) or way back (1) over its bucket's worlds, a coordinate of a world a thread
     (launch tiled over the bucket's capacity times ``dofs``): the start clears each world's velocity change and, by
     ``turns``, its turns (1: a tree's count a coordinate, the grouped form's; 2: a body's 64-bit velocity word a
-    coordinate, no unit ran, the colored units'); the way back adds the change into the walk's ``du``. With ``forms``
+    coordinate, no unit ran, the colored units'); the way back adds the change into the walk's ``du``; where the warm start ``carried``
+    its seed the start takes each coordinate's change from the walk's ``du`` (:func:`.factor.walk.walk_seed_kernel`) and
+    the way back writes it there. With ``forms``
     (the colored units' three forms over one bucket) a world whose form at the pass is its block
     (:func:`.sweep_units.group_word`) is the block's, which clears and adds its own. Each coordinate takes the step the
     world's block took in the kernel, so the result is the same bits."""
@@ -121,12 +125,18 @@ def group_velocity(
     if forms != 0 and island_first[world, island_first.shape[1] - 1] == 0:
         return
     d = i - k * dofs
+    dof = world_dof_indices[world, d]
     if back != 0:
-        dof = world_dof_indices[world, d]
         if dof >= 0:
-            du[dof] += sweep_velocity[world, d]
+            if carried != 0:
+                du[dof] = sweep_velocity[world, d]
+            else:
+                du[dof] += sweep_velocity[world, d]
         return
-    sweep_velocity[world, d] = 0.0
+    start = float(0.0)
+    if carried != 0 and dof >= 0:
+        start = du[dof]
+    sweep_velocity[world, d] = start
     if turns == 1:
         tree_runs[world, d] = 0
     elif turns == 2:
@@ -177,6 +187,12 @@ class Sweep:
         # Every sweep compiles the exit law and the policy's readout.
         self.policy = SolvePolicy(readout=options.diagnostics.solve_readout)
         self.readout = SolveReadoutRecord(self.policy)
+        # The warm start carries contacts' normal impulses: its gather sums each body's carried wrench (a joint's six
+        # integers, warm_start.gather_carried_normals), which the seed pass walks into the walk's du.
+        self.carried = bool(options.pgs_warmstart)
+        self.carried_wrench = (
+            wp.zeros((max(int(model.joint_count), 1), 6), dtype=wp.int64, device=model.device) if self.carried else None
+        )
 
     def place_diagonal(self, choice) -> None:
         """Case K2, a tree beside a star: each world's dense arm's offset and group, from the class plan's choice
@@ -267,7 +283,7 @@ class Sweep:
             **dict(self.classes.packed.sweep),
             layout=layout,
             sides=not one_tree,
-            warm_start=self.options.pgs_warmstart,
+            carried=self.carried,
             linked_rows=True,
             device_arch=arch,
             **self.law_fields,
@@ -372,8 +388,9 @@ class Sweep:
         model = self.model
         device_arch = model.device.arch
 
-        # The sweeps start from the impulses the rows carry: the warm start's, the closed loop's projection.
-        self.seeded = bool(self.options.pgs_warmstart or self.factor.eliminates)
+        # The sweeps start from the closed loop's projection (the kept rows' impulses), and where the warm start carries
+        # contacts' impulses from the walk's du, which its seed pass fills (factor.walk.walk_seed_kernel).
+        self.seeded = bool(self.factor.eliminates)
         diagonal = self.classes.diagonal
         sparse_contact_schedule = diagonal is not None and diagonal.units
         self.sparse_contact_marker = (
@@ -410,7 +427,6 @@ class Sweep:
                     device_arch,
                     speculative_contact_batches=diagonal.speculative_batches,
                     levels=LevelLaw(EXACT) if diagonal.units else LevelLaw(),
-                    seeded=self.seeded,
                     **self.law_fields,
                 ),
                 int(self.forest.world_count),
@@ -507,6 +523,7 @@ class Sweep:
                 places=pinned,
                 max_row_dofs=self.placement.packed_support,
                 seeded=self.seeded,
+                carried=self.carried,
                 wide_rows=self.placement.packed_dense == packed_rows.WIDE,
                 support_classes=self.placement.classed,
                 contact_units=self.pins.contact_units == "triplets" and not small,
@@ -1043,13 +1060,21 @@ class Sweep:
             device=self.model.device,
         )
 
-    def warm_start(self, contacts) -> None:
-        """Gather the previous step's normal impulses by contact identity into both row classes' normal rows, one launch
-        over the contacts (:func:`.warm_start.gather_carried_normals`): by the contacts' own index where the step keeps
-        the last step's contact set (the friction patches' word, which the row pass decided), else by their match
-        index."""
-        if contacts is None:
-            return
+    def warm_start(self, solver, state_in, contacts, dt: float) -> None:
+        """Gather the previous step's normal impulses by contact identity into both row classes' normal rows and their
+        bodies' carried wrenches, one launch over the contacts (:func:`.warm_start.gather_carried_normals`): by the
+        contacts' own index where the step keeps the last step's contact set (the friction patches' word, which the row
+        pass decided), else by their match index."""
+        # The sweeps' change starts here: zero, then the carried contacts' response (the seed pass, after the gather).
+        if self.leaves:
+            self.factor.walk_view().du.zero_()
+        if contacts is not None:
+            self._gather(solver, state_in, contacts, dt)
+        if self.leaves:
+            self.factor.seed(self.carried_wrench)
+
+    def _gather(self, solver, state_in, contacts, dt: float) -> None:
+        """The warm start's gather (:func:`.warm_start.gather_carried_normals`) over the step's contacts."""
         placement = self.placement
         pool = placement.contact_pool
         pool.launch(
@@ -1065,8 +1090,12 @@ class Sweep:
                 self.options.pgs_warmstart_decay,
                 # Carried support impulses are proportional to dt: the step clock rescales them.
                 self.factor.clock,
+                bind_contact_input(solver, state_in, self.factor, contacts, dt, 1.0),
+                patch_row_law(solver),
+                self.factor.walk_view(),
+                self.forest.articulation_response_dof_count,
             ],
-            outputs=[placement.impulses],
+            outputs=[placement.impulses, self.carried_wrench],
             extent=contacts.rigid_contact_count,
             max_blocks=placement.contact_capacity_blocks,
         )
@@ -1389,6 +1418,7 @@ class Sweep:
                 "island_first": self.colored_units.island_first if forms else none,
                 "forms": forms,
                 "turns": turns,
+                "carried": int(config.carried),
                 "dofs": dofs,
                 "tree_runs": self.tree_runs if turns else none,
                 "du": self.factor.walk_view().du,
@@ -1492,7 +1522,7 @@ class Sweep:
         """Launch the step's sweeps from the predictor ``v_hat`` into ``v_out``: each claim's sweep over its worlds,
         in line, or on the claims' streams where they are open (:meth:`open_streams`), then the step's one leave."""
         self.join_claims()
-        if self.options.pgs_iterations <= 0 and not self.seeded:
+        if self.options.pgs_iterations <= 0 and not (self.seeded or self.carried):
             return
         operands = self._operands(v_hat, v_out)
         main = None if self.claims_ready is None and self.closed_ready is None else wp.get_stream(self.model.device)
@@ -1510,7 +1540,8 @@ class Sweep:
                     self.regions.sweep_closed()
                 closed.record_event(self.closed_done)
         # The sweeps' change: into the walk's du, from zero.
-        if self.leaves:
+        # Where the warm start carries, its stage started du (warm_start); else it starts at zero here.
+        if self.leaves and not self.carried:
             self.factor.walk_view().du.zero_()
         # A world's group of blocks counts its posts from zero (sweep_routes.region_phase).
         if self.wide_jobs is not None:

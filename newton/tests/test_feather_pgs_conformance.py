@@ -1610,30 +1610,23 @@ def cuda_groups() -> list:
             ref,
             (MF_HELD.but("mf_held_warm_start", options=_WARM),),
         ),
-        # The Jacobi tiers start from the impulses the warm start carries, on the one writer's stored and seeded rows.
+        # Every warm route starts from the seed pass's change (the walk's du): native sparse factors and the general
+        # sweep. The Jacobi tiers and the sparse diagonal decline the warm start (their rows and the star's coordinates
+        # do not read the walk's change): the legged, keyboard and hand scenes take the general sweep warm.
         Group(
             _physics(scenes.legged(contact_matching="latest"), "patch", 32),
             ref,
-            (
-                SPARSE.but("sparse_warm_start", options=_WARM),
-                MF_PARALLEL.but("mf_parallel_warm_start", options=_WARM),
-                EMIT_PARALLEL.but("emit_parallel_warm_start", options=_WARM),
-            ),
+            (SPARSE.but("sparse_warm_start", options=_WARM), MF_HELD.but("mf_held_warm_start_legged", options=_WARM)),
         ),
-        # The sparse diagonal starts from the impulses the warm start carries, its fused limits from zero (case K2).
         Group(
             _physics(scenes.keyboard(contact_matching="latest"), "patch", 16),
             ref,
-            (
-                SPARSE_DIAGONAL.but("sparse_diagonal_warm_start", options=_WARM),
-                SPARSE_DIAGONAL_TREE.but("sparse_diagonal_tree_warm_start", options=_WARM),
-            ),
+            (MF_HELD.but("mf_held_warm_start_keyboard", options=_WARM),),
         ),
-        # The hub's tiers start from the impulses the warm start carries.
         Group(
             _physics(scenes.hand(contact_matching="latest"), "patch", 16),
             ref,
-            (HUB.but("hub_warm_start", options=_WARM),),
+            (MF_HELD.but("mf_held_warm_start_hand", options=_WARM),),
         ),
         Group(_physics(scenes.ball_drop(), "patch", 16), ref, (MF_HELD,)),
         Group(_physics(scenes.chain(), None, 16), ref, (MF_HELD, MF_PARALLEL)),

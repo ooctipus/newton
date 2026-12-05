@@ -30,6 +30,7 @@ from ..tree_scan import WALK_AHEAD, WALK_BOTH, WALK_TOUCH, WALK_UNROLL, WalkClas
 from .kernels import Clock, clock_advance
 
 __all__ = [
+    "CARRY_UNIT",
     "FREE_BODY_WALK",
     "WALK_COORDINATE",
     "WALK_FRAME",
@@ -39,10 +40,12 @@ __all__ = [
     "WALK_UNPACKED",
     "leave_columns",
     "leave_work",
+    "seed_lanes",
     "walk_down_prelude",
     "walk_leave_kernel",
     "walk_prelude",
     "walk_row_prelude",
+    "walk_seed_kernel",
     "walk_tables",
     "walk_work",
 ]
@@ -1415,6 +1418,115 @@ def walk_leave_kernel(classes: tuple[WalkClass, ...], release: bool) -> wp.Kerne
     ).kernel()
 
 
+CARRY_UNIT = 2.0**-32
+"""The carried wrenches' unit [N s, N m s]: each body sums its contacts' carried wrenches as 64-bit integers of it, so
+the sum is exact whatever order its contacts add in (:func:`walk_seed_kernel`)."""
+
+_SEED = """    // The warm start's seed of tree art: du = L^-1 P sum_i J_i^T lambda_i, each body's carried wrench (its contacts'
+    // carried normal impulses at their points, summed at the body's frame in CARRY_UNIT integers) walked up its root
+    // path as a row's seed (WALK_ROW) into the walk's du at the tree's coordinates (zero before), then the slips'
+    // release R. The tree's LANES lanes take its bodies in turn, each adding its footprints by coordinate into a sum of
+    // its own; the lanes' sums meet in the group's fixed order (SUM) and lane 0 adds them into du. A lane alone adds
+    // straight into du. Each body's sum is cleared as it is read.
+    const int tree = tid / LANES;
+    if (tree >= arts.shape[0]) return;
+    const int art = arts.data[tree];
+    const int cls = walk.cls.data[art];
+    if (cls < 0) return;
+    WALK_TREE(cls);
+    const int j0 = walk.joint_start.data[art], d0 = walk.dof_start.data[art], n = walk.dofs.data[art];
+    const int joints = walk.joint_end.data[art] - j0;
+    const float* data = walk.data.data + (size_t)d0 * $coordinate;
+    const float* link = walk.link.data + (size_t)j0 * $link;
+    const float* now = reinterpret_cast<const float*>(walk.now.data + d0);
+    const float* now_link = walk.now_link.data + (size_t)j0 * $link;
+    float shift[3];
+    WALK_SHIFT(walk, art, shift);
+    float* const du = walk.du.data + d0;
+    float own[$coordinates];
+    float* const sum = LANES == 1 ? du : own;
+    if (LANES > 1)
+        for (int c = 0; c < n; ++c) own[c] = 0.0f;
+    const auto sink = [&](int, int c, float z, float) { sum[c] += z; };
+    bool seeded = false;
+    for (int b = LANE; b < joints; b += LANES) {
+        wp::int64* const carried = wrench.data + (size_t)(j0 + b) * 6;
+        wp::int64 x[6];
+        bool held = false;
+        for (int k = 0; k < 6; ++k) {
+            x[k] = carried[k];
+            held = held || x[k] != 0;
+        }
+        if (!held) continue;
+        float seed[6];
+        for (int k = 0; k < 6; ++k) {
+            seed[k] = (float)((double)x[k] * $unit);
+            carried[k] = 0;
+        }
+        seeded = true;
+        WALK_ROW(data, link, now, now_link, shift, b, -1, seed, sink);
+    }
+    if (!ANY(seeded)) return;
+    if (LANES > 1)
+        for (int c = 0; c < n; ++c) {
+            float z = own[c];
+            SUM(z);
+            if (LANE == 0) du[c] += z;
+        }
+$release"""
+
+
+def seed_lanes(classes: tuple[WalkClass, ...], device) -> int:
+    """The seed pass's lanes a tree (:func:`walk_seed_kernel`): its classes' most bodies, to a power of two up to a
+    warp (a lane walks a body's root path, a chain of dependent loads); one on the CPU."""
+    if not getattr(device, "is_cuda", False):
+        return 1
+    bodies = max((len(walk.parent) for walk in classes), default=1)
+    return min(32, 1 << (max(bodies, 1) - 1).bit_length())
+
+
+@functools.cache
+def walk_seed_kernel(classes: tuple[WalkClass, ...], release: bool, refreshed: bool) -> wp.Kernel:
+    """The warm start's seed, ``du = sum_i Z_i lambda_i`` over the carried contact normals, of every walking tree
+    (``arts``), a group of ``lanes`` lanes a tree (:func:`seed_lanes`): by linearity, ``L^-1 P`` of the generalized
+    force the carried impulses put on the tree, each body's summed wrench (``wrench``: :data:`CARRY_UNIT` integers a
+    joint, ``(f, t)`` at the body's frame, :func:`.warm_start.gather_carried_normals`) walked up its root path by the
+    rows' own walk (``WALK_ROW``, the step's geometry as a row's seed takes it, ``refreshed`` as the factor), then the
+    release where a tree can slip (``release``). It writes into :attr:`WalkTrees.du`, from which every sweep starts."""
+    from ..device_preludes import lane_group  # noqa: PLC0415
+    from ..kernel_template import KernelTemplate, items  # noqa: PLC0415
+
+    after = (
+        "    if (LANE == 0 && walk.release.count.data[art] > 0) WALK_RELEASE(walk.release, art, du, 1);"
+        if release
+        else ""
+    )
+    coordinates = max((walk.coordinates for walk in classes), default=1)
+    body = substitute(
+        _SEED,
+        coordinate=WALK_COORDINATE,
+        link=WALK_LINK,
+        unit=repr(CARRY_UNIT),
+        coordinates=max(coordinates, 1),
+        release=after,
+    )
+    tables = walk_tables(classes)
+    tag = hashlib.sha256(repr(classes).encode()).hexdigest()[:8]
+    return KernelTemplate(
+        f"walk_seed_{len(classes)}_{tag}" + ("_release" if release else "") + ("_refreshed" if refreshed else ""),
+        (("arts", wp.array[int]), ("lanes", int), ("walk", WalkTrees), ("wrench", wp.array2d[wp.int64])),
+        body,
+        items("tid", flat=True),
+        preludes=(
+            lane_group("lanes"),
+            walk_prelude(tables, 1, ts.classes_half(classes), refreshed),
+            walk_row_prelude(1),
+        ),
+        dual=True,
+        native_name="walk_seed_native",
+    ).kernel()
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The walk's view (FL3.3): what the one writer, the leave and the audit read of the converted class's trees
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1543,8 +1655,6 @@ def walk_enter_kernel(classes: tuple[WalkClass, ...]) -> wp.Kernel:
         dual=True,
         native_name="walk_enter_native",
     ).kernel()
-
-
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -68,8 +68,8 @@ def sweep_free_body_rows(
 
     The body has a unit mass factor, so its rows' whitened entries ``Z`` (``[row, 6]``) act on its velocity directly
     and the rows' Delassus block is ``Z Z^T``; each row stores the inverse of its diagonal ``|Z_i|^2`` (zero for an
-    empty row). The sweep starts from ``impulses`` (zero by default), seeded with their velocity change ``Z^T
-    impulses``, so a row's residual is ``(Z Z^T impulses)_i + rhs_i``. ``weights`` are the rows' regularization weights,
+    empty row). The sweep starts from ``impulses`` (zero by default) and their velocity change ``Z^T impulses`` in the
+    walk's ``du``, as the warm start's seed pass leaves it (``carried``), so a row's residual is ``(Z Z^T impulses)_i + rhs_i``. ``weights`` are the rows' regularization weights,
     which a ``regularize`` sweep (weighted laws) steps by. Contact rows have no parent; a friction row's parent is its normal row.
     """
     Z = np.asarray(Z, np.float32)
@@ -93,6 +93,8 @@ def sweep_free_body_rows(
         out[0, dense : dense + rows] = values
         return wp.array(out, device=device)
 
+    walk = chain_walk(device, [np.eye(6)])
+    walk.du = wp.array((Z.T.astype(np.float64) @ impulses).astype(np.float32), device=device)
     values = {
         "general_claims": one_world(device),
         "general_world_grid_stride": 1,
@@ -106,8 +108,8 @@ def sweep_free_body_rows(
         "packed_Z": wp.array(packed, device=device),
         "world_row_mu": per_row(mu),
         "world_row_w": per_row(np.ones(rows) if weights is None else weights),
-        # The body's unit factor as a walk: the sweep adds its change into walk.du, which no row reads back.
-        "walk": chain_walk(device, [np.eye(6)]),
+        # The body's unit factor as a walk: the sweep starts from walk.du, the impulses' change, and adds its own.
+        "walk": walk,
         "iterations": int(iterations),
         "omega": 1.0,
     }
@@ -118,7 +120,7 @@ def sweep_free_body_rows(
             6,
             str(wp.get_device(device).arch),
             places=sweep_routes.RowPlaces(Place.STREAMED),
-            seeded=True,
+            carried=True,
             weighted=regularize,
         )
     )

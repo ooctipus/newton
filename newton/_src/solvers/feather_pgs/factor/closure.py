@@ -267,14 +267,43 @@ def seed_blocks_kernel(
     capacity: int,
     preelim: Preelim,
     world_rhs: wp.array2d[float],
+    carried: int,
+    world_dof_indices: wp.array2d[int],
+    packed_Z: wp.array3d[float],
     # outputs
+    du: wp.array[float],
     world_impulses: wp.array2d[float],
 ):
     """The closure's seed, after the warm start's gather: the kept rows' impulses ``-r_Q``, their residual at zero
-    change (the sweeps' :func:`.sweep.impulse_seed` installs them), a thread per block."""
+    change (the sweeps' :func:`.sweep.impulse_seed` installs them), a thread per block. Where the warm start
+    ``carried`` its seed (the walk's ``du``, :func:`.factor.walk.walk_seed_kernel`: the carried contacts' response
+    ``sum_i Z_i lambda_i`` on the open trees), the block first closes it, ``du <- du - Q^T Q du`` (``Q``: its kept
+    rows' packed rows, at the world's coordinates; every product ``Q du`` from the open ``du``, held in the kept rows'
+    impulses until they take their seed): the corrected rows' ``sum_i Pi Z_i lambda_i``. A block's rows reach only its
+    own trees, so the blocks' threads write apart."""
     pe = wp.tid()
     base = pe * capacity
-    line = dense_first[preelim.world[pe]]
-    for p in range(preelim.nB[pe]):
+    world = preelim.world[pe]
+    line = dense_first[world]
+    count = preelim.nB[pe]
+    if carried != 0:
+        entries = wp.min(packed_Z.shape[2], world_dof_indices.shape[1])
+        for p in range(count):
+            slot = preelim.slots[base + p]
+            q = float(0.0)
+            for e in range(entries):
+                dof = world_dof_indices[world, e]
+                if dof >= 0:
+                    q += packed_Z[line, slot, e] * du[dof]
+            world_impulses[line, slot] = q
+        for p in range(count):
+            slot = preelim.slots[base + p]
+            q = world_impulses[line, slot]
+            if q != 0.0:
+                for e in range(entries):
+                    dof = world_dof_indices[world, e]
+                    if dof >= 0:
+                        du[dof] -= packed_Z[line, slot, e] * q
+    for p in range(count):
         slot = preelim.slots[base + p]
         world_impulses[line, slot] = -world_rhs[line, slot]

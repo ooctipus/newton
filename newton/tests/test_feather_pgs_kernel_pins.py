@@ -210,7 +210,7 @@ def _sparse_sweep_calls():
                 "contact_triplets": triplets,
                 "lanes_per_world": lanes,
                 "local_factors": local,
-                "warm_start": warm,
+                "carried": warm,
             }
             yield "sweep_routes_sparse.SparseSweep", factory, size, kwargs
 
@@ -221,14 +221,14 @@ def _linked_sweep_calls():
 
     factory = built(SparseSweep)
     for layout, warm in itertools.product(("classes", "sides"), (False, True)):
-        kwargs = {"active_rows": True, "layout": layout, "sides": layout == "sides", "warm_start": warm}
+        kwargs = {"active_rows": True, "layout": layout, "sides": layout == "sides", "carried": warm}
         yield "sweep_routes_sparse.SparseSweep", factory, (48, 18, 12), {**kwargs, "linked_rows": True}
     for active, warm in itertools.product((False, True), repeat=2):
         kwargs = {
             "active_rows": active,
             "layout": "classes",
             "contact_triplets": True,
-            "warm_start": warm,
+            "carried": warm,
             "linked_rows": True,
         }
         yield "sweep_routes_sparse.SparseSweep", factory, (48, 18, 12), kwargs
@@ -251,6 +251,10 @@ def _support_writer_calls():
     walk = (tree_scan.WalkClass(*tree[:2]),)
     for release in (False, True):
         yield "factor.walk.walk_leave_kernel", factor_walk.walk_leave_kernel.__wrapped__, (walk, release), {}
+        # The warm start's seed pass of that tree's class (held and refreshed factor).
+        for refreshed in (False, True):
+            seed = factor_walk.walk_seed_kernel.__wrapped__
+            yield "factor.walk.walk_seed_kernel", seed, (walk, release, refreshed), {}
 
 
 def _dense_build_calls():
@@ -559,7 +563,7 @@ class TestFeatherPGSKernelPins(unittest.TestCase):
         for flag in (
             "active_rows=True",
             "contact_triplets=True",
-            "warm_start=True",
+            "carried=True",
             "linked_rows=True",
         ):
             with self.subTest(flag=flag):

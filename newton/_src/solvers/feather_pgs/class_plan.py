@@ -209,6 +209,8 @@ def diagonal_rule(inputs: ClassInputs) -> tuple[Diagonal | None, str]:
     missing = "No world pairs a diagonal-mass articulation with fused limits and one compact dense articulation."
     if inputs.pins.tiers:
         return None, "A test pin builds the Jacobi tiers (tiers) on dense storage."
+    if inputs.options.pgs_warmstart:
+        return None, "The warm start's seed is the walk's change; the star's coordinates leave without the walk."
     blocks = _star_beside(inputs)
     if blocks is None:
         return None, missing
@@ -474,6 +476,11 @@ def tier_rule(inputs: ClassInputs) -> tuple[Tiers | None, str]:
                 "No matrix-free sweep runs whose dense rows the tiers could take.",
             ),
             (pinned is None or bool(pinned), "A test pin builds no tier (tiers=0)."),
+            (
+                not inputs.options.pgs_warmstart,
+                "The warm start's seed is in the walk's change already; the tiers form theirs from every row's "
+                "impulse, the carried ones too.",
+            ),
             (
                 bool(pinned) or forest.contact_hub,
                 "The tiers serve a hub: no contact joins a free body to a tree.",

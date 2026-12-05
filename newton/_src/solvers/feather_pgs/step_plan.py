@@ -523,7 +523,11 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     # The closure's seed and the colored worlds' units read the row store, which a model without worlds does not hold:
     # each is bound only where its stage runs. The colored worlds' units and colors follow the rows and records their
     # writers published, over the claims' candidates.
-    seeds = (factor, "seed_blocks", placement.dense_first, placement.rhs, placement.impulses) if preelimination else ()
+    seeds = (
+        (factor, "seed_blocks", placement.dense_first, placement.rhs, placement.impulses, placement.packed_Z, warm)
+        if preelimination
+        else ()
+    )
     built = (
         "mf_constraint_count dense_first mf_contact_rows_end row_record dense_record_words packed_Z row_mu row_w body_base "
         "world_acts pass_words constraint_count row_sides world_held"
@@ -620,7 +624,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # gather), the claims that follow the published rows, and the sweep, which adds its velocity change to the
         # predictor's (a world without rows keeps it).
         (s5, "prepare_impulses", True, (placement, "prepare_impulses")),
-        (s5, "warm_start", warm, (sweep, "warm_start", CONTACTS)),
+        (s5, "warm_start", warm, (sweep, "warm_start", solver, STATE_IN, CONTACTS, DT)),
         (s5j, "seed_blocks", preelimination, seeds),
         (s5j, "start_velocity", True, (wp, "copy", v_out, v_hat)),
         (s5j, "build_colored_units", colored is not None, (sweep, "join_claims"), build),

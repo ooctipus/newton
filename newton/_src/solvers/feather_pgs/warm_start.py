@@ -17,9 +17,11 @@ import warp as wp
 
 from ...core.execution import fill_lanes
 from . import field_group
-from .contact_input import ContactRoutes
+from .contact_input import ContactInput, ContactRoutes, contact_frame
 from .factor.kernels import Clock, clock_dt_ratio
+from .factor.walk import CARRY_UNIT, WALK_FRAME, WalkTrees
 from .field_group import Field
+from .friction_patches import PatchRowLaw
 from .row_laws import ROW_CONTACT
 
 # FeatherPGS takes no gradients: its kernels compile no adjoints.
@@ -159,6 +161,35 @@ def carried_normal(impulse: float, normal: wp.vec3, previous_normal: wp.vec3):
     return wp.max(impulse, 0.0)
 
 
+@wp.func
+def carry_wrench(wrench: wp.array2d[wp.int64], joint: int, f: wp.vec3, t: wp.vec3):
+    """Add the wrench ``(f, t)`` into ``joint``'s sum, in :data:`.factor.walk.CARRY_UNIT` integers: exact, so the sum
+    does not depend on the order its contacts add in."""
+    scale = wp.static(1.0 / CARRY_UNIT)
+    for k in range(3):
+        wp.atomic_add(wrench, joint, k, wp.int64(wp.round(f[k] * scale)))
+        wp.atomic_add(wrench, joint, 3 + k, wp.int64(wp.round(t[k] * scale)))
+
+
+@wp.func
+def responds(art: int, walk: WalkTrees, response_dofs: wp.array[int]) -> bool:
+    """Whether a contact's side on articulation ``art`` takes a carried wrench: a walking tree that responds."""
+    if art < 0:
+        return False
+    return response_dofs[art] > 0 and walk.cls[art] >= 0
+
+
+@wp.func
+def carry_side(wrench: wp.array2d[wp.int64], walk: WalkTrees, art: int, body: int, point: wp.vec3, force: wp.vec3):
+    """Add the force at the world ``point`` to ``body``'s carried wrench at its frame (the walk's: its frame point is
+    the articulation's, relative to the factor's origin), as a row's seed forms it (``WALK_WRENCH``)."""
+    joint = walk.body_joint[body]
+    frame_point = wp.vec3(
+        walk.link[joint, WALK_FRAME], walk.link[joint, WALK_FRAME + 1], walk.link[joint, WALK_FRAME + 2]
+    )
+    carry_wrench(wrench, joint, force, wp.cross((point - walk.origin[art]) - frame_point, force))
+
+
 @wp.kernel
 def gather_carried_normals(
     routes: ContactRoutes,
@@ -169,12 +200,21 @@ def gather_carried_normals(
     row_type: wp.array2d[int],
     decay: float,
     clock: wp.array[Clock],
+    data: ContactInput,
+    law: PatchRowLaw,
+    walk: WalkTrees,
+    response_dofs: wp.array[int],
     # in-out
     impulses: wp.array2d[float],
+    wrench: wp.array2d[wp.int64],
 ):
     """Seed this step's contact normal rows from the previous step's carry (:data:`ContactCarry`), matched by contact
     identity: one thread a contact, which writes only its normal row, at its slot of its world's line (one row index
-    for both row classes).
+    for both row classes), and adds the carried impulse's wrench on each side's body into the body's sum (``wrench``,
+    a joint's six :data:`.factor.walk.CARRY_UNIT` integers at the body's frame, the walk's): the row's own direction
+    and point (:func:`.contact_input.contact_frame`), each side that responds (a walking tree's body), the first side
+    ``+n``, the second ``-n``. The seed pass walks the sums up each tree (:func:`.factor.walk.walk_seed_kernel`): every
+    sweep starts from the carried rows' response.
 
     A contact's record is at its own index where the contact set is the last step's (``kept[0]``, the step's word
     :meth:`.friction_patches.FrictionPatchState.kept_frame`: no collision pass wrote the contacts since, so the carry
@@ -202,6 +242,18 @@ def gather_carried_normals(
     if slot < 0 or mi < 0:
         return
     line = first[routes.world[c]]
-    if row_type[line, slot] == ROW_CONTACT:
-        impulse = decay * clock_dt_ratio(clock[0]) * carry.impulse[mi]
-        impulses[line, slot] = carried_normal(impulse, routes.normal[c], carry.normal[mi])
+    if row_type[line, slot] != ROW_CONTACT:
+        return
+    impulse = carried_normal(decay * clock_dt_ratio(clock[0]) * carry.impulse[mi], routes.normal[c], carry.normal[mi])
+    impulses[line, slot] = impulse
+    if impulse == 0.0:
+        return
+    takes_a = responds(data.art0[c], walk, response_dofs)
+    takes_b = responds(data.art1[c], walk, response_dofs)
+    if not (takes_a or takes_b):
+        return
+    frame = contact_frame(data, law, c)
+    if takes_a and frame.body_a >= 0:
+        carry_side(wrench, walk, data.art0[c], frame.body_a, frame.point, impulse * frame.normal)
+    if takes_b and frame.body_b >= 0:
+        carry_side(wrench, walk, data.art1[c], frame.body_b, frame.point, -impulse * frame.normal)

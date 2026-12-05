@@ -72,7 +72,9 @@ from .factor.walk import (
     leave_work,
     local_frames,
     release_view,
+    seed_lanes,
     walk_leave_kernel,
+    walk_seed_kernel,
     walk_step_kernel,
     walk_work,
 )
@@ -551,15 +553,23 @@ class TreeFactor:
         """The bilateral blocks (:data:`.factor.fields.Preelim`) the one writer's block phase closes."""
         return field_group.bind(Preelim, factor=self)
 
-    def seed_blocks(self, first, rhs, impulses) -> None:
-        """The closure's seed, once the warm start has gathered the rows' impulses: each block's kept rows take
-        ``-r_Q`` (:func:`.factor.closure.seed_blocks_kernel`); the one writer closed the blocks and corrected the
-        other rows."""
+    def seed_blocks(self, first, rhs, impulses, packed_Z, carried: bool) -> None:
+        """The closure's seed, once the warm start has gathered the rows' impulses and ``carried`` their response into
+        the walk's du: each block's kept rows take ``-r_Q``, and where carried the block closes du first
+        (:func:`.factor.closure.seed_blocks_kernel`); the one writer closed the blocks and corrected the other rows."""
         wp.launch(
             seed_blocks_kernel,
             dim=self.block_count,
-            inputs=[first, self.block_capacity, self.blocks(), rhs],
-            outputs=[impulses],
+            inputs=[
+                first,
+                self.block_capacity,
+                self.blocks(),
+                rhs,
+                int(carried),
+                self.forest.world_dof_indices,
+                packed_Z,
+            ],
+            outputs=[self.walk_view().du, impulses],
             device=self.model.device,
         )
 
@@ -1139,6 +1149,22 @@ class TreeFactor:
                 v_out,
             ],
             block_dim=self.leave_shape.block,
+            device=self.model.device,
+        )
+
+    def seed(self, wrench: wp.array) -> None:
+        """The warm start's seed (:func:`.factor.walk.walk_seed_kernel`): each walking tree's carried wrenches, a sum a
+        body (``wrench``, which it clears), walked up into :attr:`WalkTrees.du`, from which the sweeps start."""
+        classes = getattr(self, "walk_classes", ())
+        if not classes:
+            return
+        kernel = walk_seed_kernel(classes, self.walk_slip_capacity > 0, self.refreshes_every_step)
+        lanes = seed_lanes(classes, self.model.device)
+        wp.launch(
+            kernel,
+            dim=self.walk_arts.shape[0] * lanes,
+            inputs=[self.walk_arts, lanes, self.walk_trees, wrench],
+            block_dim=128,
             device=self.model.device,
         )
 

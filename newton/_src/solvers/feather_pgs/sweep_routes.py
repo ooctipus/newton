@@ -1169,37 +1169,6 @@ candidate = !idle;"""
             __syncthreads();"""
 
 
-def _colored_seed(free: WorldRows, support: int, pad: str) -> str:
-    """The warm start's seed of a colored world's units (:func:`.sweep.impulse_seed`'s ``du += Z_i lambda_i``) color
-    by color: every run of a color at once (a unit, or a body pair's units, :data:`.sweep_units.RUN_LATER`), a thread a
-    run, each adding its units' rows' responses in row order, and one barrier a color. A color's runs share no body and
-    a body's units keep their row order in the colors (:mod:`.sweep_units`), so every coordinate takes its rows'
-    responses in row order, as the row-by-row seed adds them: the same arithmetic. The units are the world's free rows up to ``mf_contact_end``; the rows after them follow
-    (:func:`mf_gs_source`)."""
-    apply = free_body_rows(Lanes(1), support).axpy((("row", "seed"),), "", row="i")
-    return indent(
-        f"""for (int c = 0, colors = color_count.data[world]; c < colors; ++c) {{
-    const int color_end = color_offset.data[off_color + c + 1];
-    for (int head = color_offset.data[off_color + c] + tid; head < color_end; head += blockDim.x) {{
-        // A run's first unit seeds its run's units in their order (sweep_units.RUN_LATER: they share its bodies).
-        if ({COLOR_AFTER.format("head")}.x == {sweep_units.RUN_LATER}) continue;
-        for (int place = head; place < color_end && (place == head || {COLOR_AFTER.format("place")}.x == {sweep_units.RUN_LATER}); ++place) {{
-        const int4 slot = {COLOR_SLOT.format("place")};
-        const int dof_a = slot.z, dof_b = slot.w;
-        for (int i = slot.x; i < slot.x + slot.y; ++i) {{
-            const float seed = {free.peek("i")};
-            if (seed != 0.0f) {{
-{indent(apply, " " * 16)}
-            }}
-        }}
-        }}
-    }}
-    __syncthreads();
-}}""",
-        pad,
-    )
-
-
 def dense_units(
     dense: WorldRows, op: SparseFactor, laws: RowLaws, *, active: bool, record: Callable[[str], str] | None, pad: str
 ) -> str:
@@ -2557,11 +2526,14 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     """The native body of the matrix-free Gauss-Seidel sweep and its staging: a world's dense rows
     (:func:`packed_operator`) and free-body rows (:func:`free_body_rows`), then its end-of-sweep passes, on the world's
     velocity change in walk coordinates (:class:`FreeBodyCoordinates`), from zero or ``seeded``
-    (:func:`.sweep.impulse_seed`), added to the walk's ``du`` for the step's one leave. Every switch is the
-    configuration's (:class:`GeneralSweep`)."""
+    (:func:`.sweep.impulse_seed`: the closed loop's kept rows) and, where the warm start ``carried`` its seed, from the
+    walk's ``du`` (:func:`.factor.walk.walk_seed_kernel`), to which it goes back for the step's one leave. Every switch
+    is the configuration's (:class:`GeneralSweep`)."""
     form_check = ""
     places, solve_policy = sweep.places, sweep.solve_policy
     contact_torsion, seeded, wide_rows = sweep.torsion, sweep.seeded, sweep.wide_rows
+    # The rows hold impulses at the first sweep: the closed loop's kept rows, the warm start's contacts.
+    started = seeded or sweep.carried
     free_rows, max_row_dofs = sweep.free_rows, sweep.max_row_dofs
     colored, grouped = sweep.colored, sweep.grouped
     # A world a block: the colored mapping's, or the dense line by colors of groups (group_rows).
@@ -2833,54 +2805,18 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     thread, threads = ("tid", "(int)blockDim.x") if block else ("lane", "STRIDE")
     seed = ""
     if seeded:
-
-        def dense_seed(begin: str, end: str, pad: str) -> str:
-            return impulse_seed(
-                end,
-                dense.peek("i"),
-                dense_op.axpy((("row", "seed"),), "        ", row="i"),
-                row_lanes.sync(),
-                declare=tuple(line for line in dense.visit("i").split("\n") if line),
-                begin=begin,
-                pad=pad,
-            )
-
-        def free_seed(begin: str) -> str:
-            return impulse_seed(
-                "m_mf",
-                free.load("i"),
-                free_op.axpy((("row", "seed"),), "        ", row="i"),
-                row_lanes.sync(),
-                declare=(
-                    *free.visit("i").split("\n"),
-                    *(
-                        ("const int dof_a = rec_a.x, dof_b = rec_b.x;",)
-                        if split
-                        else (
-                            "const int packed_dofs = rec_a.x;",
-                            "const int dof_a = packed_dofs >> 16, dof_b = (packed_dofs << 16) >> 16;",
-                        )
-                    ),
-                ),
-                begin=begin,
-            )
-
-        seeds = (group_rows(dense_seed, "    ") if grouped else dense_seed("0", "m_dense", "    "),)
-        if grouped:
-            seed = f"{alone}{seeds[0]}\n{end_alone}"
-        elif colored and free_rows and not sweep.regions:
-            # The units color by color over the block (_colored_seed), between the dense rows and the free rows after
-            # the units, which the first warp seeds row by row: every coordinate's rows in row order.
-            units = _colored_seed(free, max_row_dofs, "    ")
-            tail = free_seed("mf_contact_end")
-            seed = (
-                f"{first_warp}{seeds[0]}\n{end_first_warp}    {barrier}\n{alone}{units}\n{end_alone}"
-                f"{first_warp}{tail}\n{end_first_warp}    {barrier}\n"
-            )
-        else:
-            if free_rows and not sweep.regions:
-                seeds += (free_seed("0"),)
-            seed = f"{first_warp}{chr(10).join(seeds)}\n{end_first_warp}    {barrier}\n"
+        # The closed loop's kept rows, row by row on the first warp; the carried contacts are the walk's du already.
+        impulse = dense.peek("i")
+        if sweep.carried:
+            impulse = f"(({dense.kind('i')}) == {ROW_CONTACT} ? 0.0f : {impulse})"
+        kept = impulse_seed(
+            "m_dense",
+            impulse,
+            dense_op.axpy((("row", "seed"),), "        ", row="i"),
+            row_lanes.sync(),
+            declare=tuple(line for line in dense.visit("i").split("\n") if line),
+        )
+        seed = f"{first_warp}{kept}\n{end_first_warp}    {barrier}\n"
     # Wide rows, which the bilateral block corrected, can be collinear (a jammed loop), and collinear rows can trade
     # impulses forever with no effect on the velocity, each loud alone. The velocity is the solve's answer, so a wide
     # sweep also ends when no coordinate moved past the exit law's floor of the largest one: factor coordinates share
@@ -3004,7 +2940,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         # A triple left in the loop (two trees a world) is selected while its spin row holds impulse too.
         spin = (lambda parent: dense.spin_of(parent, "m_dense")) if contact_torsion and not triples else None
         scan = active_scan(
-            dense, dense_op, count="m_dense", seeded=seeded, linked=True, torsion=contact_torsion, spin=spin, pad=""
+            dense, dense_op, count="m_dense", seeded=started, linked=True, torsion=contact_torsion, spin=spin, pad=""
         )
         dense_phase = f"        SYNC();\n{indent(scan, '        ')}\n{dense_phase}"
         metric_build += "\n" + active_selection(dense, count="m_dense", linked=True, pad="    ")
@@ -3094,7 +3030,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     # The sweeps and the way back; the stage launch (``formed == "stage"``) forms the dense records and leaves.
     add_back = f"""    for (int d = {thread}; d < {D}; d += {threads}) {{
         int global_dof = world_dof_indices.data[dof_map_base + d];
-        if (global_dof >= 0) walk.du.data[global_dof] += s_v[d];
+        if (global_dof >= 0) walk.du.data[global_dof] {"=" if sweep.carried else "+="} s_v[d];
     }}
 """
     if sweep.world_blocks:
@@ -3115,7 +3051,11 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         seed, rest = "", ""
     # The rows' staging and the coordinates' clearing, a row and a coordinate a thread: a world a block's (its first
     # block's, of a group, whose start clears its coordinates), the warp mapping's lanes.
-    clear = "" if sweep.world_blocks else f"    for (int d = {thread}; d < {D}; d += {threads}) s_v[d] = 0.0f;"
+    start_v = "0.0f"
+    if sweep.carried:
+        # The warm start's seed: the walk's du at the world's coordinates (factor.walk.walk_seed_kernel).
+        start_v = "(world_dof_indices.data[dof_map_base + d] >= 0 ? walk.du.data[world_dof_indices.data[dof_map_base + d]] : 0.0f)"
+    clear = "" if sweep.world_blocks else f"    for (int d = {thread}; d < {D}; d += {threads}) s_v[d] = {start_v};"
     start = f"""{alone}    for (int i = {thread}; i < m_dense; i += {threads}) {{
 {dense_loads}
     }}{free_loads}
@@ -3201,7 +3141,8 @@ class GeneralSweep(SweepConfig):
     - the support class: ``max_row_dofs`` (the placement's packed support), ``support_classes`` (the rows' sides by
       their classes, :func:`.packed_rows.row_classes`), ``wide_rows`` (the bilateral block's), and the free bodies' 6 +
       6 class: ``free_rows`` their own run, else rows of the line;
-    - ``seeded``: the seed.
+    - ``seeded``: the closed loop's seed (its kept rows' impulses); ``carried``: the warm start's, the walk's ``du``
+      (:func:`.factor.walk.walk_seed_kernel`), from which the velocity change starts and to which it goes back.
 
     The warp mapping: ``lanes_per_world`` lanes a world in blocks of ``block_warps`` warps (one thread on the CPU); the
     colored one a block of :data:`COLORED_THREADS`; the ``grouped`` one (a world of many trees whose reservation placed
@@ -3217,6 +3158,7 @@ class GeneralSweep(SweepConfig):
     max_row_dofs: int | None = None
     places: RowPlaces = STAGED_ROWS
     seeded: bool = False
+    carried: bool = False
     wide_rows: bool = False
     support_classes: bool = False
     contact_units: bool = False
@@ -3409,6 +3351,7 @@ class GeneralSweep(SweepConfig):
             + ("_weighted" if self.weighted else "")
             + ("_material" if self.material else "")
             + ("_seeded" if self.seeded else "")
+            + ("_carried" if self.carried else "")
             + ("_wide" if self.wide_rows else "")
             + ("_classes" if self.support_classes else "")
             + ("_active" if self.active_rows else "")

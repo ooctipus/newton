@@ -126,7 +126,7 @@ def _vote_census():
                 ({"layout": "classes"}, {"layout": "sides", "sides": True}),
                 _axis("contact_triplets"),
                 _axis("local_factors"),
-                _axis("warm_start"),
+                _axis("carried"),
                 _axis("linked_rows"),
             ),
         ),
@@ -137,7 +137,7 @@ def _vote_census():
             (
                 _axis("lanes_per_world", (16, 8)),
                 _axis("local_factors"),
-                _axis("warm_start"),
+                _axis("carried"),
             ),
         ),
         (
@@ -153,7 +153,6 @@ def _vote_census():
             (
                 _axis("speculative_contact_batches"),
                 _axis("levels", (LevelLaw(), LevelLaw(EXACT))),
-                _axis("seeded"),
             ),
         ),
     )
@@ -415,7 +414,7 @@ class TestExitLaw(unittest.TestCase):
                 "sparse": 64,
                 "sparse_lanes": 8,
                 "mf_gs": 5,
-                "sparse_diagonal": 6,
+                "sparse_diagonal": 3,
             },
         )
 

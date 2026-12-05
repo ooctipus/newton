@@ -595,9 +595,8 @@ class TestColoredSweep(unittest.TestCase):
         self._wide_colors(warm=False)
 
     def test_a_warm_start_seeds_wide_colors(self):
-        """The warm start's seed by colors (:func:`.sweep_routes._colored_seed`) on colors wider than the block: the
-        world's block seeds a color's units in rounds of its threads, alone or beside the device's other blocks, each
-        body's rows in row order, so both forms step bit for bit and the spheres rest."""
+        """The warm start on colors wider than the block (the sweep starts from the seed pass's change): both
+        forms start from the same change and step bit for bit, and the spheres rest."""
         self._wide_colors(warm=True)
 
     def _wide_colors(self, warm: bool):
@@ -607,11 +606,11 @@ class TestColoredSweep(unittest.TestCase):
             pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
             solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=warm)
             self.assertEqual(solver.sweep.world_blocks > 1, world_group)
-            self.assertEqual("_seeded" in solver.sweep.colored_sweep.name, warm)
+            self.assertEqual("_carried" in solver.sweep.colored_sweep.name, warm)
             self.assertEqual(solver.sweep.colored_group_sweep is not None, world_group)
             if world_group:
                 self.assertIn("_beside", solver.sweep.colored_sweep.name)
-                self.assertEqual("_seeded" in solver.sweep.colored_group_sweep.name, warm)
+                self.assertEqual("_carried" in solver.sweep.colored_group_sweep.name, warm)
                 self.assertIn("_glambda", solver.sweep.colored_group_sweep.name)
                 self.assertIn("_group", solver.sweep.colored_group_sweep.name)
             pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))

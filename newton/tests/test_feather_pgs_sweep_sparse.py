@@ -40,7 +40,7 @@ CONFIGURATIONS = (
     ("sparse_point", 64, 14, 10, _ACTIVE, None),
     ("sparse_triplets", 64, 14, 10, _TRIPLETS, None),
     ("sparse_readout", 64, 14, 10, _ACTIVE, {"readout": "sweeps"}),
-    ("sparse_warm_start", 64, 14, 10, {**_ACTIVE, "warm_start": True}, None),
+    ("sparse_warm_start", 64, 14, 10, {**_ACTIVE, "carried": True}, None),
     ("sparse_patch_small_world", 64, 14, 10, {**_TABLE, "lanes_per_world": 16, "linked_rows": True}, None),
     # The native sparse tasks.
     ("patch_units_256", 256, 18, 12, _PATCH, None),
@@ -57,7 +57,7 @@ CONFIGURATIONS = (
     ("point_units_256", 256, 18, 12, _TRIPLETS, None),
     ("patch_without_triplets", 256, 18, 12, {**_ACTIVE, "linked_rows": True}, None),
     ("patch_full_sweep_units", 112, 18, 12, {**_TABLE, "contact_triplets": True, "linked_rows": True}, None),
-    ("patch_warm_start", 48, 18, 12, {**_PATCH, "warm_start": True}, None),
+    ("patch_warm_start", 48, 18, 12, {**_PATCH, "carried": True}, None),
     # Readouts.
     ("point_units_sweeps", 112, 18, 12, _TRIPLETS, {"readout": "sweeps"}),
     ("sides_rows_trace", 128, 43, 18, {**_SIDES, "active_rows": True}, {"readout": "trace"}),
@@ -125,7 +125,7 @@ class TestSparseSweepConfiguration(unittest.TestCase):
                 "linked_rows": linked,
                 "lanes_per_world": lanes,
                 "local_factors": local,
-                "warm_start": active and local,
+                "carried": active and local,
             }
             for M, D, S in ((64, 8, 6), (2, 8, 6), (192, 18, 12)):
                 outcome, template = _outcome(EMITTER, M, D, S, options)

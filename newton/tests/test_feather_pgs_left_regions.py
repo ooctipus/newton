@@ -346,8 +346,7 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
     def test_split_records_take_colored_units(self):
         # The colored mapping's units read a split line's records as a packed one's (each side's first coordinate and
         # the parent in words of their own): a line past 65,535 rows takes the same units, colors and staged rows as a
-        # packed line, so the published motion is the packed line's. Under the warm start the units' seed
-        # (sweep_routes._colored_seed) walks the same units from the impulses carried.
+        # packed line, so the published motion is the packed line's, under the warm start too.
         model = _columns("cuda:0")
         for warm in (False, True):
             with self.subTest(warm=warm):
