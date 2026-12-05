@@ -33,7 +33,7 @@ from ...exceptions import NewtonWarning
 from ...sim import BodyFlags, JointType, ModelBuilder, ModelFlags
 from ...sim.articulation import eval_articulation_ik
 from . import field_group, host_index, walk_rows
-from .factor.closure import seed_blocks_kernel
+from .factor.closure import closure_lanes, seed_blocks_kernel
 from .factor.fields import (
     ARTICULATION_ORIGIN,
     ARTICULATION_WORK,
@@ -555,21 +555,26 @@ class TreeFactor:
 
     def seed_blocks(self, first, rhs, impulses, packed_Z, carried: bool) -> None:
         """The closure's seed, once the warm start has gathered the rows' impulses and ``carried`` their response into
-        the walk's du: each block's kept rows take ``-r_Q``, and where carried the block closes du first
-        (:func:`.factor.closure.seed_blocks_kernel`); the one writer closed the blocks and corrected the other rows."""
+        the walk's du: each block's kept rows take ``-r_Q``, and where carried the block closes du first, a lane group
+        a block over the closure's lanes (:func:`.factor.closure.seed_blocks_kernel`); the one writer closed the blocks
+        and corrected the other rows."""
+        lanes = closure_lanes(self.block_entries) if carried and self.model.device.is_cuda else 1
         wp.launch(
-            seed_blocks_kernel,
-            dim=self.block_count,
+            seed_blocks_kernel(self.block_capacity, self.block_entries),
+            dim=self.block_count * lanes,
             inputs=[
+                self.block_count,
+                lanes,
                 first,
-                self.block_capacity,
                 self.blocks(),
                 rhs,
                 int(carried),
                 self.forest.world_dof_indices,
                 packed_Z,
+                self.walk_view().du,
+                impulses,
             ],
-            outputs=[self.walk_view().du, impulses],
+            block_dim=128,
             device=self.model.device,
         )
 

@@ -255,6 +255,11 @@ def _support_writer_calls():
         for refreshed in (False, True):
             seed = factor_walk.walk_seed_kernel.__wrapped__
             yield "factor.walk.walk_seed_kernel", seed, (walk, release, refreshed), {}
+    from newton._src.solvers.feather_pgs.factor import closure  # noqa: PLC0415
+
+    # The closure's seed, which closes the carried seed across a lane group a block: blocks of six rows over twenty
+    # coordinates.
+    yield "factor.closure.seed_blocks_kernel", closure.seed_blocks_kernel.__wrapped__, (6, 20), {}
 
 
 def _dense_build_calls():

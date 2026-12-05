@@ -33,7 +33,7 @@
   "coordinate_trees.repair_welded_slides": "9df38f8e0258b7c20961a7b6147b32fb10b4cd1c83296792e6c252bd0b04560a",
   "coordinate_trees.repair_welded_turns": "e7ac04cccc93a1975b3dc87f14e726831fb84a5104e1d3ad71505738c8df7cb5",
   "device_proof._checksum_words": "8e4be31747d433e7ca32a3ddd2f721f051fea96a854436a95908251e8e1c0848",
-  "factor.closure.seed_blocks_kernel": "d84696ffce8b4aa5dc35be798fa451fba60ba8d558a23f322542777d26205183",
+  "factor.closure.seed_blocks_kernel(6, 20)": "2c3378b308a10fc3abfece35ba85f71769c6c1f32d6f40e718427c4e76d8401e",
   "factor.kernels.advance_clock": "08e4536252037e710cba3b30bd9ff701bbf499244c3cf6eafd01bbcd8b0073fd",
   "factor.kernels.build_mass_update_mask": "e78439e78778a0a191d2f82c8adfc38d722d9e6b351ee958fe23b74179f6c1b0",
   "factor.kernels.damp_free_root_spin": "a1b3474a5fe0ff5b983fb3babff06bbf336d94e861b667251540fe3705948a1e",

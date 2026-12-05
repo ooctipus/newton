@@ -261,49 +261,89 @@ def close_world(
     return wp.func_native(dual_native(source, preludes=preludes))(close)
 
 
-@wp.kernel(enable_backward=False)
-def seed_blocks_kernel(
-    dense_first: wp.array[int],
-    capacity: int,
-    preelim: Preelim,
-    world_rhs: wp.array2d[float],
-    carried: int,
-    world_dof_indices: wp.array2d[int],
-    packed_Z: wp.array3d[float],
-    # outputs
-    du: wp.array[float],
-    world_impulses: wp.array2d[float],
-):
-    """The closure's seed, after the warm start's gather: the kept rows' impulses ``-r_Q``, their residual at zero
-    change (the sweeps' :func:`.sweep.impulse_seed` installs them), a thread per block. Where the warm start
-    ``carried`` its seed (the walk's ``du``, :func:`.factor.walk.walk_seed_kernel`: the carried contacts' response
-    ``sum_i Z_i lambda_i`` on the open trees), the block first closes it, ``du <- du - Q^T Q du`` (``Q``: its kept
-    rows' packed rows, at the world's coordinates; every product ``Q du`` from the open ``du``, held in the kept rows'
-    impulses until they take their seed): the corrected rows' ``sum_i Pi Z_i lambda_i``. A block's rows reach only its
-    own trees, so the blocks' threads write apart."""
-    pe = wp.tid()
-    base = pe * capacity
-    world = preelim.world[pe]
-    line = dense_first[world]
-    count = preelim.nB[pe]
-    if carried != 0:
-        entries = wp.min(packed_Z.shape[2], world_dof_indices.shape[1])
-        for p in range(count):
-            slot = preelim.slots[base + p]
-            q = float(0.0)
-            for e in range(entries):
-                dof = world_dof_indices[world, e]
-                if dof >= 0:
-                    q += packed_Z[line, slot, e] * du[dof]
-            world_impulses[line, slot] = q
-        for p in range(count):
-            slot = preelim.slots[base + p]
-            q = world_impulses[line, slot]
-            if q != 0.0:
-                for e in range(entries):
-                    dof = world_dof_indices[world, e]
-                    if dof >= 0:
-                        du[dof] -= packed_Z[line, slot, e] * q
-    for p in range(count):
-        slot = preelim.slots[base + p]
-        world_impulses[line, slot] = -world_rhs[line, slot]
+# The closure's seed of block pe, a lane group a block. Where the warm start carried its seed (the walk's du,
+# factor.walk.walk_seed_kernel: the carried contacts' response sum_i Z_i lambda_i on the open trees), the block first
+# closes it, du <- du - Q^T Q du (Q: its kept rows' packed rows over its span; every product Q du from the open du):
+# each lane holds the span's coordinates it strides over (at most AJ, closure_lanes apart), forms its share of every
+# kept row's product, the shares meet in the group's fixed order (SUM, every lane holding each q), and each lane takes
+# the kept rows off its coordinates in their order. The kept rows' impulses take -r_Q, their residual at zero change
+# (the sweeps' sweep.impulse_seed installs them). Every load is issued before any store, so the seed is a few memory
+# latencies, not a chain of them.
+_SEED_BLOCKS = """    const int M = $capacity;
+#if defined(__CUDA_ARCH__)
+    const int AJ = ($entries + $least - 1) / $least;
+#else
+    const int AJ = $entries;
+#endif
+    const int pe = tid / LANES;
+    if (pe >= blocks) return;
+    const int world = preelim.world.data[pe], line = dense_first.data[world], count = preelim.nB.data[pe];
+    const int* const slots = preelim.slots.data + (size_t)pe * M;
+    float* const impulses =
+        world_impulses.data + (size_t)line * (world_impulses.strides[0] / (int)sizeof(*world_impulses.data));
+    const float* const r = world_rhs.data + (size_t)line * (world_rhs.strides[0] / (int)sizeof(*world_rhs.data));
+    // This lane's kept rows' seeds (rows LANE, LANE + STRIDE, ...), loaded before any store.
+    float seed[M];
+    for (int k = 0, p = LANE; k < M; ++k, p += STRIDE) seed[k] = p < count ? -r[slots[p]] : 0.0f;
+    if (carried != 0) {
+        const int first = preelim.span.data[pe][0], end = preelim.span.data[pe][1], S = packed_Z.shape[2];
+        const float* const z = packed_Z.data + (size_t)line * (packed_Z.strides[0] / (int)sizeof(*packed_Z.data));
+        const int* const dofs = world_dof_indices.data
+            + (size_t)world * (world_dof_indices.strides[0] / (int)sizeof(*world_dof_indices.data));
+        int dof[AJ];
+        float u[AJ];
+        for (int h = 0, e = first + LANE; h < AJ; ++h, e += STRIDE) {
+            dof[h] = e < end ? dofs[e] : -1;
+            u[h] = dof[h] >= 0 ? du.data[dof[h]] : 0.0f;
+        }
+        float q[M];
+        for (int p = 0; p < M; ++p) {
+            q[p] = 0.0f;
+            if (p >= count) continue;
+            const float* const zp = z + (size_t)slots[p] * S;
+            for (int h = 0, e = first + LANE; h < AJ; ++h, e += STRIDE)
+                if (dof[h] >= 0) q[p] += zp[e] * u[h];
+        }
+        for (int p = 0; p < M; ++p) SUM(q[p]);
+        for (int h = 0, e = first + LANE; h < AJ; ++h, e += STRIDE) {
+            if (dof[h] < 0) continue;
+            float v = u[h];
+            for (int p = 0; p < count; ++p) v -= z[(size_t)slots[p] * S + e] * q[p];
+            du.data[dof[h]] = v;
+        }
+    }
+    for (int k = 0, p = LANE; k < M && p < count; ++k, p += STRIDE) impulses[slots[p]] = seed[k];"""
+
+
+@cache
+def seed_blocks_kernel(capacity: int, entries: int) -> wp.Kernel:
+    """The closure's seed of blocks of at most ``capacity`` kept rows over spans of at most ``entries`` coordinates,
+    after the warm start's gather (``blocks`` blocks, a group of ``lanes`` lanes a block: where carried,
+    :func:`closure_lanes` of ``entries``, a lane a coordinate of the carried close; otherwise one): the kept rows'
+    impulses ``-r_Q``, their residual at zero change. Where the warm start ``carried`` its seed, the block first closes
+    the walk's ``du``, ``du <- du - Q^T Q du``: the corrected rows' ``sum_i Pi Z_i lambda_i``. A block's rows reach only
+    its own trees (its span), so the blocks' groups write apart."""
+    from ..kernel_template import KernelTemplate, items  # noqa: PLC0415
+
+    capacity, entries = max(int(capacity), 1), max(int(entries), 1)
+    source = substitute(_SEED_BLOCKS, capacity=capacity, entries=entries, least=closure_lanes(entries))
+    return KernelTemplate(
+        f"seed_blocks_{capacity}_{entries}",
+        (
+            ("blocks", int),
+            ("lanes", int),
+            ("dense_first", wp.array[int]),
+            ("preelim", Preelim),
+            ("world_rhs", wp.array2d[float]),
+            ("carried", int),
+            ("world_dof_indices", wp.array2d[int]),
+            ("packed_Z", wp.array3d[float]),
+            ("du", wp.array[float]),
+            ("world_impulses", wp.array2d[float]),
+        ),
+        source,
+        items("tid", flat=True),
+        preludes=(lane_group("lanes"),),
+        dual=True,
+        native_name="seed_blocks_native",
+    ).kernel()
