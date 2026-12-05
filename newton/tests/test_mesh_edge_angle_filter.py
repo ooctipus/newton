@@ -13,7 +13,6 @@ edges and non-manifold edges are always kept. The filter is applied from
 import itertools
 import math
 import unittest
-from collections import Counter
 from unittest import mock
 
 import numpy as np
@@ -214,7 +213,7 @@ class TestMeshEdgeAngleFilter(unittest.TestCase):
 
 class TestModelBuilderEdgeAngleThreshold(unittest.TestCase):
     def test_finalize_packs_collision_edge_geometry(self):
-        """Pack unscaled geometry once per mesh and unique corner ownership for collision edges."""
+        """Pack unscaled geometry once per mesh for collision edges (each half vector padded with zero)."""
         mesh = _near_antiparallel_pair_mesh()
         builder = newton.ModelBuilder()
         scales = np.asarray(((1.0, 1.0, 1.0), (2.0, 3.0, 4.0)), dtype=np.float32)
@@ -240,17 +239,7 @@ class TestModelBuilderEdgeAngleThreshold(unittest.TestCase):
         np.testing.assert_allclose(packed_centers[:, 3], expected_radii)
         np.testing.assert_array_equal(packed_halves[:, :3], expected_halves)
 
-        ownership = packed_halves[:, 3].astype(np.int32)
-        self.assertTrue(np.all((ownership >= 4) & (ownership <= 7)))
-        canonical_edges = mesh._canonical_vertex_ids()[edges]
-        owned_counts = Counter()
-        for edge, code in zip(canonical_edges, ownership, strict=True):
-            if code & 1:
-                owned_counts[int(edge[0])] += 1
-            if code & 2:
-                owned_counts[int(edge[1])] += 1
-        for vertex_idx in np.unique(canonical_edges):
-            self.assertEqual(owned_counts[int(vertex_idx)], 1)
+        np.testing.assert_array_equal(packed_halves[:, 3], 0.0)
 
     def test_finalize_uses_full_edges_without_build_sdf(self):
         """Pack every mesh edge when no SDF edge subset was built."""

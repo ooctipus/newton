@@ -44,7 +44,7 @@ def _make_nonconvex_edge_kernel(paired):
     def kernel(
         scales: wp.array[float],
         distances: wp.array[float],
-        endpoints: wp.array[int],
+        points: wp.array[wp.vec3],
         boundary: wp.array[wp.uint8],
         elevation: wp.array[float],
     ):
@@ -56,7 +56,7 @@ def _make_nonconvex_edge_kernel(paired):
             a, b = b, a
         sdf = TextureSDFData()
         sdf.voxel_radius = scale
-        distance, _point, endpoint = search(
+        distance, point = search(
             sdf,
             wp.uint64(0),
             a,
@@ -72,7 +72,7 @@ def _make_nonconvex_edge_kernel(paired):
             0.0,
         )
         distances[i] = distance
-        endpoints[i] = endpoint
+        points[i] = point
 
     return kernel
 
@@ -125,6 +125,46 @@ def test_mesh_mesh_contained_bvh_contacts(test, device):
                     state.body_q.assign([exterior])
                     pipeline.collide(state, contacts)
                     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+
+def test_mesh_sdf_edges_keep_a_shared_corner(test, device, sphere_sdf):
+    """Keep a corner that one of its edges finds as its SDF minimum, whichever edge comes first at the corner.
+
+    Corner ``V`` of a triangle sits inside a sphere: the edge from ``V`` toward the sphere's center finds its minimum
+    inside the edge, the edge leading away finds ``V``. A rule that kept a corner only from the first edge at it lost
+    ``V`` whenever that first edge was the one through the center; every edge keeps its own minimum."""
+    with wp.ScopedDevice(device):
+        sphere = newton.Mesh.create_sphere(0.5)
+        if sphere_sdf:
+            sphere.build_sdf(max_resolution=64, device=device)
+        indices = np.array([0, 1, 2], dtype=np.int32)
+        topology = newton.Mesh(np.eye(3, dtype=np.float32), indices, compute_inertia=False)
+        edges = np.asarray(topology.edges)
+        # The first edge at the corner (vertex 0) leads through the center, the other one away.
+        first = next(edge for edge in edges if 0 in edge)
+        toward = int(first[1] if first[0] == 0 else first[0])
+        away = 3 - toward
+        vertices = np.zeros((3, 3), dtype=np.float32)
+        corner = np.array([0.3, 0.0, 0.0], dtype=np.float32)
+        vertices[0], vertices[toward], vertices[away] = corner, (-0.6, 0.05, 0.0), (1.0, 0.6, 0.0)
+        triangle = newton.Mesh(vertices, indices, compute_inertia=False)
+        np.testing.assert_array_equal(np.asarray(triangle.edges), edges)
+        builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0, margin=0.0, gap=0.0)
+        builder.add_shape_mesh(-1, mesh=sphere, cfg=cfg)
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_shape_mesh(body, mesh=triangle, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=False)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        points = np.concatenate(
+            (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
+        )
+        test.assertLess(float(np.min(np.linalg.norm(points - corner, axis=1))), 1.0e-4, "the corner keeps its contact")
 
 
 @wp.kernel(enable_backward=False)
@@ -388,21 +428,22 @@ class TestSDFContact(unittest.TestCase):
                 with self.subTest(device=device, kernel=kernel.key):
                     scales = wp.array([0.001, 1.0, 1000.0], dtype=float, device=device)
                     distances = wp.empty(6, dtype=float, device=device)
-                    endpoints = wp.empty(6, dtype=int, device=device)
+                    points = wp.empty(6, dtype=wp.vec3, device=device)
                     wp.launch(
                         kernel,
                         dim=6,
                         inputs=[
                             scales,
                             distances,
-                            endpoints,
+                            points,
                             wp.empty(0, dtype=wp.uint8, device=device),
                             wp.empty(0, dtype=float, device=device),
                         ],
                         device=device,
                     )
                     np.testing.assert_allclose(distances.numpy(), np.repeat(-0.2 * scales.numpy(), 2), rtol=1e-6)
-                    np.testing.assert_array_equal(endpoints.numpy(), [1, 2, 1, 2, 1, 2])
+                    # The deeper well's center is the edge's first endpoint, then (reversed) its second.
+                    np.testing.assert_allclose(points.numpy(), 0.0, atol=1.0e-6)
 
     def test_edge_clusters_partition_edges(self) -> None:
         """Clusters hold every edge once, all full but the last, inside their rounded-up spread."""
@@ -592,6 +633,22 @@ add_function_test(
     devices=get_cuda_test_devices(),
     box_sdf=True,
     probe_sdf=True,
+)
+
+
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_edges_keep_a_shared_corner_bvh",
+    test_mesh_sdf_edges_keep_a_shared_corner,
+    devices=get_test_devices(),
+    sphere_sdf=False,
+)
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_edges_keep_a_shared_corner_texture",
+    test_mesh_sdf_edges_keep_a_shared_corner,
+    devices=get_cuda_test_devices(),
+    sphere_sdf=True,
 )
 
 

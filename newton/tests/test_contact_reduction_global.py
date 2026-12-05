@@ -2048,7 +2048,10 @@ def test_shared_rigid_motion_keeps_the_rest_contacts(test, device):
 
     Two mesh boxes share one twist: they pivot together about the edge where the upper one dips 0.5 mm into the lower,
     so its far edge, lifted about 3 mm, descends at 4 m/s. That edge is admitted by its reach (either box may be stopped
-    mid-window), but its gap does not close: it must not outrank or add to the touching edge's slots.
+    mid-window), but its gap does not close: it must not outrank the touching edge's contacts or add any of its own.
+    The touching edge lies flat along its length, so where several of its points tie, either pass may keep one more
+    of them beside the corners: the moving pass keeps every contact of the rest pass, and adds none away from the
+    touching edge.
     """
 
     def contact_points(moving):
@@ -2078,7 +2081,9 @@ def test_shared_rigid_motion_keeps_the_rest_contacts(test, device):
 
     rest = contact_points(False)
     test.assertGreaterEqual(len(rest), 3, "the touching edge keeps no footprint; the probe is vacuous")
-    test.assertEqual(contact_points(True), rest)
+    moving = contact_points(True)
+    test.assertLessEqual(set(rest), set(moving), "the far edge outranked a contact of the touching edge")
+    test.assertEqual([p for p in moving if p[0] > -990], [p for p in rest if p[0] > -990], "the far edge added contacts")
 
 
 # =============================================================================

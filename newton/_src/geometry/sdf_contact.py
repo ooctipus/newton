@@ -87,19 +87,6 @@ STACK_CAPACITY = 2 * MESH_SDF_BLOCK_DIM
 EDGE_CLUSTER_SIZE = 16
 
 
-def mesh_edge_endpoint_ownership(canonical_ids: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """Whether each edge endpoint (``(count, 2)`` bool) is the first occurrence of its welded vertex
-    (``canonical_ids``, one per mesh vertex) among the edges' endpoints in order."""
-    count = len(edges)
-    if count == 0:
-        return np.zeros((0, 2), dtype=bool)
-    canonical_edges = canonical_ids[edges].reshape(-1)
-    endpoint_indices = np.arange(2 * count, dtype=np.int64)
-    first_endpoint = np.full(int(canonical_edges.max()) + 1, 2 * count, dtype=np.int64)
-    np.minimum.at(first_endpoint, canonical_edges, endpoint_indices)
-    return (first_endpoint[canonical_edges] == endpoint_indices).reshape(-1, 2)
-
-
 def build_mesh_edge_clusters(
     centers: np.ndarray, radii: np.ndarray, size: int = EDGE_CLUSTER_SIZE
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -815,20 +802,15 @@ def get_mesh_edge_precomputed(
     mesh_scale: wp.vec3,
     X_mesh_ws: wp.transform,
     edge_idx: int,
-) -> tuple[wp.vec3, wp.vec3, int]:
-    """Extract an edge and endpoint ownership from precomputed unscaled data.
-
-    A zero ownership code preserves legacy packed arrays by allowing both
-    endpoints. Builder-generated codes use bits zero and one for the first and
-    second endpoint, respectively, plus bit two to mark the encoding explicit.
-    """
+) -> tuple[wp.vec3, wp.vec3]:
+    """Extract an edge from precomputed unscaled data (its center and half vector)."""
     packed_center = mesh_edge_centers[edge_range[0] + edge_idx]
     center_local = wp.cw_mul(wp.vec3(packed_center[0], packed_center[1], packed_center[2]), mesh_scale)
     center = wp.transform_point(X_mesh_ws, center_local)
     packed_half = mesh_edge_halves[edge_range[0] + edge_idx]
     half_local = wp.cw_mul(wp.vec3(packed_half[0], packed_half[1], packed_half[2]), mesh_scale)
     half = wp.transform_vector(X_mesh_ws, half_local)
-    return center - half, center + half, int(packed_half[3])
+    return center - half, center + half
 
 
 def _create_mesh_edge_accessor_func(use_precomputed_edge_data: bool):
@@ -844,13 +826,12 @@ def _create_mesh_edge_accessor_func(use_precomputed_edge_data: bool):
         mesh_scale: wp.vec3,
         X_mesh_ws: wp.transform,
         edge_idx: int,
-    ) -> tuple[wp.vec3, wp.vec3, int]:
+    ) -> tuple[wp.vec3, wp.vec3]:
         if wp.static(use_precomputed_edge_data):
             return get_mesh_edge_precomputed(
                 mesh_edge_centers, mesh_edge_halves, edge_range, mesh_scale, X_mesh_ws, edge_idx
             )
-        v0, v1 = get_edge_from_mesh(mesh_id, mesh_edge_indices, edge_range, mesh_scale, X_mesh_ws, edge_idx)
-        return v0, v1, 0
+        return get_edge_from_mesh(mesh_id, mesh_edge_indices, edge_range, mesh_scale, X_mesh_ws, edge_idx)
 
     return get_edge_from_mesh_func
 
@@ -1079,7 +1060,7 @@ def _create_sdf_contact_funcs(
         hfd_sdf: HeightfieldData,
         elevation_data: wp.array[wp.float32],
         precision_target: float,
-    ) -> tuple[float, wp.vec3, int]:
+    ) -> tuple[float, wp.vec3]:
         """Find the deepest point on an edge relative to an SDF volume.
 
         Minimizes the SDF value along the edge parameterized as
@@ -1099,13 +1080,12 @@ def _create_sdf_contact_funcs(
 
         After the interior search, evaluates both endpoints. Nonconvex SDFs
         can have multiple wells along an edge, so a local Brent bracket
-        cannot exclude either endpoint from containing a deeper minimum.
-
-        The endpoint result is zero for an interior winner, one for ``v0``,
-        and two for ``v1`` so duplicate corner contacts can honor edge ownership.
+        cannot exclude either endpoint from containing a deeper minimum. Every
+        edge keeps the minimum it finds, at an endpoint too: edges that meet at
+        a corner each give it, and the contact export drops the copies.
 
         Returns:
-            Tuple of (distance, contact_point, endpoint).
+            Tuple of (distance, contact_point).
         """
         golden = 0.3819660112501051  # (3 - sqrt(5)) / 2
         edge_dir = v1 - v0
@@ -1260,7 +1240,6 @@ def _create_sdf_contact_funcs(
 
         # Brent's bracket only describes the local interior search. Always
         # retain endpoint coverage, including for nonconvex distance fields.
-        best_endpoint = int(0)
         best_t = x
         best_f = fx
         endpoint_values = wp.vec2(0.0)
@@ -1298,15 +1277,13 @@ def _create_sdf_contact_funcs(
         if endpoint_values[0] < best_f:
             best_t = 0.0
             best_f = endpoint_values[0]
-            best_endpoint = 1
         if endpoint_values[1] < best_f:
             best_t = 1.0
             best_f = endpoint_values[1]
-            best_endpoint = 2
 
         p = v0 + edge_dir * best_t
 
-        return best_f, p, best_endpoint
+        return best_f, p
 
     return do_edge_sdf_collision_func
 
@@ -1888,7 +1865,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                             has_edge = edge_slot >= 0
 
                             if has_edge:
-                                corner_ownership = int(0)
                                 if wp.static(enable_heightfields):
                                     if tri_type == GeoType.HFIELD:
                                         v0s, v1s = get_edge_from_heightfield(
@@ -1898,7 +1874,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                             my_edge_idx,
                                         )
                                     else:
-                                        v0s, v1s, corner_ownership = get_mesh_edge_specialized(
+                                        v0s, v1s = get_mesh_edge_specialized(
                                             mesh_id_tri,
                                             mesh_edge_indices,
                                             mesh_edge_centers,
@@ -1909,7 +1885,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                             my_edge_idx,
                                         )
                                 else:
-                                    v0s, v1s, corner_ownership = get_mesh_edge_specialized(
+                                    v0s, v1s = get_mesh_edge_specialized(
                                         mesh_id_tri,
                                         mesh_edge_indices,
                                         mesh_edge_centers,
@@ -1922,7 +1898,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 v0 = wp.cw_mul(v0s, inv_sdf_scale)
                                 v1 = wp.cw_mul(v1s, inv_sdf_scale)
 
-                                dist_unscaled, point_unscaled, best_endpoint = do_edge_sdf_collision(
+                                dist_unscaled, point_unscaled = do_edge_sdf_collision(
                                     texture_sdf,
                                     mesh_id_sdf,
                                     v0,
@@ -1957,12 +1933,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     min_sdf_scale,
                                     use_texture_sdf_for_search,
                                 )
-                                owns_endpoint = (
-                                    best_endpoint == 0
-                                    or corner_ownership == 0
-                                    or (corner_ownership & best_endpoint) != 0
-                                )
-                                if dist_approx < contact_threshold and inner_cull_consistent and owns_endpoint:
+                                if dist_approx < contact_threshold and inner_cull_consistent:
                                     if wp.static(enable_heightfields):
                                         if sdf_is_hfield:
                                             dist_unscaled, direction_unscaled = sample_sdf_grad_heightfield(
@@ -2435,7 +2406,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                             has_edge = edge_slot >= 0
 
                             if has_edge:
-                                corner_ownership = int(0)
                                 if wp.static(enable_heightfields):
                                     if tri_type == GeoType.HFIELD:
                                         v0s, v1s = get_edge_from_heightfield(
@@ -2445,7 +2415,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                             my_edge_idx,
                                         )
                                     else:
-                                        v0s, v1s, corner_ownership = get_mesh_edge_specialized(
+                                        v0s, v1s = get_mesh_edge_specialized(
                                             mesh_id_tri,
                                             mesh_edge_indices,
                                             mesh_edge_centers,
@@ -2456,7 +2426,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                             my_edge_idx,
                                         )
                                 else:
-                                    v0s, v1s, corner_ownership = get_mesh_edge_specialized(
+                                    v0s, v1s = get_mesh_edge_specialized(
                                         mesh_id_tri,
                                         mesh_edge_indices,
                                         mesh_edge_centers,
@@ -2469,7 +2439,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 v0 = wp.cw_mul(v0s, inv_sdf_scale)
                                 v1 = wp.cw_mul(v1s, inv_sdf_scale)
 
-                                dist_unscaled, point_unscaled, best_endpoint = do_edge_sdf_collision(
+                                dist_unscaled, point_unscaled = do_edge_sdf_collision(
                                     texture_sdf,
                                     mesh_id_sdf,
                                     v0,
@@ -2504,12 +2474,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     min_sdf_scale,
                                     use_texture_sdf_for_search,
                                 )
-                                owns_endpoint = (
-                                    best_endpoint == 0
-                                    or corner_ownership == 0
-                                    or (corner_ownership & best_endpoint) != 0
-                                )
-                                if dist_approx < contact_threshold and inner_cull_consistent and owns_endpoint:
+                                if dist_approx < contact_threshold and inner_cull_consistent:
                                     if wp.static(enable_heightfields):
                                         if sdf_is_hfield:
                                             dist_unscaled, direction_unscaled = sample_sdf_grad_heightfield(
@@ -2862,7 +2827,7 @@ def create_mesh_sdf_staged_kernels(
         if valid:
             ctx = contexts[candidate.context_id]
             texture_sdf = texture_sdf_table[ctx.sdf_index]
-            v0s, v1s, corner_ownership = get_mesh_edge(
+            v0s, v1s = get_mesh_edge(
                 wp.uint64(0),
                 mesh_edge_indices,
                 mesh_edge_centers,
@@ -2875,7 +2840,7 @@ def create_mesh_sdf_staged_kernels(
             v0 = wp.cw_mul(v0s, ctx.inv_sdf_scale)
             v1 = wp.cw_mul(v1s, ctx.inv_sdf_scale)
             cached_sdf_val = candidate.midpoint_sdf
-            dist_unscaled, point_unscaled, best_endpoint = do_edge_sdf_collision(
+            dist_unscaled, point_unscaled = do_edge_sdf_collision(
                 texture_sdf,
                 wp.uint64(0),
                 v0,
@@ -2903,8 +2868,7 @@ def create_mesh_sdf_staged_kernels(
                 ctx.min_sdf_scale,
                 True,
             )
-            owns_endpoint = best_endpoint == 0 or corner_ownership == 0 or (corner_ownership & best_endpoint) != 0
-            if dist_approx < ctx.contact_threshold and inner_cull_consistent and owns_endpoint:
+            if dist_approx < ctx.contact_threshold and inner_cull_consistent:
                 is_hit = True
                 hit.context_id = candidate.context_id
                 hit.edge_idx = candidate.edge_idx
