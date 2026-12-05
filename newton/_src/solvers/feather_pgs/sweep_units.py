@@ -720,30 +720,46 @@ def capable_worlds(free_bodies, mf_rows: int, rule: ColoredRule = COLORED_RULE):
 _LATEST = """    // The latest earlier item on each side of each of the items ``lo`` to ``hi`` (in order), the block's $threads threads a
     // batch at a time: among the batch's (their sides, ``sides_of(item)``, -1 for none, in shared memory), else among the
     // block's earlier batches' (``row``, by side: its latest item plus one, zero before; the batch's left after it), else
-    // ``none``. ``found(item, sides, prev_a, prev_b)`` takes each item (-1 for a side it does not hold); a walk over the
-    // items follows each one's predecessors (the unit runs' levels, the dense runs' chains).
+    // ``none``. A batch's items find their mates on a side through the side's chain: each side an item holds joins its
+    // slot's chain (a hash of the side over the $threads slots of ``batch_heads``, a link of ``batch_links`` an item's
+    // side), and the item takes the latest earlier mate on the side along that chain, so it reads its slot's occupants,
+    // not the batch (where the sides differ, the warehouses' robots, a scan of the batch read every earlier place and
+    // found none: two thirds of the dense runs' build). The answer is the definition's, whatever order the chains take.
+    // ``found(item, sides, prev_a, prev_b)`` takes each item (-1 for a side it does not hold); a walk over the items
+    // follows each one's predecessors (the unit runs' levels, the dense runs' chains).
     const auto LATEST = [&](const int lo, const int hi, const auto& sides_of, int* const row, const int none,
                             const auto& found) {
+        const auto SLOT = [](const int side) -> int {
+            return (int)(((unsigned long long)((unsigned)side * 2654435769u) * $threads) >> 32);
+        };
+        batch_heads[tid] = -1;
+        __syncthreads();
         for (int base = lo; base < hi; base += $threads) {
             const int item = base + tid;
             const int2 two = item < hi ? sides_of(item) : make_int2(-1, -1);
             batch_sides[tid] = two;
+            if (two.x >= 0) batch_links[2 * tid] = atomicExch(&batch_heads[SLOT(two.x)], 2 * tid);
+            if (two.y >= 0) batch_links[2 * tid + 1] = atomicExch(&batch_heads[SLOT(two.y)], 2 * tid + 1);
             __syncthreads();
             if (item < hi) {
-                int prev_a = -1, prev_b = -1;
-                bool want_a = two.x >= 0, want_b = two.y >= 0;
-                for (int j = tid - 1; j >= 0 && (want_a || want_b); --j) {
-                    const int2 other = batch_sides[j];
-                    if (want_a && (other.x == two.x || other.y == two.x)) { prev_a = base + j; want_a = false; }
-                    if (want_b && (other.x == two.y || other.y == two.y)) { prev_b = base + j; want_b = false; }
-                }
-                if (want_a) { const int held = row[two.x]; prev_a = held > 0 ? held - 1 : none; }
-                if (want_b) { const int held = row[two.y]; prev_b = held > 0 ? held - 1 : none; }
-                found(item, two, prev_a, prev_b);
+                const auto PREV = [&](const int side) -> int {
+                    if (side < 0) return -1;
+                    int mate = -1;
+                    for (int at = batch_heads[SLOT(side)]; at >= 0; at = batch_links[at]) {
+                        const int j = at >> 1;
+                        const int2 other = batch_sides[j];
+                        if (j < tid && j > mate && (other.x == side || other.y == side)) mate = j;
+                    }
+                    if (mate >= 0) return base + mate;
+                    const int held = row[side];
+                    return held > 0 ? held - 1 : none;
+                };
+                found(item, two, PREV(two.x), PREV(two.y));
             }
             __syncthreads();
             if (two.x >= 0) atomicMax(&row[two.x], item + 1);
             if (two.y >= 0) atomicMax(&row[two.y], item + 1);
+            batch_heads[tid] = -1;
             __syncthreads();
         }
     };"""
@@ -757,8 +773,14 @@ def latest(threads: int) -> tuple[str, tuple[Buffer, ...]]:
     whose contacts are regions, which builds its own).
 
     Returns its declaration, after the block's shared arrays (``tid``: the thread's index in its block), and those
-    arrays: a batch's sides, an ``int2`` a thread."""
-    return substitute(_LATEST, threads=int(threads)), (Buffer("batch_sides", "int2", int(threads)),)
+    arrays: a batch's sides, an ``int2`` a thread, its sides' chains' heads, a slot a thread, and their links, two a
+    thread."""
+    threads = int(threads)
+    return substitute(_LATEST, threads=threads), (
+        Buffer("batch_sides", "int2", threads),
+        Buffer("batch_heads", "int", threads),
+        Buffer("batch_links", "int", 2 * threads),
+    )
 
 
 _BUILD_SOURCE = r"""

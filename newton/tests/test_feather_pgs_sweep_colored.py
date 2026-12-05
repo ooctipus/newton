@@ -31,8 +31,9 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.core.memory import Place
-from newton._src.solvers.feather_pgs import sweep_plan, sweep_routes, sweep_units
+from newton._src.core.memory import Place, Staging
+from newton._src.solvers.feather_pgs import kernel_template, sweep_plan, sweep_routes, sweep_units
+from newton._src.solvers.feather_pgs.device_preludes import SHARED_STORAGE, cuda_native, lane_group
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION
 from newton._src.solvers.feather_pgs.row_metadata import HEADER_WORDS, RECORD_WORDS, record_layout, record_views
 from newton._src.solvers.feather_pgs.row_records import line_size
@@ -279,6 +280,86 @@ class TestStageSlots(unittest.TestCase):
                     )
                     for world, p, row, _ in staged:
                         self.assertEqual(data[world, layout.weight, p], weights[world, row])
+
+
+@functools.cache
+def _latest_kernel(arch: int, threads: int = sweep_units.GROUP_WARPS * 32):
+    """One block running the predecessor step (:func:`.sweep_units.latest`) over ``count`` items' sides, each item's
+    latest earlier items on its two sides in ``prevs`` (-1 for none), from a zeroed table by side ``row``."""
+    text, buffers = sweep_units.latest(threads)
+    staging = Staging(buffers, threads=threads)
+    body = f"""{staging.declarations()}
+    const int tid = (int)threadIdx.x;
+{text}
+    LATEST(0, count, [&](const int k) {{ const wp::vec2i two = sides.data[k]; return make_int2(two[0], two[1]); }},
+           row.data, -1, [&](const int k, const int2, const int prev_a, const int prev_b) {{
+               prevs.data[k] = wp::vec2i(prev_a, prev_b);
+           }});
+#endif
+"""
+    return kernel_template.KernelTemplate(
+        f"latest_step_{arch}_{threads}",
+        (("sides", wp.array[wp.vec2i]), ("count", int), ("row", wp.array[int]), ("prevs", wp.array[wp.vec2i])),
+        cuda_native(body, preludes=(lane_group(threads), SHARED_STORAGE)),
+        kernel_template.items("block"),
+        composed=True,
+        stage=staging.dynamic_bytes(arch),
+    ).kernel()
+
+
+def latest_prevs(sides: np.ndarray, device) -> np.ndarray:
+    """Each item's latest earlier items on its two sides (``sides``: an int pair an item, -1 for none) by the device's
+    predecessor step (:func:`.sweep_units.latest`), one block over every item."""
+    device = wp.get_device(device)
+    threads = sweep_units.GROUP_WARPS * 32
+    sides = np.ascontiguousarray(sides, dtype=np.int32).reshape(-1, 2)
+    row = wp.zeros(int(sides.max(initial=0)) + 1, dtype=int, device=device)
+    prevs = wp.full(len(sides), wp.vec2i(-7, -7), dtype=wp.vec2i, device=device)
+    wp.launch_tiled(
+        _latest_kernel(device.arch, threads),
+        dim=[1],
+        inputs=[wp.array(sides, dtype=wp.vec2i, device=device), len(sides), row, prevs],
+        block_dim=threads,
+        device=device,
+    )
+    return prevs.numpy()
+
+
+def host_latest(sides: np.ndarray) -> np.ndarray:
+    """The definition: each item's latest earlier item holding each of its sides (-1 for none, or for no side)."""
+    latest, prevs = {}, []
+    for a, b in np.asarray(sides).reshape(-1, 2).tolist():
+        prevs.append([latest.get(a, -1) if a >= 0 else -1, latest.get(b, -1) if b >= 0 else -1])
+        for side in (a, b):
+            if side >= 0:
+                latest[side] = len(prevs) - 1
+    return np.asarray(prevs, dtype=np.int32).reshape(-1, 2)
+
+
+class TestLatest(unittest.TestCase):
+    def test_each_item_finds_its_sides_latest_earlier_item(self):
+        # The predecessor step against its definition, on the sides of the scenes' shapes: distinct sides (a robot's
+        # runs one after another, a few sharing a pallet: the warehouses), one crowded side (every item on a tray: the
+        # coins), a few sides only (every slot's chain long), and items without a side or with one.
+        if not wp.get_cuda_devices():
+            self.skipTest("the predecessor step is CUDA's")
+        rng = np.random.default_rng(7)
+        trees = np.repeat(np.arange(1037), rng.integers(3, 9, 1037))[:6000] * 6
+        pallets = np.where(rng.random(trees.size) < 0.2, 6 * (2000 + rng.integers(0, 64, trees.size)), -1)
+        bodies = 6 * rng.integers(1, 2000, 3000)
+        cases = {
+            "distinct": np.stack([trees, pallets], axis=1),
+            "crowded": np.stack([np.zeros_like(bodies), bodies], axis=1),
+            "few": rng.integers(0, 16, (2000, 2)),
+            "sparse": np.where(rng.random((2000, 2)) < 0.4, -1, rng.integers(0, 300, (2000, 2))),
+            "short": np.array([[5, -1], [5, 3], [-1, -1], [3, 5]]),
+        }
+        for name, case in cases.items():
+            sides = case.astype(np.int32)
+            sides[:, 1] = np.where(sides[:, 1] == sides[:, 0], -1, sides[:, 1])
+            for device in wp.get_cuda_devices():
+                with self.subTest(device=str(device), case=name):
+                    np.testing.assert_array_equal(latest_prevs(sides, device), host_latest(sides))
 
 
 class TestColoredSweep(unittest.TestCase):
