@@ -135,9 +135,9 @@ def _allocate_overflowing_contacts(device, contact_count, row_capacity):
     )
 
 
-def _step_tripods(device, *, steps=4, sorted_contacts=False, substeps=1, **options):
-    """Step the tripod worlds, the collision pipeline matching its contacts (``sorted_contacts``) or not: either
-    leaves them in its one order. Each collision pass serves ``substeps`` solver steps, whose later builds keep its
+def _step_tripods(device, *, steps=4, broad_phase="nxn", substeps=1, **options):
+    """Step the tripod worlds, the collision pipeline's pairs found by ``broad_phase``: either leaves its contacts in
+    its one order. Each collision pass serves ``substeps`` solver steps, whose later builds keep its
     contact frame.
 
     ``options`` override the route's solver options. Returns, per solver step, the live contacts' world,
@@ -150,9 +150,8 @@ def _step_tripods(device, *, steps=4, sorted_contacts=False, substeps=1, **optio
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
     pipeline = newton.CollisionPipeline(
         model,
-        broad_phase="nxn",
+        broad_phase=broad_phase,
         reduce_contacts=False,
-        contact_matching="latest" if sorted_contacts else "disabled",
         growable_contacts=True,
     )
     contacts = pipeline.contacts()
@@ -227,12 +226,12 @@ class TestFeatherPGSContactRowOrder(unittest.TestCase):
     """Contact rows follow the frame's order, whatever order the collision wrote the contacts in."""
 
     def _check_collision_order_changes_nothing(self, device):
-        """Step the tripods with contacts sorted by key and in the writers' order; require the same rows and states.
+        """Step the tripods with the pairs found by two broad phases; require the same rows and states.
 
-        The two pipelines write the same contacts in different orders. Both runs must place every world's dense and
+        The two pipelines find the same contacts in different orders. Both runs must place every world's dense and
         matrix-free contact rows in the frame's order and step bitwise alike.
         """
-        sorted_runs = _step_tripods(device, sorted_contacts=True)
+        sorted_runs = _step_tripods(device, broad_phase="sap")
         written_runs = _step_tripods(device)
         for step, (expected, actual) in enumerate(zip(sorted_runs, written_runs, strict=True)):
             for name in ("world", "path", "slot"):
@@ -445,7 +444,7 @@ class _TripodPass:
             **{**_ROUTE_OPTIONS, "joint_limit_activation_gap": 0.02},
         )
         self.pipeline = newton.CollisionPipeline(
-            self.model, broad_phase="nxn", reduce_contacts=False, contact_matching="latest", growable_contacts=True
+            self.model, broad_phase="nxn", reduce_contacts=False, growable_contacts=True
         )
         self.contacts = self.pipeline.contacts()
         self.states = [self.model.state(), self.model.state()]

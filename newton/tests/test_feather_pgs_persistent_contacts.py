@@ -29,7 +29,7 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(hysteresis=0.001),
             growable_contacts=True,
         )
-        solver = SolverFeatherPGS(model, pgs_warmstart=True)
+        solver = SolverFeatherPGS(model)
         state, output = model.state(), model.state()
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
@@ -74,7 +74,7 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
         model.shape_material_mu.fill_(1.0)
-        solver = SolverFeatherPGS(model, pgs_warmstart=True, pgs_iterations=0)
+        solver = SolverFeatherPGS(model, pgs_iterations=0)
         pipeline = newton.CollisionPipeline(model, contact_matching="latest", growable_contacts=True)
         contacts = pipeline.contacts()
         state_in, state_out = model.state(), model.state()
@@ -107,15 +107,15 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         return solver.placement.impulses.numpy()[0, slot : slot + 3]
 
     def test_carried_contact_seeds_only_its_normal(self):
-        """A matched contact starts from its carried normal impulse, across a basis seam and a 30-degree turn of its
-        normal; its friction pair starts cold (the carry holds none): the anchor's displacement is the friction's
+        """A matched contact starts from its row law's share of its carried normal impulse (a hard row's 1 / (1 + beta)),
+        across a basis seam and a 30-degree turn of its normal; its friction pair starts cold (the carry holds none): the anchor's displacement is the friction's
         history."""
         devices = ["cpu", wp.get_cuda_device()] if wp.is_cuda_available() else ["cpu"]
         for device in devices:
             for rotated in (False, True):
                 with self.subTest(device=str(device), rotated=rotated):
                     impulses = self._carry_contact(rotated=rotated, device=device)
-                    self.assertEqual(float(impulses[0]), 1.0)
+                    self.assertAlmostEqual(float(impulses[0]), 1.0 / 1.2, delta=1.0e-6)
                     np.testing.assert_array_equal(impulses[1:], np.zeros(2, dtype=np.float32))
 
     def test_matching_retains_world_distance_policy(self):
@@ -144,7 +144,7 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         builder.add_ground_plane()
         _cylinder_foot(builder, wp.vec3(0.0, 0.0, 0.015))
         model = builder.finalize(device="cpu")
-        solver = SolverFeatherPGS(model, pgs_warmstart=True, pgs_iterations=8)
+        solver = SolverFeatherPGS(model, pgs_iterations=8)
         pipeline = newton.CollisionPipeline(
             model,
             contact_matching="latest",

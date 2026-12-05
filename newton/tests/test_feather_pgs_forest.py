@@ -1546,13 +1546,15 @@ class TestEveryLiveArrayIsListed(unittest.TestCase):
             read.update(names[ptr] for ptr in seen if ptr in names)
             return real(kernel, dim, inputs=inputs or [], outputs=outputs or [], **kw)
 
-        for scene, options in (
-            (scenes.loaded_four_bar(), {"pgs_warmstart": True}),
-            (scenes.five_bar_leg(), {}),
-            (scenes.stewart_platform(), {"contact_torsion": True}),
+        # The loaded four-bar's contacts carry identity: it warm starts.
+        for scene, matching, options in (
+            (scenes.loaded_four_bar(), "latest", {}),
+            (scenes.five_bar_leg(), "disabled", {}),
+            (scenes.stewart_platform(), "disabled", {"contact_torsion": True}),
         ):
             with self.subTest(scene=scene.name), wp.ScopedDevice("cpu"):
                 model = scene.build(wp.get_device("cpu"))
+                pipeline = scenes.model_pipeline(model, matching, growable_contacts=True)
                 solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=2, dense_max_constraints=64, **options)
                 forest = solver.model
                 # Only the forest's own arrays: a shared array is the caller's, live by being the same one.
@@ -1561,9 +1563,6 @@ class TestEveryLiveArrayIsListed(unittest.TestCase):
                     for name, value in vars(forest).items()
                     if isinstance(value, wp.array) and value.ptr and getattr(model, name, None) is not value
                 }
-                pipeline = newton.CollisionPipeline(
-                    model, contact_matching=scene.contact_matching or "latest", growable_contacts=True
-                )
                 contacts = pipeline.contacts()
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)

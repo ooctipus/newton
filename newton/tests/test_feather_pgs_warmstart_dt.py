@@ -11,7 +11,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton.tests.feather_pgs_law_harness import free_rows
-from newton.tests.test_feather_pgs_warmstart import gather_rows
+from newton.tests.test_feather_pgs_warmstart import gather_rows, hard_share
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices
 
 
@@ -33,7 +33,7 @@ def _stack(device, restitution=0.0, drop=False):
         contact_matching="latest",
         growable_contacts=True,
     )
-    solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8, pgs_warmstart=True)
+    solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8)
     return model, pipeline, solver
 
 
@@ -66,11 +66,10 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
             current_types=current_types[0],
             current_slots=[2],
             match_indices=[0],
-            decay=0.75,
             dt_scale=4.0,
             device=device,
         )
-        np.testing.assert_allclose(carried[2], 3.0 * prev_impulses[0, 4], rtol=0.0, atol=1.0e-6)
+        np.testing.assert_allclose(carried[2], 4.0 * hard_share() * prev_impulses[0, 4], rtol=1.0e-6, atol=0.0)
         np.testing.assert_array_equal(carried[[0, 1, 3, 4, 5, 6, 7]], np.zeros(7, dtype=np.float32))
 
 
@@ -172,7 +171,7 @@ def test_warm_carry_no_kick_after_dt_change_on_impact(test: unittest.TestCase, d
                 growable_contacts=True,
             )
             contacts = pipeline.contacts()
-            solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8, pgs_warmstart=True)
+            solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8)
             s0, s1 = model.state(), model.state()
             control = model.control()
             newton.eval_fk(model, model.joint_q, model.joint_qd, s0)

@@ -751,7 +751,7 @@ class Placement:
             )
         ]
         # The warm start's carry by contact identity (:data:`.warm_start.ContactCarry`).
-        if self.options.pgs_warmstart:
+        if self.options.contact_identity:
             contact_fields += [ContactField(field.attr, field.dtype) for field in fields_of(ContactCarry)]
         self.contact_rows = self.contact_pool.rows(contact_fields, on_rows=self._on_contact_rows)
         # The friction patch state.
@@ -1227,17 +1227,21 @@ class Placement:
         """Take what ``other``, the placement of the step's last plan, keeps from one step to the next: its sticky
         status (the capacity flags, each world's overflow latch and largest reservation past a capacity) and the rows
         any world asked for, and every per-contact field (the warm start's carry, the row order's records and the patch
-        phi), which hold the same contacts at the same ready rows."""
+        phi), which hold the same contacts at the same ready rows; a field ``other`` does not hold (the warm start's
+        carry, where the contacts took identity) starts at zero, a cold start."""
         for name in ("constraint_capacity_status", "constraint_overflow", "row_demand", "row_high"):
             getattr(self, name).assign(getattr(other, name))
         self.row_drop_mirror[1:].assign(other.row_drop_mirror[1:])
         rows = getattr(self, "contact_rows", None)
         if rows is None:
             return
-        ready = self.contact_pool.ready
+        ready, held = self.contact_pool.ready, other.contact_rows.views
         for field in rows.fields:
             length = field.length(ready)
-            rows.views[field.name][:length].assign(other.contact_rows.views[field.name][:length])
+            if field.name in held:
+                rows.views[field.name][:length].assign(held[field.name][:length])
+            else:
+                rows.views[field.name][:length].zero_()
 
     def _asked(self, dense: int, free: int) -> str:
         """The rows asked for past each class's capacity, as the options that would hold them (a world's dense rows hold

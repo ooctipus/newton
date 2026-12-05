@@ -496,7 +496,6 @@ class TestSparseContactTriplets(unittest.TestCase):
                 solver = SolverFeatherPGS(
                     model,
                     pins=SolverFeatherPGS.Pins(**pins),
-                    pgs_warmstart=False,
                     dense_max_constraints=capacity,
                 )
                 if capacity == high and not plain:
@@ -804,7 +803,6 @@ class TestSparseContactTripletsPatch(unittest.TestCase):
                 solver = SolverFeatherPGS(
                     model,
                     pins=SolverFeatherPGS.Pins(**pins),
-                    pgs_warmstart=False,
                     dense_max_constraints=192,
                 )
                 self.assertEqual(solver.spec.classes.packed_size, 18)

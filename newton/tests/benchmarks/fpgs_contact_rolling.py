@@ -80,17 +80,18 @@ def run(worlds, objects, kind, warm, reduced, iterations):
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
     initial = wp.clone(state_in.body_q)
     metrics = wp.zeros(6, dtype=wp.float32, device=model.device)
-    solver = newton.solvers.SolverFeatherPGS(
-        model,
-        pgs_warmstart=warm,
-        pgs_iterations=iterations,
-        mf_max_constraints=max(128, objects * 128),
-    )
+    # The solver warm starts where the contacts carry identity (the model's pipeline matches them).
     pipeline = newton.CollisionPipeline(
         model,
         contact_matching="latest" if warm else "disabled",
         body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig() if reduced else None,
         growable_contacts=True,
+    )
+    model._collision_pipeline = pipeline
+    solver = newton.solvers.SolverFeatherPGS(
+        model,
+        pgs_iterations=iterations,
+        mf_max_constraints=max(128, objects * 128),
     )
     contacts, control = pipeline.contacts(), model.control()
 

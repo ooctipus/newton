@@ -65,6 +65,7 @@ from newton._src.solvers.feather_pgs.friction_patches import (
     patch_routes,
 )
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.feather_pgs_law_harness import row_lines
 from newton.tests.feather_pgs_patch_reference import SENTINEL, ReferencePatches, frame_order, pair_codes, store_frame
 from newton.tests.feather_pgs_patch_reference import link_patch_rows as reference_link_patch_rows
@@ -1103,12 +1104,12 @@ class TestPatchSolverRoutes(unittest.TestCase):
         for (device, mode, enabled), warmstart in itertools.product(configs, (False, True)):
             with self.subTest(device=device, warmstart=warmstart):
                 model = _arm_over_box(wp.get_device(device), worlds=2)
+                # Warm where the contacts carry identity.
+                pipeline = scenes.model_pipeline(model, "latest" if warmstart else "disabled", growable_contacts=True)
                 # The routes write their rows on the complete path: the box's speculative contacts separate at first.
                 solver = newton.solvers.SolverFeatherPGS(
                     model,
                     pgs_iterations=4,
-                    pgs_warmstart=warmstart,
-                    pgs_warmstart_decay=0.8,
                     pins=newton.solvers.SolverFeatherPGS.Pins(separated_worlds=False),
                     **mode,
                 )
@@ -1117,7 +1118,6 @@ class TestPatchSolverRoutes(unittest.TestCase):
                     (solver.placement.row_parent, solver.placement.row_mu, solver.placement.impulses),
                     (solver.placement.row_parent, solver.placement.row_mu, solver.placement.impulses),
                 )
-                pipeline = newton.CollisionPipeline(model, contact_matching="latest", growable_contacts=True)
                 contacts = pipeline.contacts()
                 state, out = model.state(), model.state()
                 newton.eval_fk(model, state.joint_q, state.joint_qd, state)

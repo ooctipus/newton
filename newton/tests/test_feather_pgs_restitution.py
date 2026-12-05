@@ -19,6 +19,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices
 
 RADIUS = 0.05
@@ -111,7 +112,6 @@ def _make_solver(
     enable_restitution=None,
     restitution_velocity_threshold=0.0,
     pgs_iterations=16,
-    pgs_warmstart=False,
     pins=None,
 ):
     """Construct a deterministic frictionless FeatherPGS test solver (with test-only route ``pins``)."""
@@ -121,7 +121,6 @@ def _make_solver(
         "pgs_iterations": pgs_iterations,
         "pgs_cfm": 0.0,
         "pgs_omega": 1.0,
-        "pgs_warmstart": pgs_warmstart,
     }
     if enable_restitution is not None:
         kwargs["enable_restitution"] = enable_restitution
@@ -861,13 +860,9 @@ def test_warm_start_history_does_not_change_or_repeat_restitution(test, device):
                 restitution=restitution,
                 scene=scene,
             )
-            solver = _make_solver(
-                model,
-                pgs_warmstart=True,
-            )
-            pipeline = newton.CollisionPipeline(
-                model, broad_phase="nxn", contact_matching="latest", growable_contacts=True
-            )
+            # The contacts carry identity: the solver warm starts.
+            pipeline = scenes.model_pipeline(model, "latest", broad_phase="nxn", growable_contacts=True)
+            solver = _make_solver(model)
             contacts = pipeline.contacts()
             state_in, state_out = model.state(), model.state()
 

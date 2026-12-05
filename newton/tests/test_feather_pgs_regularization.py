@@ -135,7 +135,6 @@ def _stack_scene(device, g):
         model,
         pgs_iterations=8,
         pgs_contact_regularization=g,
-        pgs_warmstart=True,
     )
     return model, pipeline, solver, bodies
 
@@ -192,7 +191,7 @@ def test_regularization_documented_sag(test: unittest.TestCase, device):
     matrix-free route."""
     with wp.ScopedDevice(device):
         for rate in (60, 240):
-            sag = _resting_box(device, 0.5, rate, 3 * rate, pgs_warmstart=True)
+            sag = _resting_box(device, 0.5, rate, 3 * rate)
             expected = _sag_formula(0.5, rate)
             test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"{rate} Hz: sag {sag * 1000:.2f} mm")
 
@@ -201,7 +200,7 @@ def test_regularization_cpu_route_documented_sag(test: unittest.TestCase, device
     """The CPU's free-body loop sweep carries the same law as the CUDA sweeps, so its
     resting box sags by the same formula."""
     with wp.ScopedDevice(device):
-        sag = _resting_box(device, 0.5, 60, 180, pgs_warmstart=True)
+        sag = _resting_box(device, 0.5, 60, 180)
         expected = _sag_formula(0.5, 60)
         test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"split sag {sag * 1000:.2f} mm")
 
@@ -234,7 +233,6 @@ def test_regularization_indeterminate_split(test: unittest.TestCase, device):
             model,
             pgs_iterations=8,
             pgs_contact_regularization=0.02,
-            pgs_warmstart=True,
         )
         contacts = pipeline.contacts()
         s0, s1 = model.state(), model.state()
@@ -341,7 +339,6 @@ def test_restitution_rows_stay_rigid(test: unittest.TestCase, device):
             model,
             pgs_iterations=16,
             pgs_contact_regularization=g,
-            pgs_warmstart=True,
         )
         s0, s1 = model.state(), model.state()
         control = model.control()

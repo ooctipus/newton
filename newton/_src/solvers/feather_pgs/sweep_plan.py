@@ -189,7 +189,7 @@ class Sweep:
         self.readout = SolveReadoutRecord(self.policy)
         # The warm start carries contacts' normal impulses: its gather sums each body's carried wrench (a joint's six
         # integers, warm_start.gather_carried_normals), which the seed pass walks into the walk's du.
-        self.carried = bool(options.pgs_warmstart)
+        self.carried = bool(options.contact_identity)
         self.carried_wrench = (
             wp.zeros((max(int(model.joint_count), 1), 6), dtype=wp.int64, device=model.device) if self.carried else None
         )
@@ -583,7 +583,7 @@ class Sweep:
                 self.placement.free_contact_rows
                 and not colored
                 and self.pins.regions
-                and not self.options.pgs_warmstart
+                and not self.options.contact_identity
                 and self.factor.walk_arts is not None
                 and self.forest.free_rigid_body_count > 0
             ):
@@ -1087,7 +1087,6 @@ class Sweep:
                 bind_carry(placement),
                 placement.dense_first,
                 placement.row_type,
-                self.options.pgs_warmstart_decay,
                 # Carried support impulses are proportional to dt: the step clock rescales them.
                 self.factor.clock,
                 bind_contact_input(solver, state_in, self.factor, contacts, dt, 1.0),
@@ -1662,7 +1661,7 @@ class Sweep:
     def clear_history(self, world_mask: wp.array | None) -> None:
         """Discard the masked worlds' impulses and their contacts' carry (every world's without a mask), independently
         of latched capacity status."""
-        if self.forest.world_count == 0 or not self.options.pgs_warmstart:
+        if self.forest.world_count == 0 or not self.options.contact_identity:
             return
         placement = self.placement
         lanes = row_lanes(self.forest.world_count, placement.impulses.shape[1], self.model.device)

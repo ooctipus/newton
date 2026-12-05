@@ -13,6 +13,7 @@ from newton._src.core.memory import arch_budget
 from newton._src.solvers.feather_pgs import sweep_routes_sparse
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_JOINT_LIMIT
 from newton.solvers import SolverFeatherPGS
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.feather_pgs_law_harness import packed_coordinates, unpacked_rows
 
 DT = 1.0 / 400.0
@@ -192,7 +193,6 @@ def _make_solver(model, sparse, *, pins=None, **overrides):
     options = {
         "pgs_iterations": 32,
         "enable_joint_limits": True,
-        "pgs_warmstart": False,
         "dense_max_constraints": 32,
         "update_mass_matrix_interval": 4,
     }
@@ -501,7 +501,11 @@ class TestFeatherPGSSparseSolver(unittest.TestCase):
 
     def test_warm_start_is_admitted(self):
         """Warm start seeds the sparse sweeps from carried impulses on models without free rigid bodies."""
-        self.assertEqual(_make_solver(_build_model(), True, pgs_warmstart=True).spec.classes.packed_size, 9)
+        model = _build_model()
+        scenes.model_pipeline(model, "latest")
+        solver = _make_solver(model, True)
+        self.assertTrue(solver.options.contact_identity)
+        self.assertEqual(solver.spec.classes.packed_size, 9)
 
 
 if __name__ == "__main__":

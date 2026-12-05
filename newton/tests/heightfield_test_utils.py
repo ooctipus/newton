@@ -234,7 +234,6 @@ def build_scene(case, enabled, device, *, reduce=True, make_solver=True, hull_sc
             pgs_iterations=8,
             dense_max_constraints=100,
             mf_max_constraints=32,
-            pgs_warmstart=False,
         )
         if solver.options.pgs_iterations != 8:
             raise AssertionError("Wrong actual iteration budget")

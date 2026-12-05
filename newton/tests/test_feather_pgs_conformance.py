@@ -302,9 +302,11 @@ def simulate(
     pipeline_options = {}
     if scene.rigid_contact_max is not None:
         pipeline_options["rigid_contact_max"] = scene.rigid_contact_max
-    if scene.contact_matching is not None:
-        pipeline_options["contact_matching"] = scene.contact_matching
-    pipeline = newton.CollisionPipeline(model, **pipeline_options, growable_contacts=True)
+    if scene.contact_matching is None:
+        pipeline = newton.CollisionPipeline(model, **pipeline_options, growable_contacts=True)
+    else:
+        # The contacts carry identity: the solver built after the model's pipeline warm starts them.
+        pipeline = scenes.model_pipeline(model, scene.contact_matching, **pipeline_options, growable_contacts=True)
     contacts = pipeline.contacts()
     # The history holds the rows the scene's contacts can fill (its budget), not every row the
     # contact buffers' first pages map, which can be a hundred times more.
@@ -1062,8 +1064,9 @@ def compliant_drop_laws(run: Run) -> list:
 
 
 def _split_bound(run: Run, cold: float) -> float:
-    """A compliant support's split bound: ``cold`` within a solve's budget, 1e-4 once a warm start converges it."""
-    return 1.0e-4 if run.options.get("pgs_warmstart") else cold
+    """A compliant support's split bound: ``cold`` within a solve's budget, 1e-4 once a warm start converges it (the
+    scene's contacts carry identity)."""
+    return 1.0e-4 if run.scene.contact_matching is not None else cold
 
 
 def _normal_forces(run: Run, entry: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1530,9 +1533,6 @@ def _laws(*laws):
     return laws or ("patch",)
 
 
-_WARM = {"pgs_warmstart": True}
-
-
 def COMPLIANT_SCENES() -> tuple:
     """The CT benchmark's compliance scenes (C1-C4)."""
     return (scenes.compliant_drop(), scenes.compliant_plate(), scenes.compliant_stack(), scenes.compliant_pinch())
@@ -1608,7 +1608,7 @@ def cuda_groups() -> list:
         Group(
             _physics(scenes.box_stack(contact_matching="latest"), "patch", 32),
             ref,
-            (MF_HELD.but("mf_held_warm_start", options=_WARM),),
+            (MF_HELD.but("mf_held_warm_start"),),
         ),
         # Every warm route starts from the seed pass's change (the walk's du): native sparse factors and the general
         # sweep. The Jacobi tiers and the sparse diagonal decline the warm start (their rows and the star's coordinates
@@ -1616,17 +1616,17 @@ def cuda_groups() -> list:
         Group(
             _physics(scenes.legged(contact_matching="latest"), "patch", 32),
             ref,
-            (SPARSE.but("sparse_warm_start", options=_WARM), MF_HELD.but("mf_held_warm_start_legged", options=_WARM)),
+            (SPARSE.but("sparse_warm_start"), MF_HELD.but("mf_held_warm_start_legged")),
         ),
         Group(
             _physics(scenes.keyboard(contact_matching="latest"), "patch", 16),
             ref,
-            (MF_HELD.but("mf_held_warm_start_keyboard", options=_WARM),),
+            (MF_HELD.but("mf_held_warm_start_keyboard"),),
         ),
         Group(
             _physics(scenes.hand(contact_matching="latest"), "patch", 16),
             ref,
-            (MF_HELD.but("mf_held_warm_start_hand", options=_WARM),),
+            (MF_HELD.but("mf_held_warm_start_hand"),),
         ),
         Group(_physics(scenes.ball_drop(), "patch", 16), ref, (MF_HELD,)),
         Group(_physics(scenes.chain(), None, 16), ref, (MF_HELD, MF_PARALLEL)),
@@ -1700,7 +1700,7 @@ def cuda_groups() -> list:
         (scenes.compliant_plate(contact_matching="latest"), 32),
         (scenes.compliant_stack(contact_matching="latest"), 64),
     ):
-        warm = MF_COMPLIANCE.but("mf_compliance_warm_start", options=_WARM)
+        warm = MF_COMPLIANCE.but("mf_compliance_warm_start")
         groups.append(Group(_physics(scene, "patch", iterations, "compliance", contact_compliance=True), ref, (warm,)))
     # Every placement takes a contact row by its weight: the articulated scenes on stiff material contacts, and on
     # rigid contacts under the relative regularization, through the routes that serve their topologies (the

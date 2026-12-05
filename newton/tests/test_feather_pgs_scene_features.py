@@ -35,6 +35,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs import row_slots, sweep, sweep_routes
 from newton._src.solvers.feather_pgs.row_metadata import record_views, record_words, split_word
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
@@ -578,9 +579,12 @@ def test_pile_of_d6_figures_follows_the_ball_jointed_pile(test, device):
     )
 
 
-def _figure_pile(device, rows: int = 8192, grid: tuple[int, int, int] = (6, 4, 2), **options):
+def _figure_pile(
+    device, rows: int = 8192, grid: tuple[int, int, int] = (6, 4, 2), matching: str | None = None, **options
+):
     """Figures on ball joints (a tree each) on a ``grid`` (x, y, layers; forty-eight in two layers) dropped onto the
-    floor, and its solver at ``rows`` dense rows a world."""
+    floor, and its solver at ``rows`` dense rows a world; with ``matching``, the model keeps a pipeline whose contacts
+    carry identity (:func:`.feather_pgs_scenes.model_pipeline`) before the solver is built."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_G))
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
     across, deep, layers = grid
@@ -601,6 +605,8 @@ def _figure_pile(device, rows: int = 8192, grid: tuple[int, int, int] = (6, 4, 2
                 child_xform=wp.transform(wp.vec3(*np.subtract(pivot, _FIGURE[limb][1])), wp.quat_identity()),
             )
     model = builder.finalize(device=device, skip_validation_joints=True)
+    if matching is not None:
+        scenes.model_pipeline(model, matching)
     return model, newton.solvers.SolverFeatherPGS(model, dense_max_constraints=rows, **options)
 
 

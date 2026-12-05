@@ -5,6 +5,10 @@
 (:data:`ContactCarry`, written by :func:`carry_contacts`), and the next step's one gather of it
 (:func:`gather_carried_normals`).
 
+It runs wherever the steps' contacts carry identity (the collision pipeline matches each contact to one of its last
+pass: ``contact_matching="latest"`` or ``"sticky"``), and a carried contact starts from the share of its last normal
+impulse its own row law keeps stable (:func:`carry_share`). Contacts without identity start every step cold.
+
 The warm start carries the contact normals only. A contact's friction (its tangent pair and spin row) starts every step
 cold: under the friction law its history is the anchor, whose displacement the rows' targets already carry
 (:mod:`.friction_patches`). A carried friction impulse would be a second history of the same stick, and on a stance
@@ -17,11 +21,12 @@ import warp as wp
 
 from ...core.execution import fill_lanes
 from . import field_group
-from .contact_input import ContactInput, ContactRoutes, contact_frame
+from .contact_input import ContactFrame, ContactInput, ContactRoutes, contact_frame
 from .factor.kernels import Clock, clock_dt_ratio
 from .factor.walk import CARRY_UNIT, WALK_FRAME, WalkTrees
 from .field_group import Field
 from .friction_patches import PatchRowLaw
+from .row_build import contact_gap_rate, contact_normal_beta
 from .row_laws import ROW_CONTACT
 
 # FeatherPGS takes no gradients: its kernels compile no adjoints.
@@ -190,6 +195,28 @@ def carry_side(wrench: wp.array2d[wp.int64], walk: WalkTrees, art: int, body: in
     carry_wrench(wrench, joint, force, wp.cross((point - walk.origin[art]) - frame_point, force))
 
 
+@wp.func
+def carry_share(data: ContactInput, c: int, frame: ContactFrame) -> float:
+    """The share ``r = 1 / (1 + dt rho)`` of its last normal impulse contact ``c`` starts the step from, ``rho`` its
+    normal row's gap rate in penetration (:func:`.row_build.contact_gap_rate` at its capped beta,
+    :func:`.row_build.contact_normal_beta`, the bias scale the region sweep passes): ``1 / (1 + beta)`` for a hard row,
+    0.8333 at FeatherPGS's push-out factor 0.2; a material row's from its spring's rate.
+
+    A warm-started Gauss-Seidel substep keeps ``r`` of the push-out the carried impulse was driving (``r beta`` of the
+    gap) and lets ``1 - r`` go. Along a structure's slow motions (a mode a row's correction reaches by a small share
+    ``d``: a column, a stack, a pile) the amplitude changes by ``d K (r beta - (1 - r)) / (2 (1 - r)^2)`` a substep
+    over ``K`` sweeps, so it grows exactly when ``r beta > 1 - r``, for any sweep count: ``1 / (1 + beta)`` is the
+    largest share every structure holds. Measured (a 20-box column, 4 sweeps, 1/480 s): its fastest box moves at
+    0.037 m/s at the share, 0.164 at 0.9 and 0.279 with the full carry, which bounce, and the cold solve drops the
+    column; the bound moves with beta as predicted (0.1: 0.9 calm, 0.95 bounces; 0.3: 0.75 calm, 0.8333 bounces).
+    The reference solver derives its sweep schedule from the same condition for its soft rows
+    (``phoenx.constraint_container.contact_spring_omega_dt``: ``beta r <= 1 - r + V i / m``); a hard row is its case
+    ``i = 0``."""
+    phi = frame.phi
+    beta = contact_normal_beta(data, c, frame.body_a, frame.body_b, phi)
+    return 1.0 / (1.0 + data.dt * contact_gap_rate(data, c, wp.min(phi, 0.0), beta, 1.0, False))
+
+
 @wp.kernel
 def gather_carried_normals(
     routes: ContactRoutes,
@@ -198,7 +225,6 @@ def gather_carried_normals(
     carry: ContactCarry,
     first: wp.array[int],
     row_type: wp.array2d[int],
-    decay: float,
     clock: wp.array[Clock],
     data: ContactInput,
     law: PatchRowLaw,
@@ -228,9 +254,8 @@ def gather_carried_normals(
     matcher matches within a shape pair, whose articulations fix the class): the map needs no class.
 
     The step clock's ratio (:func:`.factor.kernels.clock_dt_ratio`, dt_now / dt_prev) rescales carried impulses across
-    step-size changes (impulse is proportional to dt for quasi-static loads); 1.0 at fixed dt. ``decay`` scales every
-    seeded impulse: at persistent quasi-static contacts it damps the accumulate-on-impact overshoot while keeping the
-    sweep's starting point near the converged solution.
+    step-size changes (impulse is proportional to dt for quasi-static loads); 1.0 at fixed dt. A row starts from its
+    law's share of its carried impulse (:func:`carry_share`).
     """
     c = wp.tid()
     if c >= routes.count[0]:
@@ -244,7 +269,10 @@ def gather_carried_normals(
     line = first[routes.world[c]]
     if row_type[line, slot] != ROW_CONTACT:
         return
-    impulse = carried_normal(decay * clock_dt_ratio(clock[0]) * carry.impulse[mi], routes.normal[c], carry.normal[mi])
+    frame = contact_frame(data, law, c)
+    impulse = carried_normal(
+        carry_share(data, c, frame) * clock_dt_ratio(clock[0]) * carry.impulse[mi], routes.normal[c], carry.normal[mi]
+    )
     impulses[line, slot] = impulse
     if impulse == 0.0:
         return
@@ -252,7 +280,6 @@ def gather_carried_normals(
     takes_b = responds(data.art1[c], walk, response_dofs)
     if not (takes_a or takes_b):
         return
-    frame = contact_frame(data, law, c)
     if takes_a and frame.body_a >= 0:
         carry_side(wrench, walk, data.art0[c], frame.body_a, frame.point, impulse * frame.normal)
     if takes_b and frame.body_b >= 0:

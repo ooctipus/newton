@@ -30,9 +30,12 @@ FREE_BODIES = 80
 """Free rigid bodies in the world: past the 64 the publication once held."""
 
 
-def resting_boxes(count: int = FREE_BODIES, *, mu: float = 0.6) -> scenes.Scene:
+def resting_boxes(
+    count: int = FREE_BODIES, *, mu: float = 0.6, contact_matching: str | None = "latest"
+) -> scenes.Scene:
     """``count`` 0.1 m, 0.2 kg boxes in a grid 0.5 mm above the ground, one world: each comes to rest on four
-    contacts within a few steps and then carries its weight, so every body's carried impulses are nonzero."""
+    contacts within a few steps and then carries its weight, so every body's carried impulses are nonzero where its
+    contacts carry identity (``contact_matching``: the warm start)."""
     side = math.ceil(math.sqrt(count))
 
     def build(device):
@@ -52,7 +55,7 @@ def resting_boxes(count: int = FREE_BODIES, *, mu: float = 0.6) -> scenes.Scene:
         # Room for every box's four contacts and their friction rows: no row is dropped.
         solver_options={"mf_max_constraints": 16 * count},
         passive=True,
-        contact_matching="latest",
+        contact_matching=contact_matching,
     )
 
 
@@ -67,10 +70,8 @@ class TestWarmStartPublication(unittest.TestCase):
     """Each free body's momentum change balances the forces a warm-started step publishes, past 64 bodies a world."""
 
     def _balance(self, route: conf.Route, device, *, warm: bool, context=contextlib.nullcontext) -> float:
-        scene = resting_boxes()
+        scene = resting_boxes(contact_matching="latest" if warm else None)
         options = {"pgs_iterations": 16}
-        if warm:
-            options["pgs_warmstart"] = True
         with context():
             run = conf.simulate(scene, route, device, options=options)
         data, _, _ = conf.model_data(scene)

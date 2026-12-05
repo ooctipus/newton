@@ -361,15 +361,6 @@ class Step:
         if self.contacts is not None:
             placement.follow_contacts(self.contacts)
 
-    def warm_start_contract(self) -> None:
-        # Warm start accepts body-pair-reduced streams too: matching runs on the written (retained) contacts.
-        if self.contacts is not None and getattr(self.contacts, "rigid_contact_match_index", None) is None:
-            raise NotImplementedError(
-                "FeatherPGS contact warm start requires a Contacts buffer created with "
-                "contact_matching enabled (rigid_contact_match_index is None). Build the "
-                'CollisionPipeline / Contacts with contact_matching="latest" (or "sticky").'
-            )
-
     def wait_for_collision(self, device) -> None:
         if self.event is not None:
             wp.get_stream(device).wait_event(self.event)
@@ -542,14 +533,13 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     )
     s1, s3, s4, s4r, s5, s5j, s6, s7, s7p, s7w = ((group, articulated) for group in groups.split())
     rows = (
-        # The call's bind: the contacts' material, pool and identity contract.
+        # The call's bind: the contacts' material and pool.
         (call, "enter", not pure, (STEP, "enter", cut, factor.fk_id_cache_valid)),
         # A kinematic root whose body state was written since the last publication follows it (before FK/ID).
         (call, "follow_prescribed", factor.prescribes, (factor, "follow_prescribed", STATE_IN)),
         (call, "default_control", True, (STEP, "default_control", model)),
         (call, "bind_material", options.contact_compliance, (solver, "_bind_contact_material", CONTACTS)),
         (call, "follow_contacts", articulated, (STEP, "follow_contacts", placement)),
-        (call, "warm_start_contract", warm, (STEP, "warm_start_contract")),
         (call, "wait_for_collision", particles, (STEP, "wait_for_collision", device)),
         (call, "particle_forces", particles, (solver, "_eval_particle_forces", STATE_IN, CONTROL, CONTACTS)),
         # Stages 1-3: the tree factor (the drives, FK/ID, the mass refresh and the factor's, the walk's refresh with the

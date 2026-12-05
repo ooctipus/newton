@@ -248,9 +248,7 @@ class TestAudit(unittest.TestCase):
                 enable_bilateral_preelimination=True,
                 diagnostics=SolverFeatherPGS.Diagnostics(audit=True),
             )
-            pipeline = newton.CollisionPipeline(
-                model, contact_matching=scene.contact_matching or "latest", growable_contacts=True
-            )
+            pipeline = newton.CollisionPipeline(model, growable_contacts=True)
             contacts = pipeline.contacts()
             state, out, control = model.state(), model.state(), model.control()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state)

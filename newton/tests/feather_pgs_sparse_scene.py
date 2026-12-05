@@ -13,6 +13,7 @@ import warp as wp
 import newton
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_patch_parity import standing_model
+from newton.tests.feather_pgs_scenes import model_pipeline
 
 DT = 1.0 / 400.0
 STATE_FIELDS = ("joint_q", "joint_qd", "body_q", "body_qd")
@@ -84,7 +85,6 @@ def make_solver(model, enabled, pins=None, **overrides):
     """Change only representation admission between the paired solvers; ``pins`` are more test-only route pins."""
     options = {
         "pgs_iterations": 8,
-        "pgs_warmstart": False,
         "enable_joint_limits": True,
         "enable_restitution": True,
         "restitution_velocity_threshold": 0.01,
@@ -98,13 +98,17 @@ def make_solver(model, enabled, pins=None, **overrides):
 
 
 def make_case(enabled, *, options=None, pins=None, contact_matching=None, standing=False, **shape):
+    """The scene, its solver and its pipeline; with ``contact_matching`` the contacts carry identity, which the model
+    keeps before the solver is built (:func:`.feather_pgs_scenes.model_pipeline`): the solver warm starts."""
     model = standing_model(**shape) if standing else branched_model(**shape)
+    if contact_matching is None:
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, growable_contacts=True)
+    else:
+        pipeline = model_pipeline(model, contact_matching, rigid_contact_max=32, growable_contacts=True)
     solver = make_solver(model, enabled, pins=pins, **(options or {}))
     state, out, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     control.joint_f.assign(np.linspace(-0.08, 0.11, model.joint_dof_count, dtype=np.float32))
-    matching = {} if contact_matching is None else {"contact_matching": contact_matching}
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, **matching, growable_contacts=True)
     return model, solver, state, out, control, pipeline, pipeline.contacts()
 
 
@@ -152,7 +156,7 @@ def eligible_inputs():
     forest = ForestProbe(has_free_rigid_bodies=False)
     options = SimpleNamespace(
         pgs_iterations=8,
-        pgs_warmstart=False,
+        contact_identity=False,
         contact_compliance=False,
     )
     return SimpleNamespace(

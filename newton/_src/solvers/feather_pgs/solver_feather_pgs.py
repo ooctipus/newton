@@ -157,6 +157,13 @@ class SolverFeatherPGS(SolverBase):
     first-order; accurate rotational trajectories still require a suitable
     simulation timestep.
 
+    Where the collision pipeline gives contacts identity (``contact_matching="latest"`` or ``"sticky"``: each contact
+    matched to one of its last pass), each contact's normal row starts the step from the share of its last normal
+    impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the row's gap rate (``1 / (1 + beta)`` for a
+    hard row; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
+    start every step cold. The solver takes the identity from the model's collision pipeline at construction, and a
+    step whose contacts differ in it plans the step anew (outside graph capture; under capture it raises).
+
     Construction chooses each world's owners, factors, rows and sweeps from the
     model's topology, the options and the device's resources (never by timing);
     :meth:`get_path_selection` records every choice with its reason. The
@@ -169,9 +176,8 @@ class SolverFeatherPGS(SolverBase):
     Diagnostics = Diagnostics
     """The record of the ``diagnostics`` option: what the solver reads out beside the step (:class:`.Diagnostics`)."""
 
-    # The default configuration is conformance-tested against body-pair-reduced
-    # contact buffers (test_contact_reduction_body_pairs). Warm-start modes have
-    # stricter contact-identity requirements and reject those buffers in step().
+    # Conformance-tested against body-pair-reduced contact buffers (test_contact_reduction_body_pairs); the warm start
+    # carries by the contacts' identity, which matching gives on the written (retained) contacts.
     supports_body_pair_reduced_contacts: bool = True
     SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.CONTACT_F, SolverBase.ObservableKind.BODY_PARENT_F})
 
@@ -243,7 +249,6 @@ class SolverFeatherPGS(SolverBase):
         pgs_omega: float = 1.0,
         pgs_contact_regularization: float = 0.0,
         dense_max_constraints: int = 32,
-        pgs_warmstart: bool = False,
         mf_max_constraints: int = 512,
         restitution_velocity_threshold: float = 0.5,
         sleep_velocity_threshold: float = 3.0e-3,
@@ -252,7 +257,6 @@ class SolverFeatherPGS(SolverBase):
         enable_restitution: bool = True,
         same_articulation_contact_gap_gate: float = 0.0,
         articulation_pair_contact_gap_gate: float = 0.0,
-        pgs_warmstart_decay: float = 1.0,
         friction_anchor_beta: float | None = None,
         contact_torsion: bool = False,
         contact_compliance: bool = False,
@@ -401,16 +405,6 @@ class SolverFeatherPGS(SolverBase):
                 world asks for more grows it and repeats, dropping nothing; under capture it grows at the next service
                 (:meth:`serve_rows`) where the forecast of the worlds' next ask passes it, before a replay drops, or
                 where a replay's ask jumped past the forecast and dropped rows. Defaults to 32.
-            pgs_warmstart (bool, optional): Re-use dense and matrix-free contact normal
-                impulses from the previous frame. Contact normal rows carry by contact identity
-                through the collision pipeline's ``rigid_contact_match_index``; a non-``None``
-                Contacts buffer therefore requires contact matching. Body-pair reduction is
-                supported with ``contact_matching="latest"``. Friction rows start cold: the
-                friction anchors' displacement is their history. Non-contact dense rows
-                cold-start because their runtime allocation does not provide an identity
-                contract. Defaults to False.
-            pgs_warmstart_decay (float, optional): Finite non-negative scale applied to
-                contact impulses carried from the previous frame. Defaults to 1.0.
             mf_max_constraints (int, optional): The free rigid body contact rows a world starts with, at least 1.
                 A free body is a one-node tree: its contact rows join the world's row capacity, except in models whose
                 worlds hold enough free bodies for the colored sweep, where they keep a run of their own. It grows as
@@ -450,12 +444,16 @@ class SolverFeatherPGS(SolverBase):
         requested_options = dict(locals())
         # Read the FEATHER_PGS_* environment once; undeclared names are recorded, not rejected.
         self._environment_record = _environment_flags.record()
+        # The contacts' identity, from the model's collision pipeline (the one Model.collide keeps): the warm start
+        # carries where the pipeline matches contacts; a step whose contacts differ plans anew.
+        pipeline = getattr(model, "_collision_pipeline", None)
+        identity = pipeline is not None and pipeline.contact_matching != "disabled"
         # The solver's own model, a pure forest (:mod:`.body_cut`): everything below reads it.
         self.cut = BodyCut.of(model)
         model = self.cut.model
         super().__init__(model)
         # Every scalar option coerced and checked once (configuration.OPTION_RULES).
-        self.options = options = check_options(SolverFeatherPGS.__init__, requested_options)
+        self.options = options = check_options(SolverFeatherPGS.__init__, requested_options, contact_identity=identity)
 
         # The solver's device fields (the primitives' field groups), on the model's device.
         self._arrays = SolverArrays(self, model.device)
@@ -714,13 +712,22 @@ class SolverFeatherPGS(SolverBase):
                 NewtonWarning,
                 stacklevel=3,
             )
+        self._plan_anew(options)
+        return True
+
+    def _plan_anew(self, options) -> None:
+        """Plan the step anew under ``options``: grown row capacities (:meth:`_grow_rows`) or the contacts' identity
+        (:meth:`step`). The new plan keeps what a step keeps for the next (:meth:`.placement.Placement.carry`)."""
+        placement = self.placement
         # The replays in flight read the old plan: it is planned anew once they finish. Retired, the old placement no
         # longer answers the contact pool (its patch phi, its arena), and the old plan stays alive until the next step
         # (a graph an application kept replays it, dropping as before, which the service reports until it recaptures).
         wp.synchronize_device(self.model.device)
         placement.retired = True
         self._retired = (self._plan, placement, placement.rows_asked()[0])
-        self.options = options
+        self.options = self.laws.options = options
+        # The laws axis reads the options' warm start (the contacts' identity).
+        self.laws.decide(preelimination=self.factor.eliminates)
         self._plan_rows(Capacities.build(options, self.forest, self.laws.link_rows_per_world))
         self.placement.carry(placement)
         # The new plan reserves the next step's rows anew: its contacts are a new frame to it, whatever pass they are.
@@ -732,7 +739,6 @@ class SolverFeatherPGS(SolverBase):
         # The new plan's walk and held dynamics are derived anew: every tree's factor refreshes on the next step.
         self.factor.mass_update_requested.fill_(1)
         self._replanned = True
-        return True
 
     def get_path_selection(self) -> dict:
         """Return the active plans and selection reasons.
@@ -1052,6 +1058,17 @@ class SolverFeatherPGS(SolverBase):
         if state_in.requires_grad or state_out.requires_grad:
             raise ValueError("FeatherPGS has no gradients: step states built with requires_grad=False.")
         self.validate_observables(observables, contacts)
+        # The warm start carries by the contacts' identity: contacts that differ from the plan's in it plan the step
+        # anew, outside capture.
+        identity = contacts is not None and contacts.rigid_contact_match_index is not None
+        if contacts is not None and identity != self.options.contact_identity:
+            if capturing(self.model.device):
+                raise RuntimeError(
+                    "FeatherPGS: the step's contacts "
+                    + ("carry identity (contact matching)" if identity else "carry no identity (no contact matching)")
+                    + " where the solver's plan does not: step once outside capture first"
+                )
+            self._plan_anew(dataclasses.replace(self.options, contact_identity=identity))
         # A step of the current plan: no graph replays a retired one from here (:meth:`_grow_rows`).
         self._retired = None
         while True:

@@ -21,6 +21,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverFeatherPGS
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -426,8 +427,8 @@ class _Run:
 
     def __init__(self, model, state, **options):
         self.model = model
-        self.solver = SolverFeatherPGS(model, pgs_warmstart=True, pgs_iterations=16, **options)
-        self.pipeline = newton.CollisionPipeline(model, contact_matching="latest", growable_contacts=True)
+        self.pipeline = scenes.model_pipeline(model, "latest", growable_contacts=True)
+        self.solver = SolverFeatherPGS(model, pgs_iterations=16, **options)
         self.contacts = self.pipeline.contacts()
         self.state, self.out = model.state(), model.state()
         self.state.assign(state)
@@ -546,7 +547,8 @@ class TestFeatherPGSReset(unittest.TestCase):
         model = _resting_boxes("cpu")
         for warm in (False, True):
             with self.subTest(warm_start=warm):
-                solver = SolverFeatherPGS(model, pgs_warmstart=warm)
+                scenes.model_pipeline(model, "latest" if warm else "disabled")
+                solver = SolverFeatherPGS(model)
                 with self.assertRaisesRegex(ValueError, "expected 2"):
                     solver.reset(model.state(), wp.ones(3, dtype=wp.bool, device="cpu"))
                 solver.reset(model.state(), wp.array((True, False), dtype=wp.bool, device="cpu"))

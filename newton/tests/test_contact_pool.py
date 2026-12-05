@@ -46,6 +46,7 @@ from newton._src.sim.collide import (
     _forecast_terrain,
     _shape_forecast_words,
 )
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 WORLDS = 4
@@ -1357,10 +1358,10 @@ def _collide_like_fixed(test, device, model, fixed, expected, pipeline, contacts
 def _feather_pgs_run(device, steps, *, policy=None, warmstart=False, after_collide=None):
     """Step boxes on the ground with FeatherPGS; return the final state, contacts, pipeline and solver."""
     model = _build_boxes(device)
-    matching = {"contact_matching": "latest"} if warmstart else {}
     with policy if policy is not None else contextlib.nullcontext():
-        pipeline = newton.CollisionPipeline(model, **matching, growable_contacts=True)
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8, pgs_warmstart=warmstart)
+        # The solver warm starts where the contacts carry identity.
+        pipeline = scenes.model_pipeline(model, "latest" if warmstart else "disabled", growable_contacts=True)
+        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         for step in range(steps):

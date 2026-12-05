@@ -612,22 +612,18 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         self.assertFalse(newton.solvers.SolverXPBD.supports_body_pair_reduced_contacts)
         self.assertTrue(newton.solvers.SolverFeatherPGS.supports_body_pair_reduced_contacts)
 
-    def test_feather_pgs_warmstart_rejected_at_step(self):
-        """Reject reduced contacts in FeatherPGS warm-start configurations.
-
-        Every contact warm-start route requires contact-match identity. Body-pair
-        compaction has not been validated against that contract, so the
-        otherwise-supported solver must reject both entry points before
-        recording launches or mutating step state.
-        """
+    def test_feather_pgs_unmatched_reduced_contacts_start_cold(self):
+        """FeatherPGS warm starts only contacts that carry identity: body-pair-reduced contacts without matching step
+        cold, with no carry."""
         model = self._foot_model()
         state_0, state_1 = model.state(), model.state()
         pipeline = _make_pipeline(model, True, growable_contacts=True)
         contacts = pipeline.contacts()
         pipeline.collide(state_0, contacts)
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_warmstart=True)
-        with self.assertRaisesRegex(NotImplementedError, "contact_matching"):
-            solver.step(state_0, state_1, model.control(), contacts, DT)
+        solver = newton.solvers.SolverFeatherPGS(model)
+        solver.step(state_0, state_1, model.control(), contacts, DT)
+        self.assertFalse(solver.options.contact_identity)
+        self.assertFalse(solver.get_path_selection()["routes"]["laws"]["warm_start"])
 
 
 class TestBodyPairReductionMultiPatch(unittest.TestCase):
@@ -2616,7 +2612,6 @@ class TestBodyPairReductionTouchingFootprint(unittest.TestCase):
                 pgs_iterations=16,
                 pgs_beta=0.2,
                 pgs_contact_regularization=0.01,
-                pgs_warmstart=True,
                 friction_anchor_beta=0.2,
                 contact_friction_gap_threshold=0.001,
             )

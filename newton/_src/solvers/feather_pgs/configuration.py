@@ -30,7 +30,6 @@ _NUMBER_RULES = (
     ("pgs_contact_regularization", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("restitution_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("sleep_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
-    ("pgs_warmstart_decay", float, _finite_nonnegative, "must be finite and non-negative", True),
     ("dense_max_constraints", int, lambda value: value >= 1, "must be positive", False),
     # The free bodies' rows per world. Every class but native sparse factors and the sparse diagonal runs the
     # matrix-free sweeps, whatever this capacity: none selects a route.
@@ -42,7 +41,6 @@ _NUMBER_RULES = (
 _BOOLEANS = (
     "enable_bilateral_preelimination",
     "enable_restitution",
-    "pgs_warmstart",
     "contact_torsion",
     "contact_compliance",
 )
@@ -121,15 +119,22 @@ def _record(names: tuple[str, ...]) -> type:
     return make_dataclass("Options", names, frozen=True)
 
 
-def check_options(init, options: Mapping[str, Any]):
+DERIVED = ("contact_identity",)
+"""The record's fields that no constructor option sets: ``contact_identity``, whether the contacts the steps take carry
+identity (the collision pipeline matches each contact to one of its last pass), which decides the warm start
+(:mod:`.warm_start`)."""
+
+
+def check_options(init, options: Mapping[str, Any], *, contact_identity: bool):
     """Return every option of the constructor ``init`` (:func:`declared_options`) as the solver applies it, after
-    checking each: a frozen record, numbers coerced by the rule tables and the switches of :data:`_BOOLEANS` booleans,
-    ``diagnostics`` a :class:`Diagnostics` (``None`` gives the default), every other option as given
-    (``friction_anchor_beta`` the request, ``None`` for the default: the row laws resolve it).
+    checking each, with the record's :data:`DERIVED` fields: a frozen record, numbers coerced by the rule tables and the
+    switches of :data:`_BOOLEANS` booleans, ``diagnostics`` a :class:`Diagnostics` (``None`` gives the default), every
+    other option as given (``friction_anchor_beta`` the request, ``None`` for the default: the row laws resolve it).
 
     Args:
         init: The constructor.
         options: The constructor's options by keyword (more keys are ignored).
+        contact_identity: Whether the steps' contacts carry identity.
 
     Raises:
         ValueError: naming the first option, in table order, that is not admissible, or a regularization above
@@ -160,4 +165,7 @@ def check_options(init, options: Mapping[str, Any]):
     checked["diagnostics"] = diagnostics
     checked["tracking_volumes"] = tuple(sorted({int(shape) for shape in options["tracking_volumes"] or ()}))
     names = tuple(declared_options(init))
-    return _record(names)(**{name: checked.get(name, options[name]) for name in names})
+    checked["contact_identity"] = bool(contact_identity)
+    return _record(names + DERIVED)(
+        **{name: checked[name] if name in checked else options[name] for name in names + DERIVED}
+    )

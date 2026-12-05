@@ -11,6 +11,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
+from newton.tests import feather_pgs_scenes as scenes
 
 GRAVITY = 9.81
 
@@ -69,14 +70,11 @@ class TestFeatherPGSSparseWarmstart(unittest.TestCase):
     def _rollout(self, iterations, *, warmstart, steps=160, dt=1.0 / 240.0):
         device = wp.get_device("cuda:0")
         model, masses = _build(device)
-        solver = SolverFeatherPGS(
-            model,
-            pgs_iterations=iterations,
-            pgs_warmstart=warmstart,
-        )
+        # Warm where the contacts carry identity.
+        pipeline = scenes.model_pipeline(model, "latest" if warmstart else "disabled", growable_contacts=True)
+        solver = SolverFeatherPGS(model, pgs_iterations=iterations)
         self.assertIsNotNone(solver.spec.classes.packed_size, solver._plan.route.reasons["packed"])
         self.assertEqual("_carried" in solver.sweep.sparse_kernel.key, warmstart)
-        pipeline = newton.CollisionPipeline(model, contact_matching="latest", growable_contacts=True)
         contacts = pipeline.contacts()
         states = [model.state() for _ in range(2)]
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])

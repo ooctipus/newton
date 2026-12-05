@@ -95,7 +95,7 @@ _SQUEEZE_SOLVER = {
 
 
 def _run_squeeze(
-    tilt_deg: float, steps: int, dt: float = 0.005, matching: str = "latest", substeps: int = 1, **solver_kwargs
+    tilt_deg: float, steps: int, dt: float = 0.005, matching: str = "disabled", substeps: int = 1, **solver_kwargs
 ):
     """Return the box's z drift relative to the jaws (m, positive = up) and the solver."""
     model, jaws, box = _build_v_jaws(tilt_deg)
@@ -148,7 +148,7 @@ def _run_incline(steps: int, dt: float, **solver_kwargs):
     model, box, _rot = _build_incline(theta, mu)
     solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=32, pgs_beta=0.05, **solver_kwargs)
     pipeline = newton.CollisionPipeline(
-        model, rigid_contact_max=64, broad_phase="nxn", contact_matching="latest", growable_contacts=True
+        model, rigid_contact_max=64, broad_phase="nxn", contact_matching="disabled", growable_contacts=True
     )
     contacts = pipeline.contacts()
     s0, s1 = model.state(), model.state()
@@ -229,7 +229,7 @@ class TestFeatherPGSFrictionAnchors(unittest.TestCase):
         """Store the raw separation and the anchor gain as the row law's beta on every route."""
         beta = 0.3
 
-        def check(model, solver_kwargs, matching="latest", steps=120):
+        def check(model, solver_kwargs, matching="disabled", steps=120):
             solver = newton.solvers.SolverFeatherPGS(model, friction_anchor_beta=beta, **solver_kwargs)
             pipeline = newton.CollisionPipeline(
                 model, rigid_contact_max=256, broad_phase="nxn", contact_matching=matching, growable_contacts=True
@@ -279,7 +279,7 @@ class TestFeatherPGSFrictionAnchors(unittest.TestCase):
         model, jaws, box = _build_v_jaws(5.0)
         solver = newton.solvers.SolverFeatherPGS(model, friction_anchor_beta=0.05, **_SQUEEZE_SOLVER)
         pipeline = newton.CollisionPipeline(
-            model, rigid_contact_max=256, broad_phase="nxn", contact_matching="latest", growable_contacts=True
+            model, rigid_contact_max=256, broad_phase="nxn", contact_matching="disabled", growable_contacts=True
         )
         contacts = pipeline.contacts()
         s0, s1 = model.state(), model.state()
@@ -358,7 +358,7 @@ class TestFeatherPGSFrictionAnchorKernels(unittest.TestCase):
         solver = newton.solvers.SolverFeatherPGS(
             model, friction_anchor_beta=0.2, dense_max_constraints=4, mf_max_constraints=4
         )
-        self.assertFalse(solver.options.pgs_warmstart)
+        self.assertFalse(solver.options.contact_identity)
         n = solver.laws.friction_patches.previous.valid.shape[0]
         # The fills below stand for a stored frame that used every slot.
         solver.laws.friction_patches.stored.fill_(n)

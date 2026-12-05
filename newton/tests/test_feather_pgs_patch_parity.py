@@ -357,7 +357,7 @@ class TestFeatherPGSPatchParity(unittest.TestCase):
         """
         case = sparse_scene.make_case(
             False,
-            options={**_DENSE_SPLIT, "pgs_warmstart": True},
+            options=_DENSE_SPLIT,
             contact_matching="latest",
             standing=True,
             device="cpu",

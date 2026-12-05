@@ -753,6 +753,8 @@ def run_route(physics, route, device="cpu", steps=STEPS):
     scene = physics.scene
     model = scene.build(device)
     pipeline = newton.CollisionPipeline(model, **pipeline_options(scene), growable_contacts=True)
+    # The model keeps its pipeline, whose contacts' identity the solver reads (the warm start).
+    model._collision_pipeline = pipeline
     contacts = pipeline.contacts()
     options = {**conformance.BASE_OPTIONS, **scene.solver_options, **physics.options(physics.iterations)}
     options.update(route.options)

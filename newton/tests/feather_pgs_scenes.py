@@ -83,7 +83,8 @@ class Scene:
     rigid_contact_max: int | None = None
     """Contact capacity of the collision pipeline; ``None`` uses the pipeline's estimate."""
     contact_matching: str | None = None
-    """Contact matching mode of the collision pipeline (``"latest"`` for warm start)."""
+    """Contact matching mode of the collision pipeline: matched contacts carry identity, and FeatherPGS warm starts
+    them (``None``: no matching, every step cold)."""
     contact_stiffness: tuple[float, ...] = ()
     """Contact stiffness [N/m] of each world, written per contact after each collision pass; empty keeps hard
     contact."""
@@ -93,6 +94,15 @@ class Scene:
     """Whether no drive, external force or spring injects energy, so mechanical energy cannot grow."""
     tags: frozenset = frozenset()
     """Features the scene exercises."""
+
+
+def model_pipeline(model: newton.Model, matching: str = "sticky", **options) -> newton.CollisionPipeline:
+    """The model's collision pipeline (the one :meth:`~newton.Model.collide` keeps) with contact matching
+    ``matching``, made before FeatherPGS: a solver built after it reads whether the contacts carry identity, and warm
+    starts them where they do."""
+    pipeline = newton.CollisionPipeline(model, contact_matching=matching, **options)
+    model._collision_pipeline = pipeline
+    return pipeline
 
 
 def _cfg(
@@ -546,7 +556,6 @@ def loaded_four_bar(*, crank_target: float = 0.6) -> Scene:
         steps=120,
         params={"crank_target": crank_target},
         control=control,
-        contact_matching="latest",
         tags=frozenset({"loop_joints", "contacts"}),
     )
 
@@ -619,7 +628,6 @@ def five_bar_leg(*, trunk_mass: float = 2.0, radius: float = 0.01) -> Scene:
         dt=1.0 / 240.0,
         steps=240,
         params={"trunk_mass": trunk_mass},
-        contact_matching="latest",
         tags=frozenset({"loop_joints", "contacts"}),
     )
 
@@ -717,7 +725,6 @@ def stewart_platform(*, platform_mass: float = 2.0, push: float = 0.03) -> Scene
         steps=120,
         params={"platform_mass": platform_mass, "push": push},
         control=control,
-        contact_matching="latest",
         tags=frozenset({"loop_joints", "contacts"}),
     )
 

@@ -150,7 +150,7 @@ class Laws:
             compliance=bool(options.contact_compliance),
             authored=bool(laws.authored_materials),
             limits=bool(options.enable_joint_limits),
-            warm_start=bool(options.pgs_warmstart),
+            warm_start=bool(options.contact_identity),
             preelimination=bool(preelimination),
             mimic=bool(laws.mimic_count),
         )

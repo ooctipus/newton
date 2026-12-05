@@ -109,16 +109,19 @@ def run(
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds)
     model = builder.finalize(device="cuda:0")
+    # The solver warm starts where the contacts carry identity (the model's pipeline matches them).
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", contact_matching="latest" if warmstart else "disabled"
+    )
+    model._collision_pipeline = pipeline
     solver = newton.solvers.SolverFeatherPGS(
         model,
         pgs_iterations=32,
         pgs_beta=0.05,
-        pgs_warmstart=warmstart,
         **({"friction_anchor_beta": beta} if beta is not None else {}),
         dense_max_constraints=32,
         mf_max_constraints=max(256, 12 * tiles * tiles),
     )
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
     contacts = pipeline.contacts()
     s0, s1 = model.state(), model.state()
     control = model.control()

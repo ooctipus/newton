@@ -15,7 +15,7 @@ from newton._src.solvers.feather_pgs import field_group
 from newton._src.solvers.feather_pgs.contact_input import ContactInput, ContactRoutes
 from newton._src.solvers.feather_pgs.factor.kernels import Clock
 from newton._src.solvers.feather_pgs.factor.walk import WalkTrees
-from newton._src.solvers.feather_pgs.friction_patches import PatchRowLaw
+from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton._src.solvers.feather_pgs.warm_start import (
     ContactCarry,
@@ -24,7 +24,9 @@ from newton._src.solvers.feather_pgs.warm_start import (
     gather_carried_normals,
     prepare_world_impulses,
 )
+from newton.tests import feather_pgs_scenes
 from newton.tests.feather_pgs_law_harness import row_lines
+from newton.tests.feather_pgs_scenes import model_pipeline
 
 
 def step_clock(ratio, device):
@@ -59,22 +61,39 @@ def _build_press():
     return builder.finalize()
 
 
-def _run_press(
-    steps: int,
-    warm_kwargs: dict,
-    contact_matching: str | None = "sticky",
-):
-    """Drive the press to a stall and record per-step contact-impulse sums and speeds.
+def _column_speed(matching: str | None, boxes: int = 8, steps: int = 1440) -> float:
+    """A column of ``boxes`` 0.2 m boxes (1 mm gaps) at rest under 4 sweeps at 1/480 s, collision every step, its
+    contacts matched ``matching`` (warm started) or not (``None``, cold): the fastest box's median speed [m/s] over
+    the last 1.5 s."""
+    builder = feather_pgs_scenes._builder()
+    builder.add_ground_plane(cfg=feather_pgs_scenes._cfg(mu=0.6))
+    for k in range(boxes):
+        feather_pgs_scenes._free_box(builder, (0.0, 0.0, 0.101 + 0.201 * k), mu=0.6)
+    model = builder.finalize()
+    pipeline = model_pipeline(model, matching) if matching else newton.CollisionPipeline(model)
+    solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=4)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    speeds = []
+    for step in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 480.0)
+        state_0, state_1 = state_1, state_0
+        if step >= steps - 720 and step % 30 == 29:
+            speeds.append(np.linalg.norm(state_0.body_qd.numpy()[:, :3], axis=1).max())
+    return float(np.median(speeds))
+
+
+def _run_press(steps: int, contact_matching: str | None = "sticky"):
+    """Drive the press to a stall and record per-step contact-impulse sums and speeds: warm where its contacts carry
+    identity (``contact_matching``), cold without. The pipeline is made after the solver: its first step plans the
+    warm start anew.
 
     Returns (impulse_sum_per_step, |joint_qd|_per_step, final_state).
     """
     model = _build_press()
-    solver = newton.solvers.SolverFeatherPGS(
-        model,
-        pgs_iterations=8,
-        pgs_beta=0.1,
-        **warm_kwargs,
-    )
+    solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8, pgs_beta=0.1)
     pipeline_kwargs = {} if contact_matching is None else {"contact_matching": contact_matching}
     pipeline = newton.CollisionPipeline(model, **pipeline_kwargs, growable_contacts=True)
     contacts = pipeline.contacts()
@@ -97,6 +116,24 @@ def _run_press(
         impulse_sums[i] = np.abs(lam[rows == ROW_CONTACT]).sum()
         speeds[i] = np.abs(state_0.joint_qd.numpy()[0])
     return impulse_sums, speeds, state_0
+
+
+GATHER_DT = 1.0 / 240.0
+"""The step the gather tests seed (:func:`gather_rows`)."""
+
+
+def hard_share(beta=0.2, dt=GATHER_DT):
+    """The share a hard contact row at push-out factor ``beta`` carries (:func:`.warm_start.carry_share`), ``1 / (1 +
+    beta)``, as the kernel forms it in float32: ``1 / (1 + dt (beta / dt))``."""
+    f = np.float32
+    rate = (f(1.0) * f(beta)) * (f(1.0) / f(dt))
+    return f(1.0) / (f(1.0) + f(dt) * rate)
+
+
+def carried(impulses, ratio=1.0):
+    """The rows the gather seeds from carried ``impulses`` at the step ratio ``ratio``: each hard row's share
+    (:func:`hard_share`) of each, as the kernel forms it in float32."""
+    return (hard_share() * np.float32(ratio)) * np.asarray(impulses, np.float32)
 
 
 def carry_of(prev_impulses, prev_types, prev_slots, device="cpu", normal=(0.0, 0.0, 1.0)):
@@ -139,15 +176,25 @@ def gather_rows(
     current_types,
     current_slots,
     match_indices,
-    decay=1.0,
     dt_scale=1.0,
     kept=False,
+    stiffness=None,
+    damping=0.0,
     device="cpu",
 ):
     """Carry a step's contacts (:func:`carry_of`), then launch the one identity gather over the next step's contacts,
     at ``current_slots`` of world 0's line (either row class: one row index), and return the line it seeded. ``kept``:
-    the next step keeps the carried step's contact set (a substep of the same collision pass)."""
+    the next step keeps the carried step's contact set (a substep of the same collision pass). The contacts touch
+    between static shapes (gap zero) at :data:`GATHER_DT`, hard rows at push-out factor 0.2, or material rows of
+    spring ``stiffness`` and dashpot ``damping``."""
     n = len(current_slots)
+    patches = FrictionPatches()
+    patches.record = wp.zeros(n, dtype=FrictionRecord, device=device)
+    law = PatchRowLaw()
+    law.patches = patches
+    material = {}
+    if stiffness is not None:
+        material = {"material": 1, "stiffness": [stiffness] * n, "damping": [damping] * n}
     impulses = wp.zeros((1, len(current_types)), dtype=wp.float32, device=device)
     wp.launch(
         gather_carried_normals,
@@ -167,11 +214,27 @@ def gather_rows(
             carry_of(prev_impulses, prev_types, prev_slots, device),
             row_lines(device),
             wp.array([current_types], dtype=wp.int32, device=device),
-            decay,
             step_clock(dt_scale, device),
             # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
-            field_group.upload(ContactInput, device, art0=[-1] * n, art1=[-1] * n),
-            PatchRowLaw(),
+            field_group.upload(
+                ContactInput,
+                device,
+                art0=[-1] * n,
+                art1=[-1] * n,
+                shape0=[-1] * n,
+                shape1=[-1] * n,
+                point0=wp.zeros(n, dtype=wp.vec3, device=device),
+                point1=wp.zeros(n, dtype=wp.vec3, device=device),
+                normal=wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
+                margin0=[0.0] * n,
+                margin1=[0.0] * n,
+                point_share=[0.0] * n,
+                beta=0.2,
+                dt=GATHER_DT,
+                speculative_scale=1.0,
+                **material,
+            ),
+            law,
             WalkTrees(),
             wp.zeros(1, dtype=wp.int32, device=device),
         ],
@@ -216,7 +279,7 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
             current_slots=[0, 3],
             match_indices=[0, 1],
         )
-        np.testing.assert_array_equal(got, np.array([11.0, 0.0, 0.0, 55.0, 0.0, 0.0], dtype=np.float32))
+        np.testing.assert_array_equal(got, carried([11.0, 0.0, 0.0, 55.0, 0.0, 0.0]))
 
         # A: 3 -> 1 rows, B: 1 -> 3 rows. A's previous second tangent lands at
         # B's current first tangent by raw offset and must not be written there.
@@ -228,7 +291,7 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
             current_slots=[0, 1],
             match_indices=[0, 1],
         )
-        np.testing.assert_array_equal(got, np.array([11.0, 55.0, 0.0, 0.0], dtype=np.float32))
+        np.testing.assert_array_equal(got, carried([11.0, 55.0, 0.0, 0.0]))
 
         # A: 1 -> 3 rows, B: 3 -> 1 rows. A's second destination tangent
         # overlaps B's previous first tangent and must stay cold.
@@ -240,7 +303,7 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
             current_slots=[0, 3],
             match_indices=[0, 1],
         )
-        np.testing.assert_array_equal(got, np.array([11.0, 0.0, 0.0, 55.0], dtype=np.float32))
+        np.testing.assert_array_equal(got, carried([11.0, 0.0, 0.0, 55.0]))
 
     def test_slot_churn_uses_identity_and_scales_dt(self):
         """Contact-order and slot churn follows match identity, not row index."""
@@ -252,10 +315,9 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
             current_types=[dead, c, dead, dead, c],
             current_slots=[1, 4],  # current sorted contacts B, A
             match_indices=[1, 0],
-            decay=0.5,
             dt_scale=4.0,
         )
-        np.testing.assert_array_equal(got, np.array([0.0, 110.0, 0.0, 0.0, 22.0], dtype=np.float32))
+        np.testing.assert_array_equal(got, carried([0.0, 55.0, 0.0, 0.0, 11.0], ratio=4.0))
 
     def test_kept_contact_set_reads_its_own_record(self):
         """On a step that keeps the last step's contact set (a substep of the same collision pass), each contact reads
@@ -270,32 +332,66 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
             match_indices=[1, -1],  # the pass's match into the previous pass
             kept=True,
         )
-        np.testing.assert_array_equal(got, np.array([55.0, 0.0, 0.0, 0.0, 11.0], dtype=np.float32))
+        np.testing.assert_array_equal(got, carried([55.0, 0.0, 0.0, 0.0, 11.0]))
 
-    def test_constructor_layout_and_decay_validation(self):
-        parameters = tuple(inspect.signature(newton.solvers.SolverFeatherPGS).parameters)
-        start = parameters.index("pgs_warmstart")
-        self.assertEqual(parameters[start : start + 2], ("pgs_warmstart", "mf_max_constraints"))
-        self.assertGreater(
-            parameters.index("pgs_warmstart_decay"), parameters.index("articulation_pair_contact_gap_gate")
+    def test_the_share_is_the_rows_law(self):
+        """A carried contact starts from the share its row law keeps stable, 1 / (1 + dt rho) with rho its normal row's
+        gap rate: a hard row at push-out factor 0.2 carries 1/1.2 of its impulse, a material row the share of its
+        spring's rate k / (dt k + c)."""
+        c = ROW_CONTACT
+        got = gather_rows(
+            prev_impulses=[6.0], prev_types=[c], prev_slots=[0], current_types=[c], current_slots=[0], match_indices=[0]
         )
+        self.assertAlmostEqual(float(got[0]), 6.0 / 1.2, delta=1.0e-5)
+        k, damping = 2.0e4, 40.0
+        got = gather_rows(
+            prev_impulses=[6.0],
+            prev_types=[c],
+            prev_slots=[0],
+            current_types=[c],
+            current_slots=[0],
+            match_indices=[0],
+            stiffness=k,
+            damping=damping,
+        )
+        rate = k / (GATHER_DT * k + damping)
+        self.assertAlmostEqual(float(got[0]), 6.0 / (1.0 + GATHER_DT * rate), delta=1.0e-5)
 
-        model = newton.ModelBuilder().finalize(device="cpu")
-        for value in (-1.0, float("inf"), float("nan")):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                newton.solvers.SolverFeatherPGS(model, pgs_warmstart_decay=value)
-
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_warmstart=True, pgs_warmstart_decay=0.25)
-        self.assertEqual(solver.options.pgs_warmstart_decay, 0.25)
+    def test_contact_identity_decides_the_warm_start(self):
+        """No option turns the warm start on or scales it: the model's pipeline decides it at construction, and a step
+        whose contacts differ in identity plans anew (the carry starts cold there)."""
+        parameters = tuple(inspect.signature(newton.solvers.SolverFeatherPGS).parameters)
+        self.assertNotIn("pgs_warmstart", parameters)
+        self.assertNotIn("pgs_warmstart_decay", parameters)
+        model = _build_press()
+        solver = newton.solvers.SolverFeatherPGS(model)
+        self.assertFalse(solver.options.contact_identity)
+        model_pipeline(_build_press())  # another model's pipeline decides nothing here
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        self.assertTrue(solver.options.contact_identity)
+        self.assertTrue(solver.get_path_selection()["routes"]["laws"]["warm_start"])
+        cold = newton.CollisionPipeline(model)
+        contacts = cold.contacts()
+        cold.collide(state_1, contacts)
+        solver.step(state_1, state_0, model.control(), contacts, 1.0 / 240.0)
+        self.assertFalse(solver.options.contact_identity)
+        model = _build_press()
+        model_pipeline(model, "latest")
+        self.assertTrue(newton.solvers.SolverFeatherPGS(model).options.contact_identity)
 
     def test_contacts_none_is_valid(self):
         model = newton.ModelBuilder().finalize(device="cpu")
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_warmstart=True)
+        model_pipeline(model)
+        solver = newton.solvers.SolverFeatherPGS(model)
         solver.step(model.state(), model.state(), model.control(), None, 1.0 / 60.0)
 
     def test_identity_carry_holds_the_press(self):
         """The identity carry holds the press on the dense-row route."""
-        impulses, speeds, _ = _run_press(120, {"pgs_warmstart": True})
+        impulses, speeds, _ = _run_press(120)
         self.assertGreater(float(impulses[-1]), 0.0)
         self.assertLess(float(np.ptp(impulses[-10:])), 1.0e-5)
         self.assertLess(float(speeds[-10:].max()), 1.0e-4)
@@ -314,11 +410,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         model = builder.finalize()
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="sticky", growable_contacts=True)
         contacts = pipeline.contacts()
-        solver = newton.solvers.SolverFeatherPGS(
-            model,
-            pgs_iterations=8,
-            pgs_warmstart=True,
-        )
+        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8)
         state_0, state_1 = model.state(), model.state()
         control = model.control()
 
@@ -359,7 +451,8 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         a_slot = int(slots[a_contact])
         self.assertNotEqual(b_slot, old_slot, "test did not produce actual solver-slot churn")
         impulses = solver.placement.impulses.numpy()[0]
-        self.assertAlmostEqual(float(impulses[b_slot]), old_impulse, delta=1.0e-6)
+        share = 1.0 / (1.0 + solver.options.pgs_beta)
+        self.assertAlmostEqual(float(impulses[b_slot]), share * old_impulse, delta=1.0e-6)
         self.assertEqual(float(impulses[a_slot]), 0.0)
 
     def test_substeps_of_one_pass_carry_by_own_index(self):
@@ -376,7 +469,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         model = builder.finalize()
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="sticky", growable_contacts=True)
         contacts = pipeline.contacts()
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8, pgs_warmstart=True)
+        solver = newton.solvers.SolverFeatherPGS(model, pgs_iterations=8)
         state_0, state_1 = model.state(), model.state()
         control = model.control()
         dt = 1.0 / 240.0
@@ -397,18 +490,20 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         match = contacts.rigid_contact_match_index.numpy()[:count]
         self.assertEqual(int(match[b_contact]), a_contact, "test did not shift the persistent contact's index")
         solver.step(state_1, state_0, control, contacts, dt)
-        carried = solver.placement.carry_impulse.numpy()[:count].copy()
-        self.assertGreater(carried[a_contact], 2.0 * carried[b_contact], "the two contacts' loads must differ")
+        kept = solver.placement.carry_impulse.numpy()[:count].copy()
+        self.assertGreater(kept[a_contact], 2.0 * kept[b_contact], "the two contacts' loads must differ")
 
-        # The pass's second step, seeded only (no sweep): each contact's normal row holds its own carried impulse.
+        # The pass's second step, seeded only (no sweep): each contact's normal row holds its row law's share of its
+        # own carried impulse.
         solver.options = solver.laws.options = solver.factor.options = solver.placement.options = (
             solver.sweep.options
         ) = dataclasses.replace(solver.options, pgs_iterations=0)
         solver.step(state_0, state_1, control, contacts, dt)
         slots = solver.placement.contact_slot.numpy()[:count]
         impulses = solver.placement.impulses.numpy()[0]
-        self.assertAlmostEqual(float(impulses[slots[a_contact]]), float(carried[a_contact]), delta=1.0e-6)
-        self.assertAlmostEqual(float(impulses[slots[b_contact]]), float(carried[b_contact]), delta=1.0e-6)
+        for contact in (a_contact, b_contact):
+            share = 1.0 / (1.0 + solver.options.pgs_beta)
+            self.assertAlmostEqual(float(impulses[slots[contact]]), share * float(kept[contact]), delta=1.0e-6)
 
     def test_identity_warmstart_holds_static_press(self):
         """Identity warm start keeps a stalled press at the cold equilibrium.
@@ -425,8 +520,8 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         steps = 240
         stall = slice(120, None)  # well past touchdown + transient
 
-        lam_cold, _speed_cold, _ = _run_press(steps, {})
-        lam_warm, speed_warm, state = _run_press(steps, {"pgs_warmstart": True})
+        lam_cold, _speed_cold, _ = _run_press(steps, None)
+        lam_warm, speed_warm, state = _run_press(steps)
 
         self.assertTrue(np.isfinite(state.body_q.numpy()).all())
 
@@ -434,7 +529,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         warm_end = lam_warm[-10:].mean()
 
         # The solver installs carried impulses into the starting velocity
-        # (_stage6_apply_impulses_world under pgs_warmstart), so warm and cold
+        # (the seed pass, under the warm start), so warm and cold
         # must share an equilibrium. A duplicated velocity install shows
         # up here as a halved impulse ledger (measured 0.5x when the matched
         # path folded the seed a second time); a missing install shows up as an
@@ -449,34 +544,33 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
             f"press not quiet under warm start (peak |qd| {speed_warm[stall].max():.3f} m/s)",
         )
 
+    def test_carried_column_rests(self):
+        """A column of eight boxes rests calmer warm started at its rows' share than cold: its slowest motions do not
+        grow below the share's bound (:func:`.warm_start.carry_share`). Measured on the RTX PRO 6000, the fastest box
+        after 1.5 s: 0.0011 m/s warm, 0.0063 cold, 0.087 with the full carry (STUDY39). The CPU's cold column rests
+        differently (1.2e-5 m/s against 1.1e-3 warm), so the test is the GPU's."""
+        warm = _column_speed("sticky")
+        cold = _column_speed(None)
+        self.assertLess(warm, cold)
+        self.assertLess(warm, 0.0087, "a tenth of the full carry's 0.087 m/s")
+
     def test_identity_warmstart_matches_cold_equilibrium(self):
         """The matched warm start converges to the cold solve's stall pose, not a new one.
 
         Warm starting changes the sweep's starting point, never the physics: at
         the stall both runs must agree on the joint position to sub-millimetre.
         """
-        _, _, state_cold = _run_press(240, {})
-        _, _, state_warm = _run_press(240, {"pgs_warmstart": True})
+        _, _, state_cold = _run_press(240, None)
+        _, _, state_warm = _run_press(240)
         q_cold = float(state_cold.joint_q.numpy()[0])
         q_warm = float(state_warm.joint_q.numpy()[0])
         self.assertAlmostEqual(q_warm, q_cold, delta=1.0e-3)
 
-    def test_identity_warmstart_requires_contact_matching(self):
-        """Stepping warm start with unmatched contacts raises.
-
-        The identity gather needs ``Contacts.rigid_contact_match_index``; a
-        pipeline built without ``contact_matching`` must fail loudly rather than
-        silently reusing impulses by raw slot index.
-        """
-        with self.assertRaises(NotImplementedError):
-            _run_press(3, {"pgs_warmstart": True}, contact_matching=None)
-
-    def test_single_flag_enables_dense_and_mf_carry(self):
-        """pgs_warmstart=True is the single all-contact warm-start mode."""
-        model = _build_press()
-        solver = newton.solvers.SolverFeatherPGS(model, pgs_warmstart=True, pgs_iterations=4)
-        self.assertTrue(solver.options.pgs_warmstart)
-        self.assertTrue(solver.options.pgs_warmstart)
+    def test_contacts_without_identity_start_cold(self):
+        """A pipeline without matching gives its contacts no identity: the press runs cold, without the carry."""
+        impulses, _, state = _run_press(120, contact_matching=None)
+        self.assertTrue(np.isfinite(state.body_q.numpy()).all())
+        self.assertGreater(float(impulses[-1]), 0.0)
 
 
 def _seed_alone(solver, pipeline, contacts, states, control, steps: int) -> np.ndarray:
@@ -572,7 +666,7 @@ class TestFeatherPGSSeedPass(unittest.TestCase):
 
     def _run(self, model, pins=None, matching="sticky", **options):
         solver = newton.solvers.SolverFeatherPGS(
-            model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=True, pgs_iterations=4, **options
+            model, pins=pins, mf_max_constraints=16_384, pgs_iterations=4, **options
         )
         pipeline = newton.CollisionPipeline(model, contact_matching=matching)
         states = [model.state(), model.state()]
@@ -622,10 +716,10 @@ class TestFeatherPGSSeedPass(unittest.TestCase):
         for world_group in (True, False):
             with self.subTest(world_group=world_group):
                 model, solver = _figure_pile(
-                    self.device, pins=Pins(world_group=world_group), pgs_warmstart=True, pgs_iterations=4
+                    self.device, pins=Pins(world_group=world_group), matching="sticky", pgs_iterations=4
                 )
                 self.assertIsNotNone(solver.sweep.mf_grouped_kernel, "the pile builds the grouped sweep warm")
-                pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+                pipeline = model._collision_pipeline
                 states = [model.state(), model.state()]
                 du = _seed_alone(solver, pipeline, pipeline.contacts(), states, model.control(), steps=150)
                 self.assertGreater(int(solver.placement.row_groups.colors.numpy()[0]), 0)

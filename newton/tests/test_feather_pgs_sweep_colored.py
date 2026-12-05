@@ -604,7 +604,8 @@ class TestColoredSweep(unittest.TestCase):
         runs = []
         for world_group in (True, False):
             pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
-            solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=warm)
+            pipeline = scenes.model_pipeline(model, "sticky" if warm else "disabled")
+            solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384)
             self.assertEqual(solver.sweep.world_blocks > 1, world_group)
             self.assertEqual("_carried" in solver.sweep.colored_sweep.name, warm)
             self.assertEqual(solver.sweep.colored_group_sweep is not None, world_group)
@@ -613,7 +614,6 @@ class TestColoredSweep(unittest.TestCase):
                 self.assertEqual("_carried" in solver.sweep.colored_group_sweep.name, warm)
                 self.assertIn("_glambda", solver.sweep.colored_group_sweep.name)
                 self.assertIn("_group", solver.sweep.colored_group_sweep.name)
-            pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))
             contacts = pipeline.contacts()
             states = [model.state(), model.state()]
             newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
@@ -825,9 +825,10 @@ class TestColoredSweep(unittest.TestCase):
             runs = []
             for world_group in (True, False):
                 pins = SolverFeatherPGS.Pins(velocity="global", world_group=world_group)
-                solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384, pgs_warmstart=warm)
+                # Warm where the contacts carry identity.
+                pipeline = scenes.model_pipeline(model, "sticky" if warm else "disabled")
+                solver = SolverFeatherPGS(model, pins=pins, mf_max_constraints=16_384)
                 self.assertEqual(solver.sweep.world_blocks > 1, world_group)
-                pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))
                 contacts = pipeline.contacts()
                 states = [model.state(), model.state()]
                 newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])

@@ -21,6 +21,7 @@ from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import region_sweep
 from newton._src.solvers.feather_pgs.solve_policy import QUIET
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
+from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.test_feather_pgs_mixed_tree_free_body import DT
 from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair, check_dense_runs
 
@@ -355,11 +356,12 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
     def _split_records_take_colored_units(self, model, warm: bool):
         poses = []
         for rows in (65_535, 65_536):
-            solver = SolverFeatherPGS(model, mf_max_constraints=rows, pgs_warmstart=warm)
+            # Warm where the contacts carry identity.
+            pipeline = scenes.model_pipeline(model, "sticky" if warm else "disabled")
+            solver = SolverFeatherPGS(model, mf_max_constraints=rows)
             self.assertEqual(solver.placement.split_records, rows > 65_535)
             self.assertIsNone(solver.sweep.regions)
             self.assertIsNotNone(solver.sweep.mf_colored_kernel)
-            pipeline = newton.CollisionPipeline(model, **({"contact_matching": "sticky"} if warm else {}))
             contacts = pipeline.contacts()
             states = [model.state(), model.state()]
             newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])

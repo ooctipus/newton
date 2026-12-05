@@ -1275,7 +1275,7 @@ class TestFeatherPGSFrictionPatches(unittest.TestCase):
             model = builder.finalize()
             solver = newton.solvers.SolverFeatherPGS(model, friction_anchor_beta=0.2, dense_max_constraints=64)
             pipeline = newton.CollisionPipeline(
-                model, rigid_contact_max=64, contact_matching="latest", growable_contacts=True
+                model, rigid_contact_max=64, contact_matching="disabled", growable_contacts=True
             )
             contacts = pipeline.contacts()
             state = model.state()
