@@ -27,6 +27,7 @@ from ..geometry.materials import (
     MaterialPairTable,
     material_pair_key,
 )
+from ..geometry.types import GeoType
 from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .control import Control
@@ -1250,6 +1251,8 @@ class Model:
         """Per-world BVH group roots for shapes, shape ``[world_count + 1]`` (last slot is global)."""
         self.bvh_shape_enabled: wp.array[wp.uint32] | None = None
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
+        self.bvh_single_global_mesh: int = -1
+        """Only enabled global mesh shape, or -1 when the global BVH cannot be bypassed."""
         self._bvh_shape_active_leaves: wp.array[wp.uint32] | None = None
         """:attr:`bvh_shape_enabled` with empty variant rows (see :meth:`select_body_variants`) replaced by ``0xFFFFFFFF``,
         which ray queries skip; updated by :meth:`bvh_build_shapes` and :meth:`bvh_refit_shapes`."""
@@ -2471,6 +2474,13 @@ class Model:
             device=device,
         )
         self.bvh_shape_count_enabled = int(num_enabled.numpy()[0])
+        # Variant rows can disable a shape at runtime, so they always traverse the BVH.
+        self.bvh_single_global_mesh = -1
+        if not self._has_variant_rows:
+            enabled = self.bvh_shape_enabled.numpy()[: self.bvh_shape_count_enabled]
+            global_shapes = enabled[self.shape_world.numpy()[enabled] == -1]
+            if len(global_shapes) == 1 and self.shape_type.numpy()[global_shapes[0]] == GeoType.MESH:
+                self.bvh_single_global_mesh = int(global_shapes[0])
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
         # Leaves of empty shapes stay in the BVH; ray queries read a copy masked per refit.
         self._bvh_shape_active_leaves = wp.empty_like(self.bvh_shape_enabled)

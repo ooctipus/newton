@@ -925,7 +925,7 @@ def intersect_ray(
     *,
     ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array[wp.vec3],
-    ray_worlds: wp.array[wp.int32],
+    ray_worlds: wp.array[wp.int32] | int,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
@@ -957,8 +957,10 @@ def intersect_ray(
         ray_origins: Ray origins in world space [m], shape [ray_count, 3].
         ray_directions: Ray directions in world space, shape [ray_count, 3].
             Values must be normalized and nonzero.
-        ray_worlds: Per-ray world index, shape [ray_count]. Use ``-1`` for the
-            global world.
+        ray_worlds: Per-ray world indices, shape [ray_count], or one integer shared
+            by all rays. Use ``-1`` for the global world. A shared global-world query
+            bypasses the shape BVH when it contains exactly one enabled mesh and the
+            model has no body variant rows. The OptiX backend requires per-ray indices.
         enable_global_world: Whether to enable global world raycasting.
         out_dist: Optional output hit distances [m], shape [ray_count]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [ray_count]. ``-1`` on miss.
@@ -977,7 +979,10 @@ def intersect_ray(
 
     if backend not in ("warp", "optix"):
         raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+    constant_world = ray_worlds if isinstance(ray_worlds, int) else None
     if backend == "optix":
+        if constant_world is not None:
+            raise ValueError("The OptiX backend requires per-ray world indices")
         try:
             from .optix import intersect_rays  # noqa: PLC0415
         except ImportError as exc:
@@ -1017,6 +1022,7 @@ def intersect_ray(
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
+    single_mesh = model.bvh_single_global_mesh if constant_world == -1 else -1
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1039,13 +1045,35 @@ def intersect_ray(
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
 
+        if wp.static(single_mesh >= 0):
+            mesh_shape = wp.static(single_mesh)
+            transform = shape_transform_world[mesh_shape]
+            local_origin, local_direction = map_ray_to_local(transform, origin, direction, shape_scale[mesh_shape])
+            distance, normal, _u, _v, _face = ray_intersect_mesh(
+                local_origin, local_direction, shape_scale[mesh_shape], shape_source_ptr[mesh_shape], False, float(MAXVAL)
+            )
+            if wp.static(write_dist):
+                out_dist[rayid] = distance
+            if wp.static(write_shape_id):
+                out_shape_id[rayid] = wp.where(distance >= 0.0, mesh_shape, -1)
+            if wp.static(write_normal):
+                out_normal[rayid] = wp.where(
+                    distance >= 0.0, wp.normalize(wp.transform_vector(transform, normal)), wp.vec3(0.0)
+                )
+            return
+
         min_dist = float(MAXVAL)
         min_shape_id = wp.int32(-1)
         min_normal = wp.vec3(0.0)
 
         # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
         for i in range(wp.static(2 if enable_global_world else 1)):
-            groupid = ray_world[rayid] if i == 0 else bvh_shapes_group_roots.shape[0] - 1
+            own_world = wp.int32(0)
+            if wp.static(constant_world is not None):
+                own_world = wp.static(constant_world)
+            else:
+                own_world = ray_world[rayid]
+            groupid = own_world if i == 0 else bvh_shapes_group_roots.shape[0] - 1
 
             bvh_root = bvh_shapes_group_roots[groupid]
             if bvh_root < 0:
@@ -1109,7 +1137,7 @@ def intersect_ray(
             model.shape_source_ptr,
             ray_origins,
             ray_directions,
-            ray_worlds,
+            ray_worlds if constant_world is None else None,
         ],
         outputs=[
             out_dist,
