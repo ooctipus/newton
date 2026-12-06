@@ -922,8 +922,9 @@ class TreeFactor:
         )
         self.turn_moments = wp.zeros(turning.size, dtype=wp.vec3, device=device)
         self.turn_tau = wp.zeros(max(1, int(model.joint_dof_count)), dtype=wp.float32, device=device)
-        # The prediction waits for the turns' forces: their stream goes first beside the refreshes.
-        self.turn_beside = execution.Beside(device, priority=-1)
+        # The prediction waits for the turns' forces, which run beside the refreshes at the default priority: at high
+        # priority (kept inside captured graphs) they made the 1,024-robot warehouse 0.6% and fan 8 1.1% slower.
+        self.turn_beside = execution.Beside(device)
 
     def turn_forces(self, state_in, dt: float) -> None:
         """The turning joints' gyroscopic moments as coordinate forces (from FK/ID's columns, for the prediction): each

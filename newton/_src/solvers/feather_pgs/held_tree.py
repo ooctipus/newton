@@ -26,13 +26,14 @@ from types import SimpleNamespace
 import numpy as np
 import warp as wp
 
-from ...core.execution import Beside
+from ...core import memory
+from ...core.execution import Beside, Work, shape
 from ...core.host_unique import distinct
 from . import coordinate_trees, field_group, host_index
 from .device_proof import DeviceProof
 from .tree_kinetic_owner import TreeKineticState, proof_runs
 from .tree_kinetic_plan import index_tables, make_plan, one_table, tree_joints
-from .tree_kinetic_state import GroupTrees, HeldResponse
+from .tree_kinetic_state import HELD_REGISTERS, GroupTrees, HeldResponse
 from .tree_plan import TreePlan, local_parents
 
 
@@ -605,9 +606,38 @@ class HeldTree:
             )
             operator.kinetic_state = state
             self.groups.append(state)
-        # The groups own disjoint trees, so a phase's launches of different groups commute: every group after the first
-        # runs beside the step's stream on its own (:meth:`_each`), and a phase lasts its longest group's chain.
-        self.besides = tuple(Beside(solver.model.device) for _ in self.groups[1:])
+        self.streams = self._streams(solver.model.device)
+
+    def _streams(self, device) -> tuple:
+        """Each group with the stream its phases launch on, in launch order: ``None`` for the step's stream, else a
+        :class:`~newton._src.core.execution.Beside`.
+
+        The groups own disjoint trees, so a phase's launches of different groups commute: the first group runs on the
+        step's stream, every other beside it on its own (:meth:`_each`), and a phase lasts its longest group's chain. A
+        group the device holds at once (its launch's blocks within the multiprocessors' residency at
+        :data:`HELD_REGISTERS`) is bound by its chain of dependent launches; a wider group's blocks queue for the
+        multiprocessors. Where both kinds meet, the narrow groups go first, beside at high priority, so a narrow
+        chain's next launch never waits in the block dispatcher behind a wide group's blocks (the 1,024-robot
+        warehouse: the robots' 13-block walk behind its 27,738 free bodies' 13,869-block grids); the wide groups
+        follow as before."""
+        found = memory.device(device)
+        narrow = [False] * len(self.groups)
+        if found.cuda:
+            for i, group in enumerate(self.groups):
+                if group is not self.coordinate_trees:
+                    layout = group.layout
+                    launch = shape(
+                        Work(group.group_count, lanes=layout.lanes, block=layout.block, registers=HELD_REGISTERS), found
+                    )
+                    narrow[i] = launch.grid <= launch.blocks_per_sm * found.sms
+        if all(narrow) or not any(narrow):
+            narrow = [False] * len(self.groups)
+        first = [group for group, fits in zip(self.groups, narrow, strict=True) if fits]
+        wide = [group for group, fits in zip(self.groups, narrow, strict=True) if not fits]
+        return (
+            *((group, Beside(device, priority=-1)) for group in first),
+            *((group, None if i == 0 else Beside(device)) for i, group in enumerate(wide)),
+        )
 
     @property
     def reasons(self) -> tuple:
@@ -687,19 +717,21 @@ class HeldTree:
             group.invalidate(world_mask)
 
     def _each(self, phase) -> None:
-        """``phase(group)`` for every group, side by side: the first group's launches on the step's stream, every other
-        group's beside it on a stream of its own (:class:`~newton._src.core.execution.Beside`: event edges in a
-        captured graph), each forked where the phase starts and joined before its readers. A model of one group
+        """``phase(group)`` for every group, side by side, each on its stream (:meth:`_streams`): one on the step's
+        stream, every other beside it on a stream of its own (:class:`~newton._src.core.execution.Beside`: event edges
+        in a captured graph), each forked where the phase starts and joined before its readers. A model of one group
         launches as it did; the CPU runs the groups in line, in their order. No group reads a word another group's
         phase writes (each owns its trees' coordinates, bodies and caches; the walk's status word is raised
         atomically), so the groups' order is free and the result the same."""
-        for beside in self.besides:
+        besides = [beside for _, beside in self.streams if beside is not None]
+        for beside in besides:
             beside.fork()
-        for group in self.groups[:1]:
-            phase(group)
-        for beside, group in zip(self.besides, self.groups[1:], strict=True):
-            beside.run(partial(phase, group))
-        for beside in self.besides:
+        for group, beside in self.streams:
+            if beside is None:
+                phase(group)
+            else:
+                beside.run(partial(phase, group))
+        for beside in besides:
             beside.join()
 
     def begin(self, state, augmented, dt, *, state_out=None):
