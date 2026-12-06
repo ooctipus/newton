@@ -1122,7 +1122,10 @@ _CLASS_SIDE = (
         const int cls = CLASS_OF(sink.classes, e0, e1), base = count;
         count += LOAD_inputs(sink.classes.class_count.data + cls);
         side_class[side] = cls;
-        int at = -1;
+        // A body side of one seed has its body's root path as its class, which its walk descends a coordinate at a
+        // time: each footprint takes the next entry down from the class's last. Other sides find theirs in the class.
+        const bool path = seeds == 1 && !covector;
+        int at = path ? count - base : -1;
         // Two seeds on one tree add where their paths meet, then the rows are re-read for their norms.
         const bool add = seeds > 1;
         if (add) reread = true;
@@ -1165,7 +1168,8 @@ def packed_walker(
     tree = _CLASS_TREE if len(tables) > 1 else ""
     if classes:
         start, side_text = _CLASS_START, substitute(_CLASS_SIDE, tree=tree)
-        rank, release, close = "base + CLASS_NEXT(sink.classes, cls, at, c)", _CLASS_RELEASE, _CLASS_CLOSE
+        rank = "base + (path ? --at : CLASS_NEXT(sink.classes, cls, at, c))"
+        release, close = _CLASS_RELEASE, _CLASS_CLOSE
     else:
         start, rank, release, close = _PACKED_START, "base + c", _PACKED_RELEASE, ""
         side_text = substitute(
