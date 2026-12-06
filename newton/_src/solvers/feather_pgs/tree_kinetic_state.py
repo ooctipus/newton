@@ -43,6 +43,7 @@ from .factor.walk import (
 from .field_group import Field
 from .kernel_template import KernelTemplate, items, python_kernel
 from .publication_data import PublicationData
+from .sleep import HELD_SUBSTEPS
 from .spatial_laws import (
     GEOMETRY_REQUEST,
     INERTIA_CHANNELS,
@@ -136,9 +137,14 @@ GROUP_TREES = (
     Field("art_dof_start", wp.int32, ("articulation",), owner="forest", attr="articulation_dof_start"),
     Field("art_joint_start", wp.int32, ("articulation_bound",), owner="model", attr="articulation_start"),
     Field("joint_child", wp.int32, ("joint",), owner="model"),
+    Field("rest_slot", wp.int32, ("art",), owner="step"),
+    Field("tree_asleep", wp.int32, ("slot",), owner="sleep"),
+    Field("asleep_substeps", wp.int32, ("slot",), owner="sleep"),
 )
 """A held group's trees: each group's articulation and its world, the articulations' first coordinate and joint, the
-joints' bodies and the template tree's joint of each coordinate."""
+joints' bodies and the template tree's joint of each coordinate; where a tree can rest (:attr:`.TreeLayout.rests`),
+each group's slot in the rest law (``-1`` where it never rests) and the law's state and asleep substeps by slot."""
+
 
 GroupTrees = field_group.struct("GroupTrees", GROUP_TREES, __name__)
 
@@ -372,6 +378,31 @@ class HeldSchedules:
         return "_" + "_".join(s.value for s in (self.pose, self.motion, self.reduce))
 
 
+@wp.func
+def _held(p: GroupTrees, group: int) -> int:
+    """Whether ``group``'s tree is asleep since :data:`.sleep.HELD_SUBSTEPS` substeps (:func:`rest_exit`)."""
+    slot = p.rest_slot[group]
+    if slot < 0:
+        return 0
+    if p.tree_asleep[slot] < 0:
+        return 0
+    return wp.where(p.asleep_substeps[slot] >= HELD_SUBSTEPS, 1, 0)
+
+
+def rest_exit(layout: TreeLayout) -> str:
+    """A held repair's, force's, walk's or predictor's exit, before any load of its tree, where the tree is asleep
+    since :data:`.sleep.HELD_SUBSTEPS` substeps (a group whose trees can rest, :attr:`.TreeLayout.rests`; none
+    elsewhere): its velocity is held at zero, so every such pass of it would write what is there. Its finish runs (it
+    writes the caller's output bank). It runs again from the substep it wakes in, whose repair compares the banks with
+    the state its last finish stamped."""
+    if not layout.rests:
+        return ""
+    return (
+        "{const int slot=p.rest_slot.data[group];"
+        f"if(slot>=0&&p.tree_asleep.data[slot]>=0&&p.asleep_substeps.data[slot]>={HELD_SUBSTEPS})return;}}"
+    )
+
+
 def held_lanes(tree: TreePlan, groups: int, device: Device) -> int:
     """Threads per tree of a held group of ``groups`` trees shaped like ``tree`` on ``device``, from the tree's data.
 
@@ -385,7 +416,9 @@ def held_lanes(tree: TreePlan, groups: int, device: Device) -> int:
     every lane runs its chain of loads, so the trees in flight set its kernels' time. The held finish's
     :data:`HELD_REGISTERS` keep 16 warps a multiprocessor whatever the block, so the group takes the most lanes, up to
     its coordinates, that keep every tree in one wave (``Use.FEED``), down to one (32 trees a warp); bitwise with
-    eight (test_feather_pgs_tree_stages). Measured (11 kinematic and 10 free boxes a world, every held kernel of both
+    eight (test_feather_pgs_tree_stages). Its lanes are the rule's, not widened to fill whole blocks: the launch
+    guards its last block's tail (a divisibility-widened count gave the 1,024-robot warehouse's 27,738 free bodies,
+    2 x 13,869, 16 lanes a body and 13,869 blocks a launch, where the rule takes 2). Measured (11 kinematic and 10 free boxes a world, every held kernel of both
     groups, one lane against eight): at 8,192 worlds on the GB300 the prescribed group 132 to 63 us, the free boxes
     233 to 129; on the PRO 114 to 78 and 201 to 144 (two lanes 134); at 16,384 one-box worlds on the PRO 66 us at
     eight lanes, 58 at one, 52 at four (the fit's); at 64 worlds eight lanes fastest (the fit's).
@@ -395,9 +428,8 @@ def held_lanes(tree: TreePlan, groups: int, device: Device) -> int:
         return 64 if tree.count > 32 else 32
     if tree.count == 1:
         work = Work(groups, Use.FEED, width=int(tree.dof_start[-1]), least=1, block=32, registers=HELD_REGISTERS)
-    else:
-        work = Work(groups, Use.SCAN, width=tree.count, least=8, most=64)
-    lanes = shape(work, device).lanes
+        return shape(work, device).lanes
+    lanes = shape(Work(groups, Use.SCAN, width=tree.count, least=8, most=64), device).lanes
     while lanes < 32 and groups % (32 // lanes):
         lanes *= 2
     return lanes
@@ -416,7 +448,7 @@ def held_stage(layout: TreeLayout, groups: int, device: Device) -> TreeLayout:
     """``layout`` with its state's place on ``device``: :func:`~.memory.stage` on its launch, at :data:`HELD_HIDING`."""
     state = memory.Buffer("values_all", "float", layout.total * layout.pack, alternative=memory.Place.GLOBAL)
     shared = memory.Staging((state,))
-    work = Work(groups // layout.pack, lanes=layout.block, block=layout.block, shared=shared, hiding=HELD_HIDING)
+    work = Work(-(-groups // layout.pack), lanes=layout.block, block=layout.block, shared=shared, hiding=HELD_HIDING)
     return dataclasses.replace(layout, staged=state.name in shape(work, device).staging)
 
 
@@ -561,6 +593,8 @@ _FORCE = cached_force.ForceOperands(
 )
 
 _HALF = r"""
+    if(group>=p.group_to_art.shape[0])return;
+    $REST_EXIT
     const int art=p.group_to_art.data[group];
     const int ds=p.art_dof_start.data[art],js=p.art_joint_start.data[art];
     const int lane=LANE,stride=STRIDE;
@@ -1094,6 +1128,12 @@ def get_state_kernel(
         if g.stride == 1 and logical_lane != lanes[2]:
             return g
         g.group = block * wp.static(pack) + lanes[2]
+        # The last block's tail past the group's trees (a one-body group's lanes need not divide it).
+        if g.group >= p.group_to_art.shape[0]:
+            return g
+        if wp.static(layout.rests and not finish):
+            if _held(p, g.group) != 0:
+                return g
         g.art = p.group_to_art[g.group]
         g.ds = p.art_dof_start[g.art]
         g.js = p.art_joint_start[g.art]
@@ -1518,6 +1558,8 @@ def get_state_kernel(
         name += "_diagonal"
     if two_half:
         name += "_halves"
+    if layout.rests:
+        name += "_rests"
     if twist_roots:
         name += "_twists"
     return python_kernel(kinetic_state, name)
@@ -2064,6 +2106,8 @@ def _predictor_name(prefix: str, layout: TreeLayout, schedules: HeldSchedules | 
         name += schedules.tag
     if response != "sparse":
         name += "_" + response
+    if layout.rests:
+        name += "_rests"
     walked = tuple(cls for cls in classes if cls is not None)
     return name + "_w" + hashlib.sha256(repr(walked).encode()).hexdigest()[:8]
 
@@ -2074,6 +2118,7 @@ def _half_kernel(prefix, schedules, layout, response, classes, flag, body, prelu
 
     source = layout.native(
         _HALF + body,
+        REST_EXIT=rest_exit(layout),
         preludes=(*SPATIAL.preludes(), STATUS_CLOCK, SHARED_STORAGE, *preludes),
         SCRATCH=_placed_block(layout, "s", layout.sizes()["PRED_SCRATCH"]),
         FLAG_STAGE=f"{_packed(layout, flag, 'int', 1)}int& {flag}={flag}_all[SUB];",
@@ -2160,6 +2205,7 @@ def get_force_kernel(
 
 _WALK_SOLVE = r"""    const int group = tid / $ROOT_COUNT, r = tid - group * $ROOT_COUNT;
     if (group >= groups) return;
+    $REST_EXIT
     const int art = p.group_to_art.data[group];
     switch (r) {
 $ROOTS
@@ -2223,7 +2269,9 @@ def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
     return KernelTemplate(
         _predictor_name("tree_kinetic_walk", layout, None, "sparse", classes),
         (("groups", int), ("p", GroupTrees), ("plan", HeldPlan), ("walk", WalkTrees), ("trial", TrialWords)),
-        substitute(_WALK_SOLVE, ROOT_COUNT=len(_walk_roots(layout)), ROOTS="\n".join(cases)),
+        substitute(
+            _WALK_SOLVE, ROOT_COUNT=len(_walk_roots(layout)), ROOTS="\n".join(cases), REST_EXIT=rest_exit(layout)
+        ),
         items("tid", flat=True),
         preludes=(walk_down_prelude(walked_classes, WALK_UNROLL),) if walked_classes else (),
         dual=True,

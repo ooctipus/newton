@@ -61,6 +61,14 @@ QUIET_SUBSTEPS = 16
 STICK = 0.9
 """A tree's contacts stick while their friction force stays within this share of their cone."""
 
+HELD_SUBSTEPS = wp.constant(2)
+"""Substeps since an asleep tree fell asleep (``asleep_substeps``) after which its held repair, force, walk and
+predictor pass it (:func:`.tree_kinetic_state.rest_exit`): its velocity is held at zero and every one of them would
+write what it holds. Its finish runs on: it writes the caller's output bank, which need not hold the input's words
+(the PhoenX runner steps through three banks), and the first finish after it falls asleep rounds its velocity
+``qd + (0 - qd) / dt * dt`` to a residual (1.8e-15 m/s measured)."""
+
+
 READY = wp.constant(-1)
 AWAKE = wp.constant(-(QUIET_SUBSTEPS + 1))
 """An awake tree's state with no quiet substep counted (``tree_asleep``)."""
@@ -343,6 +351,7 @@ def _rest_test(
     moving: wp.array[wp.int32],
     tree_asleep: wp.array2d[wp.int32],
     command: wp.array2d[float],
+    asleep_substeps: wp.array[wp.int32],
 ):
     """Count each awake tree's quiet substeps (see the module docstring); consume its contact load; say whether it
     moved (for the next substep's :func:`_agent`). A tree that can count had its contacts' load this substep, so every
@@ -382,6 +391,9 @@ def _rest_test(
     t = i % trees
     never = slot_never[i] != 0
     state = tree_asleep[w, t]
+    if first and not never:
+        # Substeps since it fell asleep, up to HELD_SUBSTEPS (the held tree's passes read them).
+        asleep_substeps[i] = wp.where(state >= 0, wp.min(asleep_substeps[i] + 1, HELD_SUBSTEPS), 0)
     if never and state == AGENT:
         # Acting since the last pass: an agent until the pass reads it, so nothing to test.
         if first:
@@ -541,6 +553,8 @@ class Sleep:
             self.load_unit = wp.ones(2, dtype=wp.float32)
             self.pressed = wp.zeros(slots, dtype=wp.int32)
             self.moving = wp.zeros(slots, dtype=wp.int32)
+            # Substeps since each tree fell asleep, up to HELD_SUBSTEPS: the held tree's passes but the finish pass it.
+            self.asleep_substeps = wp.zeros(slots, dtype=wp.int32)
             self._no_forces = wp.zeros(0, dtype=wp.float32)
             self._no_index = wp.zeros(0, dtype=wp.int32)
             self._no_wrenches = wp.zeros(0, dtype=wp.spatial_vector)
@@ -791,6 +805,7 @@ class Sleep:
                     self.moving,
                     self.tree_asleep,
                     self.command,
+                    self.asleep_substeps,
                 ],
                 device=device,
             )

@@ -143,8 +143,15 @@ class TreeKineticState:
             dataclasses.replace(self.layout, lanes=lanes), self.group_count, memory.device(device)
         )
         self.schedules = native.held_schedules(tree, lanes, chains=self.chains)
-        if self.group_count % self.layout.pack:
-            raise ValueError("Tree kinetic lane packing requires whole blocks of trees")
+        # Each group's slot in the rest law where a tree of the group can rest: its held kernels pass a tree asleep
+        # (tree_kinetic_state.rest_exit).
+        rest_slot = self._rest_slots()
+        if rest_slot is not None:
+            self.layout = dataclasses.replace(self.layout, rests=True)
+            plan = sparse_owner.plan
+            plan.rest_slot = wp.array(rest_slot, dtype=wp.int32, device=device)
+            plan.tree_asleep = solver.sleep.tree_asleep.flatten()
+            plan.asleep_substeps = solver.sleep.asleep_substeps
         # Forest metadata (a single tree is the one-root case of the same arrays).
         root_locals = np.asarray(self.layout.roots, np.int32)
         if not np.array_equal(root_locals, tree.roots):
@@ -259,6 +266,7 @@ class TreeKineticState:
             "dofs": int(layout.dofs),
             "lanes": int(layout.lanes),
             "trees_per_block": int(layout.pack),
+            "rests": bool(layout.rests),
             "block_dim": int(self.block_dim),
             # Where a block's state lies: the stage's place on the group's launch (tree_kinetic_state.held_stage).
             "state": "shared" if layout.staged else "global",
@@ -282,12 +290,37 @@ class TreeKineticState:
             },
         }
 
+    def _rest_slots(self):
+        """Each group's slot in the rest law (:mod:`.sleep`): the one slot every body of its trees takes, where that
+        tree can rest, else -1; ``None`` where no group's tree can rest (or no tree of the model can)."""
+        rest = self.solver.sleep
+        if rest is None:
+            return None
+        model = self.solver.model
+        start = model.articulation_start.numpy()[: model.articulation_count + 1]
+        child = model.joint_child.numpy()[start[0] : start[-1]]
+        body_slot = rest.body_slot.numpy()
+        slot = np.where(child >= 0, body_slot[np.maximum(child, 0)], -1)
+        # An articulation's one slot: the least and the most of its joints' slots agree.
+        low = np.minimum.reduceat(slot, start[:-1] - start[0])
+        high = np.maximum.reduceat(slot, start[:-1] - start[0])
+        never = rest.slot_never.numpy()
+        art_slot = np.where((low == high) & (low >= 0), low, -1)
+        art_slot[art_slot >= 0] = np.where(never[art_slot[art_slot >= 0]] == 0, art_slot[art_slot >= 0], -1)
+        arts = self.sparse.forest_arts
+        if arts is None:
+            arts = self.sparse.plan.group_to_art.numpy()[:, None]
+        slots = art_slot[arts]
+        group_slot = np.where((slots == slots[:, :1]).all(axis=1), slots[:, 0], -1).astype(np.int32)
+        return group_slot if (group_slot >= 0).any() else None
+
     def _bind_kernels(self):
         from . import tree_kinetic_state as native  # noqa: PLC0415
 
         layout = self.layout
         self.block_dim = layout.block
-        self.launch_count = self.group_count // layout.pack
+        # Whole blocks of the group's trees; the kernels guard the last block's tail.
+        self.launch_count = -(-self.group_count // layout.pack)
         # The one repair a step launches; a comparing owner's compares the banks inside its blocks.
         self.repair_kernel = native.get_state_kernel(
             False,

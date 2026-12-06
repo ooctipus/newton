@@ -116,9 +116,11 @@ class TestShapeAgainstTodaysRules(unittest.TestCase):
             self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 0), 16384, device), 1)
             self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 1), 16384, device), 1)
             self.assertEqual(tree_kinetic_state.held_lanes(tree(2, 0), 16384, device), 8)
-            # Whole 32-thread blocks: three one-body trees take a warp each.
-            self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 1), 3, device), 32)
-            self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 0), 3, device), 32)
+            # The rule's lanes, not widened to whole blocks: three one-body trees share a warp's first three lanes
+            # (the launch guards its last block's tail), and the warehouse's 27,738 free bodies take two, not 16.
+            self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 1), 3, device), 1)
+            self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 0), 3, device), 1)
+            self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 6), 27738, device), 2)
         self.assertEqual(tree_kinetic_state.held_lanes(tree(1, 1), 3, CPU), 32)
 
     def test_support_walkers_are_two_waves_of_their_line(self):

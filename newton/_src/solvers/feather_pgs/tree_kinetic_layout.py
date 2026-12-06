@@ -44,6 +44,9 @@ class TreeLayout:
     # the group's launch (:func:`.tree_kinetic_state.held_stage`), else in the
     # plan's global scratch.
     staged: bool = True
+    # Whether a tree of the group can rest (a slot of the rest law, :mod:`.sleep`): its held kernels then pass a
+    # tree asleep for :data:`.sleep.HELD_SUBSTEPS` substeps (the group's ``rest_slot``, :data:`.tree_kinetic_state.GROUP_TREES`).
+    rests: bool = False
 
     def __post_init__(self):
         if not (self.bodies >= 1 and self.dofs >= 0 and 0 <= self.max_depth < self.bodies):
