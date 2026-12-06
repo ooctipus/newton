@@ -1135,15 +1135,18 @@ $body
     };
     // A contact whose rows straddle lane groups: each group's piece of it arrives at its record's slot of arrivals
     // once the piece is stored, and the last to arrive forms it from memory and clears the slot for the next launch.
+    // The arrival is a release: it orders the group's row stores before it (they reach the arriving lane through the
+    // group's __syncwarp), and the last piece reads the others' rows from L2 (FROM_MEMORY's __ldcg) after the value it
+    // returns, as a decoupled look-back does. A full fence would also empty the SM's L1 for every warp.
     const auto ARRIVE = [&](int piece) -> bool {
         const int normal = slot - rank;
         int* const arrived = reinterpret_cast<int*>(reinterpret_cast<char*>(arrivals.data)
             + (size_t)line * arrivals.strides[0] + (size_t)(normal / 3) * arrivals.strides[1]);
 #if defined(__CUDA_ARCH__)
-        __threadfence();
-        if (atomicAdd(arrived, piece) + piece != size) return false;
+        int before;
+        asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(before) : "l"(arrived), "r"(piece) : "memory");
+        if (before + piece != size) return false;
         *arrived = 0;
-        __threadfence();
 #else
         *arrived += piece;
         if (*arrived != size) return false;
