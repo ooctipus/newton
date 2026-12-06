@@ -40,6 +40,7 @@ from ...core.memory import (
     CPU_STAGING_BYTES,
     HIDING_WARPS,
     STATIC_SHARED_BYTES,
+    Buffer,
     Operand,
     Place,
     Staging,
@@ -316,6 +317,15 @@ def closure_place(capacity: int, entries: int, device_arch) -> Place:
     return writer.stage(closure_staging(capacity, entries, writer.block), device_arch).place(CLOSURE_ROWS)
 
 
+def row_stage_place(entries: int, device_arch) -> Place:
+    """Where the one writer's rows of ``entries`` entries are stored from (:data:`_STAGED`): the writer's block stage
+    (:meth:`WriterShape.stage`), a row a thread, where it holds them at no resident warp its walk needs; else in place,
+    each entry where the walk forms it."""
+    writer = WRITERS["packed"]
+    buffer = Buffer(ROW_STAGE, "float", writer.block * max(int(entries), 1), alternative=Place.GLOBAL)
+    return writer.stage(Staging((buffer,)), device_arch).place(ROW_STAGE)
+
+
 @cache
 def unit_reader(links: bool, unit_rows: int = 1, contacts: bool = True, kinds: bool = True) -> wp.Function:
     """Every placement's unit reader (:func:`row_unit`). A contact's unit is its rows from its first, at most
@@ -413,6 +423,7 @@ def walked_rows_kernel(
     entries: int = 0,
     closure: Place = Place.SHARED,
     refreshed: bool = False,
+    stage: int = 0,
     device_arch,
 ) -> wp.Kernel:
     """The one writer of the general placement, world-major: a world's group of ``lanes`` lanes (:func:`writer_lanes`)
@@ -463,7 +474,11 @@ def walked_rows_kernel(
 
     ``refreshed``: every walked tree's factor took the step's geometry before the writer (the factor refreshes at every
     step, :attr:`.tree_factor.TreeFactor.refreshes_every_step`), so the rows' walk reads only the factor
-    (:func:`.factor.walk.walk_prelude`)."""
+    (:func:`.factor.walk.walk_prelude`).
+
+    ``stage``: the packed rows' entries where the writer stages each row in its block's shared memory and each lane
+    group stores its consecutive rows as one block (:func:`row_stage_place`): the group's lanes then take the world's
+    rows in turns, every lane at every turn (0: each lane its rows, each entry stored in place)."""
     write_row_record, write_world_records, ring_words = record_writers(split)
     has_blocks = blocks > 0
     if has_blocks:
@@ -471,7 +486,7 @@ def walked_rows_kernel(
     # A link row is a block row (links plan blocks, TreeFactor.plan_blocks; the closure): the writer reads link rows
     # where it closes blocks. Elsewhere their seeds would hold a second point across every walk.
     read_unit = unit_reader(has_blocks, contacts=not block)
-    walk = packed_walker(1, False, side, tables, classes=classes, refreshed=refreshed)
+    walk = packed_walker(1, False, side, tables, classes=classes, refreshed=refreshed, stage=stage)
     if block:
         walk_block = block_walker(block, side, tables, classes)
         ints, floats = wp.types.vector(block, int), wp.types.vector(block, float)
@@ -563,20 +578,38 @@ def walked_rows_kernel(
         if wp.static(split and not has_blocks):
             if part != WRITE_TOPOLOGY and lane == 0:
                 records.writes[1, world] = 1
-        for slot in range(first + lane, end, lanes):
-            source = support.units[line, slot]
-            unit = read_unit(rows, data, law, seeds, line, slot, source)
-            if unit.rows > 0:
+        if wp.static(stage > 0):
+            # The world's rows in turns of its lanes, every lane at every turn (the group stores the turn's rows
+            # together); a lane past the rows reads the last one and walks none.
+            for turn in range(first, end, lanes):
+                slot = turn + lane
+                source = support.units[line, wp.min(slot, end - 1)]
+                unit = read_unit(rows, data, law, seeds, line, wp.min(slot, end - 1), source)
+                active = slot < end and unit.rows > 0
                 ring = wp.vec2i(0, 0)
-                if wp.static(split and not has_blocks):
-                    if part != WRITE_TOPOLOGY:
+                if wp.static(split):
+                    if active and part != WRITE_TOPOLOGY:
                         ring = ring_words(records, world, line, slot)
-                walk(sink, unit)
-                incident = sink.row_incident[line, slot]
-                row_bias(rows, bias, line, slot, incident)
-                # A row no closure follows is final here: its lane stores its record.
-                if wp.static(not has_blocks):
+                walk(sink, unit, active, lanes, line, slot)
+                if active:
+                    incident = sink.row_incident[line, slot]
+                    row_bias(rows, bias, line, slot, incident)
                     write_row_record(records, rows, incident, line, slot, ring)
+        else:
+            for slot in range(first + lane, end, lanes):
+                source = support.units[line, slot]
+                unit = read_unit(rows, data, law, seeds, line, slot, source)
+                if unit.rows > 0:
+                    ring = wp.vec2i(0, 0)
+                    if wp.static(split and not has_blocks):
+                        if part != WRITE_TOPOLOGY:
+                            ring = ring_words(records, world, line, slot)
+                    walk(sink, unit)
+                    incident = sink.row_incident[line, slot]
+                    row_bias(rows, bias, line, slot, incident)
+                    # A row no closure follows is final here: its lane stores its record.
+                    if wp.static(not has_blocks):
+                        write_row_record(records, rows, incident, line, slot, ring)
         if wp.static(has_blocks):
             # The closure reads every row of the world: the launch that writes the last of them closes.
             if part != WRITE_TOPOLOGY:
@@ -597,6 +630,7 @@ def walked_rows_kernel(
     name += "_emit" if emit else ""
     name += "_split" if split else ""
     name += "_refreshed" if refreshed else ""
+    name += f"_staged{stage}" if stage else ""
     bounds = WRITERS["packed_blocks" if has_blocks else "packed"].bounds(device_arch)
     return python_kernel(kernel, name, launch_bounds=bounds)
 
@@ -618,6 +652,10 @@ def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
     placement, arch = solver.placement, solver.model.device.arch
     emit, classes, split = bool(placement.row_seeds.tiers), placement.classed, placement.split_records
     entries = factor.block_entries if blocks else 0
+    # A writer no closure follows stages its rows where the writer's block holds them (row_stage_place).
+    stage = placement.packed_support if placement.packs_rows and not blocks and not block else 0
+    if stage and row_stage_place(stage, arch) is not Place.SHARED:
+        stage = 0
     return walked_rows_kernel(
         blocks,
         mimics,
@@ -630,6 +668,7 @@ def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
         entries=entries,
         closure=factor.closure_place,
         refreshed=factor.refreshes_every_step,
+        stage=stage,
         device_arch=arch,
     )
 
@@ -664,7 +703,7 @@ _SUPPORT = """    // One unit's rows into the packed rows (walk_rows.support_row
     const int row0 = unit.line * (sink.diag.strides[0] / (int)sizeof(*sink.diag.data)) + unit.slot;
     // The row's records in the row store, whose line holds the free bodies' rows after the dense ones.
     const int rec0 = row0;
-    float* const Z = sink.entries.data + (size_t)$zrow * S;
+    float* const Z = $store;
     const bool covector = dof0 >= 0;
     float incident[$rows], norm[$rows];
     for (int r = 0; r < $rows; ++r) incident[r] = norm[r] = 0.0f;
@@ -875,7 +914,7 @@ def _support_snippet(parent, first, rows: int, spin: bool, half: int, registers:
         wrench=substitute(_SUPPORT_WRENCH, spin=int(spin)),
         close=close,
         entries_end="count" if classes else "S",
-        zrow="row0",
+        store=_IN_PLACE.format(row="row0"),
         diag=_HEADER_DIAG,
     )
     walk = walk_prelude(((parent, first),), rows, half)
@@ -987,14 +1026,62 @@ def store_seed(seeds: RowSeeds, line: int, slot: int, unit: RowUnit):
         seeds.point[line, slot] = wp.vec4(unit.point[0], unit.point[1], unit.point[2], 0.0)
 
 
-def unit_walker(name: str, snippet: str) -> wp.Function:
+def unit_walker(name: str, snippet: str, staged: bool = False) -> wp.Function:
     """The one unit walker's native function of name ``name`` over a placement's sink and a unit (:class:`RowSink`,
-    :class:`RowUnit`): ``snippet`` is :data:`_SUPPORT` with the placement's slots filled."""
+    :class:`RowUnit`): ``snippet`` is :data:`_SUPPORT` with the placement's slots filled. ``staged``: the walker stages
+    the row and its lane group stores the group's rows (:data:`_STAGED`), every lane of the group calling it with
+    whether it walks (``active``), the group's ``lanes`` and its row's ``line`` and ``slot``."""
+    if staged:
 
-    def native(sink: RowSink, unit: RowUnit): ...
+        def native(sink: RowSink, unit: RowUnit, active: bool, lanes: int, line: int, slot: int): ...
+
+    else:
+
+        def native(sink: RowSink, unit: RowUnit): ...
 
     native.__name__ = native.__qualname__ = name
     return wp.func_native(snippet)(native)
+
+
+_IN_PLACE = "sink.entries.data + (size_t){row} * S"
+"""A walker's row store in place: its row of the packed rows (``{row}``, its index over the store's rows)."""
+
+ROW_STAGE = "ROW_STAGE"
+"""The one writer's staged rows (:func:`row_stage_place`): a row of the packed rows' entries a thread."""
+
+_STAGED = """    // The lane's row staged in the block's shared memory, a row of $entries entries a thread, then stored by its lane
+    // group as one block of the group's consecutive rows: a row a lane stores each entry 4 S bytes from its neighbour's,
+    // a sector a lane (STUDY41: seven times the row's bytes); the group's block stores whole sectors.
+#if defined(__CUDA_ARCH__)
+    __shared__ float ROW_STAGE[$block * $entries];
+    float* const ROW_TILE = ROW_STAGE + threadIdx.x * $entries;
+#else
+    float ROW_TILE[$entries];
+#endif
+    if (active) {
+        // The row's words without the global place (memory.Operand): its entries live in the stage.
+        const auto LOAD_rows = [](const auto* p) { return *p; };
+        const auto STORE_rows = [](auto* p, const auto v) { *p = v; };
+$body
+    }
+    const int row = line * (sink.diag.strides[0] / (int)sizeof(*sink.diag.data)) + slot;
+#if defined(__CUDA_ARCH__)
+    // The group's lanes hold consecutive slots of one line (walk_rows.walked_rows_kernel): sub-lane k the k-th.
+    const int width = lanes < 32 ? lanes : 32, sub = (int)threadIdx.x & (width - 1);
+    const int shift = (int)threadIdx.x & (31 & ~(width - 1));
+    const unsigned group = (0xffffffffu >> (32 - width)) << shift;
+    const unsigned held = __ballot_sync(group, active) >> shift;
+    __syncwarp(group);
+    const float* const from = ROW_STAGE + ((int)threadIdx.x - sub) * $entries;
+    float* const to = sink.entries.data + (size_t)(row - sub) * $entries;
+    for (int k = sub; k < width * $entries; k += width)
+        if (((held >> (k / $entries)) & 1u) != 0u) STORE_rows(to + k, from[k]);
+    __syncwarp(group);
+#else
+    if (active)
+        for (int e = 0; e < $entries; ++e) STORE_rows(sink.entries.data + (size_t)row * $entries + e, ROW_TILE[e]);
+#endif
+"""
 
 
 _PACKED_START = """    // The unit's packed rows cleared: each side's walk stores its path's entries, the rest of the row stays zero.
@@ -1152,7 +1239,14 @@ _CLASS_CLOSE = """    // The pad past the classes' entries, and the row's classe
 
 @cache
 def packed_walker(
-    rows: int, spin: bool, side: bool, tables: tuple, star: bool = False, classes: bool = False, refreshed: bool = False
+    rows: int,
+    spin: bool,
+    side: bool,
+    tables: tuple,
+    star: bool = False,
+    classes: bool = False,
+    refreshed: bool = False,
+    stage: int = 0,
 ) -> wp.Function:
     """The general placement's unit walker (:data:`_SUPPORT`, the support writer's text with the packed rows as its
     sink): a unit's ``rows`` rows walked together through its tree's path, each footprint stored at its coordinate's entry
@@ -1164,7 +1258,8 @@ def packed_walker(
     fixed at build, each tree's path read from constant memory by its class (one table: every tree's). With
     ``classes``, each side's entries are its support class's (:func:`.packed_rows.row_classes`), sides in row order,
     and the row's classes stored with it. ``refreshed``: the walk reads only the factor, which took the step's geometry
-    (:func:`.factor.walk.walk_prelude`)."""
+    (:func:`.factor.walk.walk_prelude`). ``stage``: the packed rows' entries a row where the one writer stages its rows
+    (:func:`row_stage_place`; a row a lane, :data:`_STAGED`); 0: each entry stored in place."""
     tree = _CLASS_TREE if len(tables) > 1 else ""
     if classes:
         start, side_text = _CLASS_START, substitute(_CLASS_SIDE, tree=tree)
@@ -1192,7 +1287,9 @@ def packed_walker(
         wrench=substitute(_PACKED_WRENCH, spin=int(spin)),
         close=close,
         entries_end="S",
-        zrow="(unit.group * sink.entries.shape[1] + unit.slot)" if star else "row0",
+        store="ROW_TILE"
+        if stage
+        else _IN_PLACE.format(row="(unit.group * sink.entries.shape[1] + unit.slot)" if star else "row0"),
         diag="norm[r]" if star else _HEADER_DIAG,
     )
     half = record_half(side)
@@ -1200,9 +1297,12 @@ def packed_walker(
     tag = ("_spin" if spin else "") + walk.name.removeprefix(f"walk_{rows}")
     tag += "_star" if star else ""
     tag += "_classes" if classes else ""
+    if stage:
+        body = substitute(_STAGED, body=body, block=WRITERS["packed"].block, entries=stage)
+        tag += f"_staged{stage}"
     words = memory_words(_PACKED_INPUTS, _ROWS)
     snippet = dual_native(body, preludes=(walk, walk_row_prelude(rows), *((class_rank(),) if classes else ()), words))
-    return unit_walker(f"packed_walk_{rows}{tag}", snippet)
+    return unit_walker(f"packed_walk_{rows}{tag}", snippet, staged=bool(stage))
 
 
 _BLOCK = """    // A block of up to $rows covector rows of the packed sink from row slot (walk_rows.block_walker): each row's entries
