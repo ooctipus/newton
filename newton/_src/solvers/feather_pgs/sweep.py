@@ -2510,6 +2510,7 @@ def friction_record_stage(
     block: bool = False,
     spread: bool = False,
     rings: bool = False,
+    form: bool = True,
     pad: str,
 ) -> str:
     """Before the sweeps, form the record of every friction contact of a class's rows ``[0, end)`` at
@@ -2523,7 +2524,8 @@ def friction_record_stage(
     A ``block``'s threads (a world a block) form a contact each, else the world's lanes; with ``spread`` (a ``block``'s,
     or the ``units``') the world's group of blocks (:func:`.sweep_routes.worlds`' ranks, ``rank`` of ``group``) form
     them, each block a share, a contact a thread. With ``rings`` (a grouped world's split records) a contact also
-    writes its patch ring's words where its ring takes one visit (:func:`ring_words`)."""
+    writes its patch ring's words where its ring takes one visit (:func:`ring_words`); without ``form`` (the one writer
+    formed the records, :func:`.walk_rows.store_contact_record`) only those."""
     if rings and units:
         raise ValueError("a patch ring's words are the dense rows' records'")
     kind, parent = rows.scan()
@@ -2539,8 +2541,9 @@ def friction_record_stage(
     names = {name: name for name in ("normal", "tangent", "sibling", "spin")}
     diag = rows.diagonal("").value
     at = (lambda k: f"stored[({k}) * {units[2]}]") if units else (lambda k: f"stored[{k}]")
-    lines = [
-        f"const int tangent = head, normal = head - 1, sibling = head + 1, spun = {rows.spin_of('normal', end)};",
+    if not form and (units or not rings):
+        raise ValueError("a record stage that forms no record keeps the patch rings' words")
+    formation = [
         # A contact without a spin row reads its tangent in its place: every operand a row of the contact.
         "const int spin = spun >= 0 ? spun : tangent;",
         declare,
@@ -2561,6 +2564,10 @@ def friction_record_stage(
         f"    {at(12)} = formed.v3[0];",
         "}",
         f"{at(13)} = gram_n1; {at(14)} = gram_n2; {at(15)} = gram_n3;" if units else "",
+    ]
+    lines = [
+        f"const int tangent = head, normal = head - 1, sibling = head + 1, spun = {rows.spin_of('normal', end)};",
+        *(formation if form else ()),
         ring_words(rows, serial) if rings else "",
     ]
     contact = indent("\n".join(line for line in lines if line), "    ")

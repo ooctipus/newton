@@ -78,12 +78,17 @@ DENSE_ROUTE, FREE_ROUTE = 0, 1
 """The patch rows' routes (:meth:`Sweep.patch_row_arrays`, a contact's ``path``): the line's dense rows and the free
 bodies' rows."""
 
-FRICTION_METRIC = FieldGroup(Field("friction_metric", wp.float32, ("line", "contact", "metric"), owner="placement"))
+FRICTION_METRIC = FieldGroup(
+    Field("friction_metric", wp.float32, ("line", "contact", "metric"), owner="placement"),
+    Field("friction_arrivals", wp.int32, ("line", "contact"), owner="placement"),
+)
 """Where spin rows may appear, a world can take the colored mapping or K1 fuses contact units, each friction contact's
 record, formed once per launch (:func:`.sweep.friction_record_stage`, :func:`.walk_rows.contact_record`,
 :func:`.sweep.friction_metric_stage`): a slot per row of the row store's line. A record sits at its contact's normal
 row over three, or at its unit's place, and under friction patches every contact's normal row is a unit (only a
-patch's anchor carries a friction pair), so a world's records reach as many slots as it holds rows."""
+patch's anchor carries a friction pair), so a world's records reach as many slots as it holds rows. Where the one
+writer forms a dense contact's record (:func:`.walk_rows.store_contact_record`) from rows two lane groups wrote, each
+group's arrival at its slot's word (``friction_arrivals``, zero between launches) tells the last one to form it."""
 
 
 __all__ = ["Sweep"]
@@ -213,7 +218,10 @@ class Sweep:
         self.support_rows = self.support_units_kernel = self._support_sink = None
         self.support_units = None
         self.leaves = False
-        self.placement.friction_metric = None
+        self.placement.friction_metric = self.placement.friction_arrivals = None
+        # Where the sweep reads no record, the writers form none: stand-ins they never write.
+        self.no_records = self.writer_records = wp.zeros((1, 1, 1), dtype=wp.float32, device=self.model.device)
+        self.writer_arrivals = wp.zeros((1, 1), dtype=wp.int32, device=self.model.device)
         self.sparse_sweep = self.sparse_kernel = None
 
     def plan_support_walk(self) -> None:
@@ -303,8 +311,6 @@ class Sweep:
                 worlds, capacity, self.model.device, spin_rows=bool(self.laws.spin_rows)
             )
             self.support_threads = walk_rows.support_threads(worlds * capacity, self.model.device)
-            # Where the sweep reads no record, the writer forms none: a stand-in it never writes.
-            self.no_records = wp.zeros((1, 1, 1), dtype=wp.float32, device=self.model.device)
         return self._support_sink
 
     def place_tiers(self, choice) -> None:
@@ -751,12 +757,22 @@ class Sweep:
                 min(sweep_routes.record_first(self.placement.dense_max_constraints, sweep.places) for sweep in staged)
             )
 
+            # The one writer forms the dense friction contacts' records where it stages its rows and the sweeps read
+            # records (walk_rows.store_contact_record); the sweeps' record stages form the free rows' alone.
+            written = bool(self.laws.spin_rows) and self.placement.friction_metric is not None
+            written = written and walk_rows.writer_stage(self.factor, self.placement, model.device.arch) > 0
+            if written:
+                self.writer_records, self.writer_arrivals = (
+                    self.placement.friction_metric,
+                    self.placement.friction_arrivals,
+                )
+
             def recorded(sweep):
-                return dataclasses.replace(sweep, records=self.placement.record_first)
+                return dataclasses.replace(sweep, records=self.placement.record_first, written=written)
 
             self.general_sweep = recorded(self.general_sweep)
             general_heads = [recorded(head) for head in general_heads]
-            if self.general_sweep.torsion:
+            if self.general_sweep.torsion and not written:
                 # The dense contacts' records form in a launch of their own, ahead of the sweep: the formation's
                 # code (its eigen solves) leaves the sweep's, whose instruction supply bounds it (SAT). The stage is no
                 # solve: it runs no sweep, so it carries no readout and no route counts it.
@@ -768,7 +784,7 @@ class Sweep:
             self.mf_gs_kernel = self.sweep("mf_gs", self.general_sweep)
             self.dense_heads = tuple(self._head_kernels(head) for head in general_heads)
             if colored:
-                colored_sweep = dataclasses.replace(colored_sweep, records=self.placement.record_first)
+                colored_sweep = recorded(colored_sweep)
                 colored_sweep = self._block_records("colored", colored_sweep, capable.size, model)
                 self.colored_sweep = colored_sweep
                 self.mf_colored_kernel = self.sweep("mf_colored", self.colored_sweep)
@@ -776,7 +792,7 @@ class Sweep:
                 if group_sweep is not None:
                     # The units' group form: its own launch, the block's records and readout.
                     self.colored_group_sweep = dataclasses.replace(
-                        group_sweep, records=self.placement.record_first, formed=self.colored_sweep.formed
+                        recorded(group_sweep), formed=self.colored_sweep.formed
                     )
                     self.mf_colored_group_kernel = self.sweep(
                         "mf_colored", self.colored_group_sweep, shares=self.mf_colored_kernel
@@ -796,7 +812,7 @@ class Sweep:
                         self.colored_rounds_sweep, self.mf_colored_rounds_kernel, int(capable.size), self.world_blocks
                     )
             if grouped_sweep is not None:
-                grouped_sweep = dataclasses.replace(grouped_sweep, records=self.placement.record_first)
+                grouped_sweep = recorded(grouped_sweep)
                 self.grouped_sweep = self._block_records("grouped", grouped_sweep, grouped_worlds.size, model)
                 self.mf_grouped_kernel = self.sweep("mf_grouped", self.grouped_sweep)
                 self.grouped_blocks = self._resident_group(
@@ -1239,7 +1255,13 @@ class Sweep:
         multiprocessor are what its own loaded code keeps resident (:func:`~newton._src.core.memory.resident_blocks`),
         not the sweep's launch work (every register a thread may hold, one block a multiprocessor): the 32,000-figure
         ragdoll pile's stage holds 64 registers a thread, four blocks a multiprocessor."""
-        if not (config.torsion or config.colored) or config.regions:
+        # Where the one writer formed the dense records (``written``), a grouped world's stage keeps only its split
+        # records' patch rings.
+        if (
+            not (config.torsion or config.colored)
+            or config.regions
+            or (config.written and not config.colored and not config.split)
+        ):
             return config
         # The stage runs no sweep: no window, the classes' table read where the kernel holds it.
         records = dataclasses.replace(
@@ -1468,6 +1490,7 @@ class Sweep:
             **grouped,
             **self._queued(bucket, buckets, grid),
             "world_cost": self.world_cost,
+            "world_writes": self.placement.world_writes,
         }
 
     def _sparse_operands(self) -> dict:

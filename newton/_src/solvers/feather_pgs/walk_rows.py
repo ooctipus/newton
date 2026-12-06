@@ -510,6 +510,8 @@ def walked_rows_kernel(
         sink_seeds: RowSeeds,
         acts: wp.array[int],
         records: RowRecords,
+        metric: wp.array3d[float],
+        arrivals: wp.array2d[int],
     ):
         world, lane = wp.tid()
         # A world none of whose rows can act keeps them at zero impulse, unwritten (.placement.WORLD_ACTS); the topology
@@ -579,6 +581,8 @@ def walked_rows_kernel(
             if part != WRITE_TOPOLOGY and lane == 0:
                 records.writes[1, world] = 1
         if wp.static(stage > 0):
+            forms = metric.shape[2] > 1
+            base = records.base[line]
             # The world's rows in turns of its lanes, every lane at every turn (the group stores the turn's rows
             # together); a lane past the rows reads the last one and walks none.
             for turn in range(first, end, lanes):
@@ -590,7 +594,17 @@ def walked_rows_kernel(
                 if wp.static(split):
                     if active and part != WRITE_TOPOLOGY:
                         ring = ring_words(records, world, line, slot)
-                walk(sink, unit, active, lanes, line, slot)
+                # Each friction contact's record where its rows are written (where the sweep reads them by row: a dense
+                # contact's, below the line's body base, past which the colored units keep the free bodies' by place):
+                # the walk gives the lane that forms it the contact's Gram, its rows' count in place of the flag.
+                row = -1
+                if active and source >> UNIT_SHIFT == UNIT_CONTACT and forms:
+                    row = source & ((1 << UNIT_SHIFT) - 1)
+                    if slot - (row & 3) >= base:
+                        row = -1
+                gram = walk(sink, unit, active, lanes, line, slot, row, data.slots_needed, arrivals)
+                if gram[1, 2] != 0.0:
+                    store_contact_record(rows, metric, line, slot - (row & 3), int(gram[1, 2]), gram)
                 if active:
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
@@ -635,6 +649,15 @@ def walked_rows_kernel(
     return python_kernel(kernel, name, launch_bounds=bounds)
 
 
+def writer_stage(factor, placement, device_arch) -> int:
+    """The packed rows' entries a row where the one writer stages its rows (:func:`row_stage_place`; 0: in place): a
+    writer no closure follows, where the writer's block holds them. There it forms each friction contact's record
+    (:func:`store_contact_record`), which the sweeps then read without forming it."""
+    blocks = factor.block_capacity if factor.eliminates else 0
+    stage = placement.packed_support if placement.packs_rows and not blocks else 0
+    return stage if stage and row_stage_place(stage, device_arch) is Place.SHARED else 0
+
+
 def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
     """The one writer's variant for the solver's class (:func:`walked_rows_kernel`), from its topology: the block phase
     where bilateral blocks exist (mimics among them under ``enable_bilateral_preelimination``), the records' side
@@ -652,10 +675,7 @@ def writer_kernel(solver, part: int = WRITE_ROWS) -> wp.Kernel:
     placement, arch = solver.placement, solver.model.device.arch
     emit, classes, split = bool(placement.row_seeds.tiers), placement.classed, placement.split_records
     entries = factor.block_entries if blocks else 0
-    # A writer no closure follows stages its rows where the writer's block holds them (row_stage_place).
-    stage = placement.packed_support if placement.packs_rows and not blocks and not block else 0
-    if stage and row_stage_place(stage, arch) is not Place.SHARED:
-        stage = 0
+    stage = 0 if block else writer_stage(factor, placement, arch)
     return walked_rows_kernel(
         blocks,
         mimics,
@@ -1030,17 +1050,46 @@ def unit_walker(name: str, snippet: str, staged: bool = False) -> wp.Function:
     """The one unit walker's native function of name ``name`` over a placement's sink and a unit (:class:`RowSink`,
     :class:`RowUnit`): ``snippet`` is :data:`_SUPPORT` with the placement's slots filled. ``staged``: the walker stages
     the row and its lane group stores the group's rows (:data:`_STAGED`), every lane of the group calling it with
-    whether it walks (``active``), the group's ``lanes`` and its row's ``line`` and ``slot``."""
+    whether it walks (``active``), the group's ``lanes``, its row's ``line`` and ``slot``, and its row of its contact
+    (``contact_row``: contact * 4 + rank, -1 where it forms no record) with every contact's rows (``contact_rows``); it
+    returns the Gram of the friction contact the lane forms the record of (:func:`store_contact_record`), the contact's
+    rows in place of its flag, whose slot of ``arrivals`` counts the rows that arrived."""
     if staged:
 
-        def native(sink: RowSink, unit: RowUnit, active: bool, lanes: int, line: int, slot: int): ...
+        @_Named(name).func_native(snippet)
+        def staged_native(
+            sink: RowSink,
+            unit: RowUnit,
+            active: bool,
+            lanes: int,
+            line: int,
+            slot: int,
+            contact_row: int,
+            contact_rows: wp.array[int],
+            arrivals: wp.array2d[int],
+        ) -> wp.mat33: ...
 
-    else:
+        return staged_native
 
-        def native(sink: RowSink, unit: RowUnit): ...
+    def native(sink: RowSink, unit: RowUnit): ...
 
     native.__name__ = native.__qualname__ = name
     return wp.func_native(snippet)(native)
+
+
+class _Named:
+    """``wp.func_native`` under the name ``name``: Warp takes a native stub's return type only under a decorator named
+    ``func_native``, and keys the function by its name before a caller could rename it."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def func_native(self, snippet: str):
+        def named(stub):
+            stub.__name__ = stub.__qualname__ = self.name
+            return wp.func_native(snippet)(stub)
+
+        return named
 
 
 _IN_PLACE = "sink.entries.data + (size_t){row} * S"
@@ -1065,6 +1114,53 @@ _STAGED = """    // The lane's row staged in the block's shared memory, a row of
 $body
     }
     const int row = line * (sink.diag.strides[0] / (int)sizeof(*sink.diag.data)) + slot;
+    // A friction contact's Gram (store_contact_record): its rows' couplings (W_nt1, W_nt2, W_t1t2), the spin row's
+    // (W_t1s, W_t2s) and whether this lane forms the record, its tangents' and spin row's diagonals; summed over the
+    // rows' entries in entry order, as the sweeps' record stage sums them (sweep.friction_record_stage).
+    wp::mat33 gram(0.0f);
+    const int rank = contact_row & 3;
+    int size = 0;
+    const auto GRAM = [&](const auto& entry, const auto& diag) {
+        const int spin = size == 4 ? 3 : 1;
+        float n1 = 0.0f, n2 = 0.0f, cross = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (int e = 0; e < $entries; ++e) {
+            const float zn = entry(0, e), z1 = entry(1, e), z2 = entry(2, e), zs = size == 4 ? entry(3, e) : 0.0f;
+            n1 += zn * z1;
+            n2 += zn * z2;
+            cross += z1 * z2;
+            s1 += z1 * zs;
+            s2 += z2 * zs;
+        }
+        gram = wp::mat33(n1, n2, cross, s1, s2, (float)size, diag(1), diag(2), diag(spin));
+    };
+    // A contact whose rows straddle lane groups: each group's piece of it arrives at its record's slot of arrivals
+    // once the piece is stored, and the last to arrive forms it from memory and clears the slot for the next launch.
+    const auto ARRIVE = [&](int piece) -> bool {
+        const int normal = slot - rank;
+        int* const arrived = reinterpret_cast<int*>(reinterpret_cast<char*>(arrivals.data)
+            + (size_t)line * arrivals.strides[0] + (size_t)(normal / 3) * arrivals.strides[1]);
+#if defined(__CUDA_ARCH__)
+        __threadfence();
+        if (atomicAdd(arrived, piece) + piece != size) return false;
+        *arrived = 0;
+        __threadfence();
+#else
+        *arrived += piece;
+        if (*arrived != size) return false;
+        *arrived = 0;
+#endif
+        return true;
+    };
+    const auto FROM_MEMORY = [&]() {
+        const size_t first = (size_t)(row - rank);
+#if defined(__CUDA_ARCH__)
+        GRAM([&](int k, int e) { return __ldcg(sink.entries.data + (first + k) * $entries + e); },
+             [&](int k) { return __ldcg(sink.diag.data + first + k); });
+#else
+        GRAM([&](int k, int e) { return sink.entries.data[(first + k) * $entries + e]; },
+             [&](int k) { return sink.diag.data[first + k]; });
+#endif
+    };
 #if defined(__CUDA_ARCH__)
     // The group's lanes hold consecutive slots of one line (walk_rows.walked_rows_kernel): sub-lane k the k-th.
     const int width = lanes < 32 ? lanes : 32, sub = (int)threadIdx.x & (width - 1);
@@ -1077,10 +1173,37 @@ $body
     for (int k = sub; k < width * $entries; k += width)
         if (((held >> (k / $entries)) & 1u) != 0u) STORE_rows(to + k, from[k]);
     __syncwarp(group);
+    // The contact's rows that follow in the group (its next lanes hold its next rows); where they reach the group's
+    // end, its rows' count.
+    int run = 1;
+    for (int k = 1; k < 4; ++k) {
+        const int next = __shfl_down_sync(group, contact_row, k, width);
+        if (run == k && rank + k < 4 && sub + k < width && next == contact_row + k) run = k + 1;
+    }
+    // The lane of the contact's first row in the group: of its first row (rank 0), or the group's first lane.
+    if (contact_row >= 0 && (rank == 0 || sub == 0)) {
+        size = sub + run < width ? rank + run : min(contact_rows.data[contact_row >> 2], 4);
+        if (size >= 3) {
+            if (rank == 0 && sub + size <= width) {
+                // Held by the group: its first row's lane forms it from the stage.
+                GRAM([&](int k, int e) { return ROW_TILE[k * $entries + e]; },
+                     [&](int k) { return sink.diag.data[row + k]; });
+            } else if (ARRIVE(min(size - rank, width - sub))) {
+                FROM_MEMORY();
+            }
+        }
+    }
+    __syncwarp(group);
 #else
     if (active)
         for (int e = 0; e < $entries; ++e) STORE_rows(sink.entries.data + (size_t)row * $entries + e, ROW_TILE[e]);
+    // A thread alone: each row arrives on its own.
+    if (contact_row >= 0) {
+        size = contact_rows.data[contact_row >> 2] < 4 ? contact_rows.data[contact_row >> 2] : 4;
+        if (size >= 3 && ARRIVE(1)) FROM_MEMORY();
+    }
 #endif
+    return gram;
 """
 
 
@@ -1599,11 +1722,33 @@ def support_units_kernel(max_rows: int, lanes: int, device_arch) -> wp.Kernel:
 
 
 @wp.func
+def store_contact_record(rows: DenseRows, records: wp.array3d[float], line: int, slot: int, count: int, gram: wp.mat33):
+    """Store the record of the friction contact whose ``count`` rows (three, four with its spin row) start at ``slot``,
+    at slot ``slot / 3`` (:func:`.sweep.friction_metric`), from its Gram ``gram``: its couplings ``(W_nt1, W_nt2,
+    W_t1t2)``, its spin row's ``(W_t1s, W_t2s)`` and its tangents' and spin row's diagonals in rows, summed over the
+    rows' entries in entry order as the sweeps' record stage sums them (:func:`.sweep.friction_record_stage`), by the
+    one formation law (:func:`.projection_laws.friction_record`)."""
+    mu_t = float(0.0)
+    if count == 4:
+        mu_t = rows.row_mu[line, slot + 3]
+    m0, m1, m2, m3 = friction_record(
+        gram[0], wp.vec3(gram[1, 0], gram[1, 1], 0.0), gram[2], rows.row_mu[line, slot + 1], mu_t, mu_t > 0.0
+    )
+    k = slot // 3
+    for f in range(3):
+        records[line, k, f] = m0[f]
+    for f in range(4):
+        records[line, k, 4 + f] = m1[f]
+    if mu_t > 0.0:
+        for f in range(4):
+            records[line, k, 8 + f] = m2[f]
+        records[line, k, 12] = m3[0]
+
+
+@wp.func
 def contact_record(rows: DenseRows, sink: RowSink, records: wp.array3d[float], line: int, slot: int, count: int):
     """The record of the contact whose unit of ``count`` rows (three, four with its spin row) starts at ``slot``, formed
-    where its rows are written, at slot ``slot / 3`` (:func:`.sweep.friction_metric`): its Gram couplings summed over
-    its stored support in entry order, as the sweeps' record stage sums them (:func:`.sweep.friction_record_stage`), and
-    the one formation law (:func:`.projection_laws.friction_record`)."""
+    where its rows are written (:func:`store_contact_record`) from the rows in the packed rows."""
     n1 = float(0.0)
     n2 = float(0.0)
     cross = float(0.0)
@@ -1622,23 +1767,12 @@ def contact_record(rows: DenseRows, sink: RowSink, records: wp.array3d[float], l
         s1 += z1 * zs
         s2 += z2 * zs
     spin = slot + 1
-    mu_t = float(0.0)
     if count == 4:
         spin = slot + 3
-        mu_t = rows.row_mu[line, spin]
-    diagonals = wp.vec3(sink.diag[line, slot + 1], sink.diag[line, slot + 2], sink.diag[line, spin])
-    m0, m1, m2, m3 = friction_record(
-        wp.vec3(n1, n2, cross), wp.vec3(s1, s2, 0.0), diagonals, rows.row_mu[line, slot + 1], mu_t, mu_t > 0.0
+    gram = wp.mat33(
+        n1, n2, cross, s1, s2, 1.0, sink.diag[line, slot + 1], sink.diag[line, slot + 2], sink.diag[line, spin]
     )
-    k = slot // 3
-    for f in range(3):
-        records[line, k, f] = m0[f]
-    for f in range(4):
-        records[line, k, 4 + f] = m1[f]
-    if mu_t > 0.0:
-        for f in range(4):
-            records[line, k, 8 + f] = m2[f]
-        records[line, k, 12] = m3[0]
+    store_contact_record(rows, records, line, slot, count, gram)
 
 
 @cache

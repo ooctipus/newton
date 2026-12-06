@@ -2602,8 +2602,9 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
         friction_laws = formed_friction_laws(metric, "    ") + "\n"
         # The dense contacts' records: formed here, or by the stage launch that runs this text without its sweeps
         # ahead of it (``formed``), so the sweep's own code holds none of the formation.
-        if sweep.formed != "ahead":
-            # A block form's stage launch: the world's group of blocks, a contact a thread (spread).
+        if sweep.formed != "ahead" and ((grouped and split) or not sweep.written):
+            # A block form's stage launch: the world's group of blocks, a contact a thread (spread). Where the writer
+            # formed the dense records, only the patch rings' words.
             spread = block and sweep.formed == "stage"
             metric_stage = (
                 friction_record_stage(
@@ -2614,6 +2615,7 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
                     block=grouped or spread,
                     spread=spread,
                     rings=grouped and split,
+                    form=not sweep.written,
                     pad="    ",
                 )
                 + "\n"
@@ -3064,8 +3066,11 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     records_stage = f"{alone + metric_stage + end_alone if grouped else first_warp + metric_stage + end_first_warp}"
     if block and sweep.formed == "stage":
         # A block form's stage launch (spread over the world's group of blocks): every block stages the rows' records
-        # its share reads, then forms its contacts' records; it clears and solves nothing.
-        start = f"""    for (int i = {thread}; i < m_dense; i += {threads}) {{
+        # its share reads, then forms its contacts' records; it clears and solves nothing. Where the one writer formed
+        # them, a grouped world's stage keeps its patch rings' words, which a later step of the collision pass holds
+        # from its first (walk_rows.record_writers): it runs at the first.
+        held = "    if (world_writes.data[world] != 0) return;\n" if sweep.written and not colored else ""
+        start = f"""{held}    for (int i = {thread}; i < m_dense; i += {threads}) {{
 {dense_loads}
     }}
 """
@@ -3170,6 +3175,10 @@ class GeneralSweep(SweepConfig):
     split: bool = False
     regions: bool = False
     formed: str = "inline"
+    written: bool = False
+    """The one writer forms the dense friction contacts' records where it writes their rows
+    (:func:`.walk_rows.store_contact_record`): the sweep and its record stage form only the free rows' and keep the
+    patch rings' words."""
     world_blocks: bool = False
     rounds: bool = False
     """The group form's rounds (``world_blocks``): a run's lanes pass together the units that change nothing at its
@@ -3461,6 +3470,12 @@ class GeneralSweep(SweepConfig):
             *(
                 (RowArgument("friction_metric", wp.array3d[float], after="omega"),)
                 if self.torsion or self.colored
+                else ()
+            ),
+            # A grouped world's rings stage where the one writer formed the records: whether the step holds them.
+            *(
+                (RowArgument("world_writes", wp.array2d[int], after="omega"),)
+                if self.written and self.formed == "stage" and self.grouped
                 else ()
             ),
             # Where the rows are stored by their support classes, the classes' tables and each row's classes.

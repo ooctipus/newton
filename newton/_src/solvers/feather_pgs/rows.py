@@ -942,6 +942,9 @@ class RowLaws:
             self.row_seeds(solver, dt, *law),
             placement.world_acts,
             bind_row_records(placement),
+            # Each friction contact's record where the sweep reads records (walk_rows.store_contact_record).
+            solver.sweep.writer_records,
+            solver.sweep.writer_arrivals,
         ]
         wp.launch(
             walk_rows.writer_kernel(solver, part),
