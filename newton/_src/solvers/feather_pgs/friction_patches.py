@@ -40,21 +40,21 @@ collision pass, keeps it: the device decides it from the stream's
 
 Regions are made with their contacts. A collision pass makes a contact frame
 and the substeps that share the pass hold it; a region is a grouping of that
-frame's contacts, so it is made at the frame's first build, from the poses of
-that build, and held for the frame's other builds (:func:`_build` makes
-them, one thread a body pair or a warp a long one; :func:`_place` places
-every build's, one thread a region). What is decided with the frame: which
-contacts each region has, and the ring in which their normal impulses pool.
-What every build decides anew, from the poses of its substep: each contact's
-centre, gap and eligibility; each region's carrier (its last eligible member)
-and weight; its footprint, spin arm and location; its anchor, placed at its
-centre of pressure of the last solve and kept on the footprint; the increment
-of its tangential and twist displacement; and, at the finish, its release. A
-held region's history is its own: the anchor and the centre of pressure its
-carrier of the last build stored, taken through the same gates, where a new
-frame's region, which has no identity across collision passes, takes the
-nearest stored ones of its body pair that no region before it in the order
-the flood made them took.
+frame's contacts, so it is made and placed at the frame's first build, from the
+poses of that build (:func:`_build` makes them, one thread a body pair or a
+warp a long one; :func:`_place` places them, one thread a region). What the
+pass decides: which contacts each region has, the ring in which their normal
+impulses pool, each contact's eligibility, each region's carrier (its last
+eligible member) and weight, its footprint and spin arm, and the stored
+history it takes: a new frame's region, which has no identity across collision
+passes, takes the nearest stored anchor and centre of pressure of its body pair
+that no region before it in the order the flood made them took. What every
+later substep of the pass moves, a thread a contact (:func:`_rebase_contact`):
+each contact's centre, and each carrier's anchor, placed where the settle
+places it (a region of one contact at its contact's centre, of several at the
+last solve's centre of pressure), with its tangential and twist displacement
+carried through the bodies' pose increments by the take's own transport; and,
+at the finish, its release.
 """
 
 import itertools
@@ -115,7 +115,8 @@ _CARRY_EXTENT = wp.constant(3)
 # Then whether the frame is kept (its keys written) and whether it is held.
 _KEPT_EXTENT = wp.constant(4)
 _HELD_EXTENT = wp.constant(5)
-# Then the placement's work (_place's step 0): the regions a held frame carries, or the slots of a new frame's build.
+# Then the placement's work (_place's step 0): the slots of a new frame's build, or one thread for a held frame's
+# word that no store followed its build.
 _PLACE_EXTENT = wp.constant(6)
 # The positions a warp lists together: _count_regions counts a chunk's region starts, _list_regions lists them in order
 # after the chunks before it.
@@ -283,8 +284,7 @@ class _PatchFrame:
     centres: wp.array[wp.vec3]
     # The frame's regions, which a held frame's builds carry: the position each region's members start at in
     # ``members``, those of one contact from the list's front and the others from its back below the live count,
-    # each in any order; where they stop and the member that carried the region's friction at the last build, both
-    # at that position.
+    # each in any order; where they stop and the member that carries the region's friction, both at that position.
     regions: wp.array[int]
     region_stop: wp.array[int]
     carrier: wp.array[int]
@@ -432,28 +432,24 @@ def _pair_key(c: int, live: int, inputs: _PatchContacts):
 
 @wp.func
 def _prepare_contact_fields(
-    c: int, live: int, kept: int, held: int, inputs: _PatchContacts, frame: _PatchFrame, patches: FrictionPatches
+    c: int, live: int, kept: int, inputs: _PatchContacts, frame: _PatchFrame, patches: FrictionPatches
 ):
     """Prepare contact ``c``'s frame record, all but its pair key and index (:func:`_prepare`), from its collision
-    record in ``inputs``: the frame's copy, in the frame's order.
+    record in ``inputs``: the frame's copy, in the frame's order, for a build that makes the frame's regions.
 
-    Past ``live`` the record is empty. A ``held`` frame's
-    live contacts keep the region that owns them and their link in its ring: the frame's regions are made once. A
-    ``kept`` frame's live contacts keep what their records alone decide, which an earlier prepare of the frame wrote:
-    their bodies and shapes in pair order, the flip, the normal, the friction coefficients, the radius and the support
-    gap limit.
+    Past ``live`` the record is empty. A ``kept`` frame's live contacts keep what their records alone decide, which an
+    earlier prepare of the frame wrote: their bodies and shapes in pair order, the flip, the normal, the friction
+    coefficients, the radius and the support gap limit.
     """
-    if held == 0 or c >= live:
-        frame.owner[c] = -1
-        patches.next_contact[c] = -1
+    frame.owner[c] = -1
+    patches.next_contact[c] = -1
     frame.valid[c] = 0
     frame.source[c] = -1
     frame.eligible[c] = 0
     frame.pressured[c] = 0
-    # A later step of the frame's collision pass keeps the pass's rows (the admission sizes a contact once a pass), and
-    # with them the location and arm the contact's last settle gave it: a carrier this build's settle does not reach
-    # (no anchor to carry past the friction gap) acts there with no anchor displacement. Only the weight and the
-    # displacements are this build's.
+    # A kept frame keeps the pass's rows (the admission sizes a contact once a pass), and with them the location and
+    # arm the contact's last settle gave it: a carrier this build's settle does not reach (no anchor to carry past the
+    # friction gap) acts there with no anchor displacement. Only the weight and the displacements are this build's.
     record = patches.record[c]
     record.weight = 0.0
     record.phi = wp.vec2(0.0)
@@ -543,19 +539,20 @@ def _prepare_contact_fields(
 
 
 @wp.func
-def _publish_extent(extent: wp.array[int], end: int, live: int, build: int, carry: int):
+def _publish_extent(extent: wp.array[int], end: int, live: int, held: int, regions: int):
     """Publish the slots to visit, the live slots, then the build's.
 
-    ``extent[0]`` holds the slots to visit, ``extent[1]`` the live count. The build's launches follow their work: ``extent[_BUILD_EXTENT]`` holds the ``build`` slots of a build
-    that makes the frame's regions, ``extent[_CARRY_EXTENT]`` the ``carry``
-    regions of a held frame's build, of which one is zero, and
-    ``extent[_PLACE_EXTENT]`` the placement's, either (:func:`_place`).
+    ``extent[0]`` holds the slots to visit, ``extent[1]`` the live count. The build's launches follow their work:
+    ``extent[_BUILD_EXTENT]`` holds the slots of a build that makes the frame's regions (none for a ``held`` frame),
+    ``extent[_CARRY_EXTENT]`` the ``regions`` a held frame's build carries (none for any other), and
+    ``extent[_PLACE_EXTENT]`` the placement's: a new frame's slots, or the one thread of a held frame's
+    (:func:`_place`).
     """
     extent[0] = end
     extent[1] = live
-    extent[_BUILD_EXTENT] = build
-    extent[_CARRY_EXTENT] = carry
-    extent[_PLACE_EXTENT] = build + carry
+    extent[_BUILD_EXTENT] = end * (1 - held)
+    extent[_CARRY_EXTENT] = regions * held
+    extent[_PLACE_EXTENT] = end * (1 - held) + held
 
 
 @wp.func
@@ -588,11 +585,13 @@ def _prepare(
     built_frame: wp.array[wp.int64],
     fresh: wp.array[int],
     patches: FrictionPatches,
+    previous_q: wp.array[wp.transform],
     extent: wp.array[int],
     regions: wp.array[int],
 ):
     """Decide this frame, give a new frame's contacts their pair keys and prepare every slot it visits
-    (:func:`_prepare_contact_fields`), in the frame's order: the collision
+    (:func:`_prepare_contact_fields`), or move a held frame's anchors with their bodies (:func:`_rebase_contact`),
+    in the frame's order: the collision
     pipeline's (``inputs``; by body pair, then contact key, :meth:`.ContactSorter.sort_full`), so a body pair's
     contacts, and with them each of its regions' members, lie together.
 
@@ -602,9 +601,10 @@ def _prepare(
     count and contact stream; :func:`_build` records it). That frame is kept: its
     live slots keep their keys and indices; any other writes them. A kept frame
     whose last build the stored frame holds (``fresh``: a store followed that
-    build) is held: its contacts keep their regions, and its build carries
-    them where any other build makes the regions anew and empties their list
-    (:func:`_build`, :func:`_place`). Thread 0 publishes the extent, whether the frame is kept
+    build) is held: its contacts keep their regions, placed by the frame's
+    first build, and each live slot moves with its bodies from the stored poses
+    (``previous_q``), where any other build makes the regions anew and empties
+    their list (:func:`_build`, :func:`_place`). Thread 0 publishes the extent, whether the frame is kept
     and held, and the empty list, which this launch reads nowhere. A new
     frame's build lists its regions in the frame's order (:func:`_list_regions`),
     which every later build of the frame carries. Each thread decides the frame as thread 0 publishes it, so its slots'
@@ -618,23 +618,27 @@ def _prepare(
     kept = frame_kept(generation, live, stream, built_frame)
     held = kept * fresh[0]
     if thread == 0:
-        _publish_extent(extent, end, live, end * (1 - held), (regions[0] + regions[1]) * held)
+        _publish_extent(extent, end, live, held, regions[0] + regions[1])
         extent[_KEPT_EXTENT] = kept
         extent[_HELD_EXTENT] = held
         if held == 0:
             regions[0] = 0
             regions[1] = 0
+    if held != 0:
+        # The frame's regions and its empty slots are its first build's; each live slot moves with its bodies.
+        for c in range(thread, live, threads):
+            _rebase_contact(c, inputs, previous_q, frame, patches)
+        return
     # A kept frame's live slots hold its keys.
     for c in range(live * kept + thread, end, threads):
         frame.indices[c] = c
         frame.keys[c] = _pair_key(c, live, inputs)
     # Every slot this frame visits, prepared in the frame's order (_prepare_contact_fields); a warp's lanes take
-    # consecutive slots. A build that makes the regions marks each one where its members start (``region_stop``), so a
-    # prepare that does not hold the frame clears the marks first.
+    # consecutive slots. A build that makes the regions marks each one where its members start (``region_stop``), so
+    # the prepare clears the marks first.
     for j in range(thread, end, threads):
-        if held == 0:
-            frame.region_stop[j] = 0
-        _prepare_contact_fields(j, live, kept, held, inputs, frame, patches)
+        frame.region_stop[j] = 0
+        _prepare_contact_fields(j, live, kept, inputs, frame, patches)
 
 
 @wp.kernel(enable_backward=False)
@@ -784,11 +788,13 @@ def _pose_twist(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], b
 
 
 @wp.func
-def _carried_displacement(q: wp.array[wp.transform], stored: StoredAnchor, normal: wp.vec3):
-    """Rotate stored spring displacement into the current tangent plane."""
-    a = stored.body_a
-    error = stored.displacement
-    old_normal = stored.normal
+def _carried_displacement(
+    q: wp.array[wp.transform], a: int, displacement: wp.vec3, old_normal: wp.vec3, normal: wp.vec3
+):
+    """Rotate a stored spring displacement into the current tangent plane: ``displacement`` and the ``old_normal`` it
+    was stored with, both in body ``a``'s frame (in world coordinates where ``a`` is static), moved with the body to
+    its pose in ``q`` and turned from the old normal's plane to ``normal``'s."""
+    error = displacement
     if a >= 0:
         error = wp.transform_vector(q[a], error)
         old_normal = wp.transform_vector(q[a], old_normal)
@@ -800,6 +806,89 @@ def _carried_displacement(q: wp.array[wp.transform], stored: StoredAnchor, norma
         cross_error = wp.cross(axis, error)
         error += cross_error + wp.cross(axis, cross_error) / (1.0 + cosine)
     return error
+
+
+@wp.func
+def _rebase_contact(
+    c: int,
+    inputs: _PatchContacts,
+    previous_q: wp.array[wp.transform],
+    frame: _PatchFrame,
+    patches: FrictionPatches,
+):
+    """Move live slot ``c`` of a held frame with its bodies, from the poses of the last store (``previous_q``) to this
+    substep's (``inputs.q``): its centre, which the finish's centre of pressure reads, and, where it carries an anchor
+    or its region's friction, the anchor, its displacement and twist, and its record.
+
+    The anchor sits where the region's settle places it (:func:`_settle_region`): a region of one contact, whose
+    footprint is its contact, at the contact's centre; a region of several at the last solve's centre of pressure, or
+    where it was where that solve gave it no load. Its displacement is carried by the take's transport
+    (:func:`_carried_displacement`, :func:`_pose_motion`) and its twist by :func:`_pose_twist`; the take's gates that
+    read only these numbers (the normal turned past 0.995, the slip past a tenth of the radius) anchor it anew, as a
+    released carrier that carries the region's friction is. The region's members, carrier, footprint and history are
+    the pass's: its first build placed them (:func:`_place`)."""
+    sa = inputs.shape0[c]
+    sb = inputs.shape1[c]
+    body_a, body_b = contact_bodies(sa, sb, inputs.shape_body)
+    q = inputs.q
+    _normal, translation_a, offset_a, _translation_b, _offset_b, separation, _gap = contact_points(
+        inputs.normal[c], inputs.point0[c], inputs.point1[c], inputs.margin0[c], inputs.margin1[c], body_a, body_b, q
+    )
+    centre = contact_point(translation_a, offset_a, separation, 0.5)
+    frame.center[c] = centre
+    # The last solve's centre of pressure, which its finish recorded: this substep's finish records its own.
+    pressured = frame.pressured[c]
+    if pressured != 0:
+        frame.pressured[c] = 0
+    record = patches.record[c]
+    valid = frame.valid[c]
+    if valid == 0 and record.weight <= 0.0:
+        return
+    a = frame.body_a[c]
+    b = frame.body_b[c]
+    pa = centre
+    if record.spin_arm > 0.0:
+        if pressured != 0:
+            pa = _world_point(q, a, frame.pressure[c])
+        else:
+            pa = 0.5 * (_world_point(q, a, frame.anchor_a[c]) + _world_point(q, b, frame.anchor_b[c]))
+    frame.anchor_a[c] = _local_point(q, a, pa)
+    frame.anchor_b[c] = _local_point(q, b, pa)
+    record.point = pa
+    error = wp.vec3(0.0)
+    twist = float(0.0)
+    # The stored anchor it carries: its own, or none where it anchors anew.
+    carried = int(-1)
+    n = frame.normal[c]
+    if valid != 0:
+        old_normal = n
+        if a >= 0:
+            old_normal = wp.transform_vector(wp.transform_inverse(previous_q[a]), n)
+        error = _carried_displacement(q, a, frame.displacement[c], old_normal, n)
+        error += _pose_motion(q, previous_q, a, pa) - _pose_motion(q, previous_q, b, pa)
+        error -= n * wp.dot(error, n)
+        r = frame.radius[c]
+        if a >= 0:
+            old_normal = wp.transform_vector(q[a], old_normal)
+        if wp.dot(old_normal, n) >= 0.995 and wp.length_sq(error) <= 0.01 * r * r:
+            twist = frame.twist[c] + _pose_twist(q, previous_q, a, n) - _pose_twist(q, previous_q, b, n)
+            carried = c
+        else:
+            error = wp.vec3(0.0)
+    stored_error = error
+    if a >= 0:
+        stored_error = wp.transform_vector(wp.transform_inverse(q[a]), error)
+    frame.displacement[c] = stored_error
+    frame.twist[c] = twist
+    frame.source[c] = carried
+    frame.valid[c] = 1
+    if frame.flipped[c] != 0:
+        n = -n
+        error = -error
+    t0, t1 = contact_tangent_basis(n)
+    record.phi = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
+    record.spin_phi = twist
+    patches.record[c] = record
 
 
 @wp.func
@@ -1029,7 +1118,7 @@ def _region_anchor(
         support_gap = _surface_gap(q, a, stored.surface_a, b, stored.surface_b, n)
         if not (support_gap <= wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r):
             continue
-        error = _carried_displacement(q, stored, n)
+        error = _carried_displacement(q, stored.body_a, stored.displacement, stored.normal, n)
         error += motion
         tangent_delta = error - n * wp.dot(error, n)
         # The tangential gate bounds uncorrected slip of a carried pair at a
@@ -1122,7 +1211,7 @@ def _settle_region(
     stored = StoredAnchor()
     if chosen >= 0:
         stored = prev.stored[chosen]
-        error = _carried_displacement(q, stored, n)
+        error = _carried_displacement(q, stored.body_a, stored.displacement, stored.normal, n)
         error += _pose_motion(q, previous_q, a, pa) - _pose_motion(q, previous_q, b, pa)
         error -= n * wp.dot(error, n)
     stored_error = error
@@ -1594,7 +1683,6 @@ def _build(
 @wp.func
 def _propose_region(
     member_start: int,
-    held: int,
     q: wp.array[wp.transform],
     previous_q: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
@@ -1605,29 +1693,12 @@ def _propose_region(
 ):
     """Step 0 of the placement (:func:`_place`) for the region whose members start at ``member_start``: its carrier,
     its location and the stored anchor it takes where no region of its pair has taken one; then it settles, or, where
-    another region of its pair may take that anchor first, holds its proposal.
-
-    A ``held`` frame's region keeps its members, and the history it may take is its own: the anchor and the centre of
-    pressure its carrier of the last build stored, in the region's own position of the stored frame's scratch. A new
-    frame's region looks through its pair's (:func:`_list_region`).
+    another region of its pair may take that anchor first, holds its proposal. The history it may take is its
+    pair's (:func:`_list_region`).
     """
     member_stop = frame.region_stop[member_start]
     first, carry_only = _region_carrier(member_start, member_stop, frame)
-    history = wp.vec3i(member_start, member_start, member_start)
-    if held != 0:
-        p = frame.carrier[member_start]
-        prev.used[p] = 0
-        anchor_stop = member_start
-        centre_stop = member_start
-        if prev.valid[p] != 0:
-            prev.members[member_start] = p
-            anchor_stop = member_start + 1
-        if prev.pressured[p] != 0:
-            prev.centres[member_start] = prev.pressure[p]
-            centre_stop = member_start + 1
-        history = wp.vec3i(member_start, anchor_stop, centre_stop)
-    else:
-        history = frame.history[member_start]
+    history = frame.history[member_start]
     frame.carrier[member_start] = first
     # The region's one normal, its carrier's, on every member in its own orientation (region_normal).
     if patches.normal.shape[0] > 0 and wp.length_sq(patches.normal[first]) > 0.0:
@@ -1655,9 +1726,9 @@ def _propose_region(
         frame,
         prev,
     )
-    # A choice is final where no region before it can take the anchor: a held region's history is its own, a pair's
-    # first region has none before it, and a region that passes no anchor passes none of those left.
-    if held != 0 or chosen < 0 or _starts_pair(frame.keys, member_start):
+    # A choice is final where no region before it can take the anchor: a pair's first region has none before it, and
+    # a region that passes no anchor passes none of those left.
+    if chosen < 0 or _starts_pair(frame.keys, member_start):
         _settle_region(
             first,
             carry_only,
@@ -1677,8 +1748,7 @@ def _propose_region(
         following = _SETTLED
     else:
         frame.proposal[member_start] = wp.vec4(location[0], location[1], location[2], spin_arm)
-    if held == 0:
-        frame.claim[member_start] = wp.vec2i(chosen, following)
+    frame.claim[member_start] = wp.vec2i(chosen, following)
 
 
 @wp.func
@@ -1755,15 +1825,17 @@ def _place(
     :func:`_listed_region`), in three steps, a launch each; regions write disjoint current records.
 
     0. Each region takes its carrier and location and the stored anchor it would take if no other region of its pair
-       took one (:func:`_propose_region`). Where that choice is final it settles here: a held frame's regions, a pair's
-       first and those that find none.
+       took one (:func:`_propose_region`). Where that choice is final it settles here: a pair's first region
+       and those that find none.
     1. A thread a body pair, its first region's, walks the pair's regions in the order the flood made them, gives
        each its anchor and marks it taken (:func:`_claim_pair`): the one-thread placement's, which places them in
        that order.
     2. Each region that held a proposal settles (:func:`_settle_region`).
 
-    A held frame's regions are its first build's, each with its own history: its steps 1 and 2 have no work (their
-    extent is a new frame's). Thread 0 of step 0 records that no store has followed this build.
+    A held frame's regions are its first build's, placed then, and its preparation moved them with their bodies
+    (:func:`_rebase_contact`): its step 0 is one thread, and its steps 1 and 2 have no work (their extent is a new
+    frame's). Thread 0 of step 0 records that no store has followed this build, so a step that ends before its store
+    does not move the same anchors twice: its next build is a new frame's.
     """
     work = extent[_PLACE_EXTENT]
     if step != 0:
@@ -1772,13 +1844,14 @@ def _place(
         return
     thread = wp.tid()
     live = extent[1]
-    held = extent[_HELD_EXTENT]
     if step == 0 and thread == 0:
         fresh[0] = 0
+    if extent[_HELD_EXTENT] != 0:
+        return
     for region in range(thread, regions[0] + regions[1], threads):
         member_start = frame.regions[_listed_region(regions, live, region)]
         if step == 0:
-            _propose_region(member_start, held, q, previous_q, shape_transform, shape_radius, frame, prev, patches)
+            _propose_region(member_start, q, previous_q, shape_transform, shape_radius, frame, prev, patches)
         elif step == 1:
             if _starts_pair(frame.keys, member_start):
                 _claim_pair(member_start, live, q, previous_q, shape_transform, shape_radius, frame, prev)
@@ -1985,11 +2058,11 @@ class _FrictionPatchState:
 
     A kept frame whose last build the stored frame holds (a store followed that
     build: ``fresh``) is held: its build carries the regions the frame's first
-    build made (see the module docstring). A kept frame without that store is
-    built as a new one is, its keys kept. A reset
-    (:meth:`reset`) drops the stored anchors and centres of pressure of its
-    worlds and leaves their regions the frame's, as it leaves their contacts:
-    the next build carries those regions and places their anchors anew.
+    build made and placed, and moves their anchors with their bodies (see the
+    module docstring). A kept frame without that store is built as a new one
+    is, its keys kept. A reset (:meth:`reset`) drops the stored anchors and
+    centres of pressure of its worlds and forgets the frame, so the next build
+    makes the regions anew and takes only the history the reset kept.
     """
 
     def __init__(self, model, capacity, *, pool=None, region_normals=True):
@@ -2051,7 +2124,7 @@ class _FrictionPatchState:
         self.built = wp.zeros(1, dtype=int, device=device)
         # The regions of the frame, listed in current.regions, those of one contact from its front and the others
         # from its back below the live count (their two counts): a build that makes them fills the list _prepare
-        # emptied, and a held frame's builds carry them (_place).
+        # emptied, and a held frame's builds carry them.
         self.regions = wp.zeros(2, dtype=int, device=device)
         # Whether a store followed the last build: the stored frame then holds that build, and a build of the same
         # contact frame is held. _finish_frame sets it and a build clears it.
@@ -2305,7 +2378,7 @@ class _FrictionPatchState:
         self.pool.launch(
             _prepare,
             self.warp_threads,
-            inputs=[*inputs, self.fresh, self.view],
+            inputs=[*inputs, self.fresh, self.view, self.previous_q],
             outputs=[self.extent, self.regions],
             extent=used,
             clamp=True,
@@ -2484,7 +2557,9 @@ class _FrictionPatchState:
         )
 
     def reset(self, world_mask):
-        """Drop the stored anchors of the masked worlds (all worlds without a mask)."""
+        """Drop the stored anchors of the masked worlds (all worlds without a mask) and forget the frame: a held frame's
+        anchors are its own, which its next build would move on, so that build makes the regions anew."""
+        self.forget_frame()
         self._grids(self.pool.launch_rows())
         self.pool.launch(
             _reset_history,

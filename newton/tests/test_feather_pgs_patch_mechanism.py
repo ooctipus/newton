@@ -33,8 +33,11 @@ steps alongside on CUDA and must match the state under test bitwise
 Every build prepares through ``_prepare``, which keeps the pairs of the frame
 the slots hold sorted, eager or captured. Frame reuse tests compare with an
 always-sort chain that forgets that frame before each build
-(:func:`_sort_every_build`) and so launches the same kernels, which tests frame
-reuse bitwise on any device.
+(:func:`_sort_every_build`) and so launches the same kernels: a new frame's
+build matches it bitwise on any device, and a held frame's matches it in what
+the collision pass decides and in the points it reads (:data:`_PASS_FIELDS`),
+while its anchors move with their bodies (:func:`_rebased`). Graphs replay
+bitwise as eager steps of the same chain.
 """
 
 import contextlib
@@ -1921,6 +1924,173 @@ def _sort_every_build(patches):
     return patches
 
 
+# The fields a held build shares with a build that sorts the same contacts at the same poses: what the collision pass
+# decides of each contact, and its centre, which every build reads from its points.
+_PASS_FIELDS = (
+    "keys",
+    "indices",
+    "center",
+    "normal",
+    "mu",
+    "radius",
+    "body_a",
+    "body_b",
+    "shape_a",
+    "shape_b",
+    "flipped",
+    "owner",
+)
+
+
+def _assert_same_pass(held, plain, live, context):
+    """Require a held build's pass fields (:data:`_PASS_FIELDS`) and ring bitwise as those of a build that sorts."""
+    for name in _PASS_FIELDS:
+        np.testing.assert_array_equal(
+            getattr(held.current, name).numpy()[:live],
+            getattr(plain.current, name).numpy()[:live],
+            f"{context} current.{name}",
+        )
+    np.testing.assert_array_equal(
+        held.view.next_contact.numpy()[:live], plain.view.next_contact.numpy()[:live], f"{context} view.next_contact"
+    )
+
+
+def _copy_state(target, source):
+    """Make ``target`` hold every array of ``source``: both frames, the view and the words, so the next builds of the
+    two start from one history."""
+    for frame in ("current", "previous"):
+        for name in _PatchFrame.vars:
+            array = getattr(getattr(source, frame), name)
+            if isinstance(array, wp.array) and array.shape[0] > 0:
+                wp.copy(getattr(getattr(target, frame), name), array)
+    for name in ("record", "next_contact", "normal"):
+        array = getattr(source.view, name)
+        if isinstance(array, wp.array) and array.shape[0] > 0:
+            wp.copy(getattr(target.view, name), array)
+    for name in ("previous_q", "previous_world", "stored", "built", "fresh", "regions", "extent"):
+        wp.copy(getattr(target, name), getattr(source, name))
+
+
+def _world_point(q, body, point):
+    return point if body < 0 else _rotate(q[body, 3:], point) + q[body, :3]
+
+
+def _local_point(q, body, point):
+    return point if body < 0 else _rotate(_conjugate(q[body, 3:]), point - q[body, :3])
+
+
+def _conjugate(rotation):
+    return np.concatenate((-rotation[:3], rotation[3:]))
+
+
+def _pose_motion(q, previous_q, body, point):
+    """The pose increment's SE(3) logarithm at a world point (friction_patches._pose_motion)."""
+    if body < 0:
+        return np.zeros(3)
+    x0, x1 = previous_q[body, :3], q[body, :3]
+    rotation = _compose(q[body, 3:], _conjugate(previous_q[body, 3:]))
+    if rotation[3] < 0.0:
+        rotation = -rotation
+    sine = np.linalg.norm(rotation[:3])
+    angular, linear = 2.0 * rotation[:3], x1 - x0
+    if sine > 1.0e-6:
+        half_angle = np.arctan2(sine, rotation[3])
+        axis = rotation[:3] / sine
+        angular = 2.0 * half_angle * axis
+        scale = half_angle * rotation[3] / sine
+        linear = scale * (x1 - x0) + (1.0 - scale) * np.dot(axis, x1 - x0) * axis
+    return linear + np.cross(angular, point - 0.5 * (x0 + x1))
+
+
+def _pose_twist(q, previous_q, body, normal):
+    if body < 0:
+        return 0.0
+    rotation = _compose(q[body, 3:], _conjugate(previous_q[body, 3:]))
+    if rotation[3] < 0.0:
+        rotation = -rotation
+    return 2.0 * np.dot(rotation[:3], normal)
+
+
+def _rebased(before, q, centre):
+    """The law of a held build, in float64 from the host copy ``before`` of the state it starts from (its frame, its
+    records and the stored poses) and this build's poses ``q`` and centres: each live slot that carries an anchor or
+    its region's friction anchors where the region's settle places it, at its contact's centre for a region of one
+    contact, else at the last solve's centre of pressure or, without one, where it was, and carries its displacement
+    and twist through the bodies' pose increments, anew past the take's normal and slip gates. Returns, per slot, the
+    anchor point, the displacement in body a's frame, the twist and the tangential displacement's length, NaN where
+    the slot carries nothing."""
+    live = len(centre)
+    out = {
+        name: np.full((live, 3) if name in ("point", "displacement") else live, np.nan)
+        for name in ("point", "displacement", "twist", "phi")
+    }
+    previous_q = before["previous_q"]
+    for c in range(live):
+        record = before["record"][c]
+        valid = before["valid"][c]
+        if valid == 0 and record["weight"] <= 0.0:
+            continue
+        a, b = int(before["body_a"][c]), int(before["body_b"][c])
+        point = centre[c].astype(np.float64)
+        if record["spin_arm"] > 0.0:
+            if before["pressured"][c] != 0:
+                point = _world_point(q, a, before["pressure"][c])
+            else:
+                point = 0.5 * (_world_point(q, a, before["anchor_a"][c]) + _world_point(q, b, before["anchor_b"][c]))
+        n = before["normal"][c].astype(np.float64)
+        error, twist = np.zeros(3), 0.0
+        if valid != 0:
+            error = before["displacement"][c].astype(np.float64)
+            old_normal = n
+            if a >= 0:
+                old_normal = _rotate(q[a, 3:], _rotate(_conjugate(previous_q[a, 3:]), n))
+                error = _rotate(q[a, 3:], error)
+            cosine = np.dot(old_normal, n)
+            if cosine > 0.0:
+                axis = np.cross(old_normal, n)
+                cross_error = np.cross(axis, error)
+                error = error + cross_error + np.cross(axis, cross_error) / (1.0 + cosine)
+            error = error + _pose_motion(q, previous_q, a, point) - _pose_motion(q, previous_q, b, point)
+            error -= n * np.dot(error, n)
+            r = before["radius"][c]
+            if np.dot(old_normal, n) >= 0.995 and np.dot(error, error) <= 0.01 * r * r:
+                twist = before["twist"][c] + _pose_twist(q, previous_q, a, n) - _pose_twist(q, previous_q, b, n)
+            else:
+                error = np.zeros(3)
+        out["point"][c] = point
+        out["displacement"][c] = error if a < 0 else _rotate(_conjugate(q[a, 3:]), error)
+        out["twist"][c] = twist
+        out["phi"][c] = np.linalg.norm(error)
+    return out
+
+
+def _host_state(patches):
+    """The host copy of what a held build reads (:func:`_rebased`)."""
+    frame = patches.current
+    names = (
+        "valid",
+        "body_a",
+        "body_b",
+        "normal",
+        "displacement",
+        "twist",
+        "anchor_a",
+        "anchor_b",
+        "radius",
+        "pressured",
+        "pressure",
+    )
+    before = {name: getattr(frame, name).numpy().copy() for name in names}
+    before["record"] = patches.view.record.numpy().copy()
+    before["previous_q"] = patches.previous_q.numpy().astype(np.float64)
+    return before
+
+
+def _world_points(q, bodies, points):
+    """Each point in its body's frame, in world coordinates (a static body's as is)."""
+    return np.array([_world_point(q, int(body), point) for body, point in zip(bodies, points, strict=True)])
+
+
 def _recording_pair(scene, capacity):
     """Return a patch state that sorts every build and one that keeps the pairs of the frame its slots hold."""
     plain = _sort_every_build(_FrictionPatchState(scene.model, capacity))
@@ -2077,8 +2247,9 @@ class TestHeldRegions(unittest.TestCase):
         self.assertEqual(decisions[-1], "sort")
         np.testing.assert_array_equal(held.current.owner.numpy()[:live], sorted_owner, "the forgotten frame's regions")
 
-    def test_a_reset_drops_the_history_and_keeps_the_frames_regions(self):
-        """Carry a held frame's regions through a reset, which drops the anchors they stored."""
+    def test_a_reset_drops_the_history_and_makes_the_regions_anew(self):
+        """Forget a held frame at a reset, which drops the anchors it stored: the next build makes its regions anew
+        and places their anchors at zero displacement, as a new frame's build without history does."""
         scene, plain, held, decisions = self._states(64)
         scene.move()
         live = scene.frame()
@@ -2089,10 +2260,65 @@ class TestHeldRegions(unittest.TestCase):
         owner = held.current.owner.numpy()[:live].copy()
         held.reset(None)
         held.build(scene.model, scene.state, scene.contacts)
-        self.assertEqual(decisions[-1], "keep")
-        np.testing.assert_array_equal(held.current.owner.numpy()[:live], owner, "the held frame's regions")
+        self.assertEqual(decisions[-1], "sort")
+        np.testing.assert_array_equal(held.current.owner.numpy()[:live], owner, "the same poses group alike")
         np.testing.assert_array_equal(held.current.source.numpy()[:live], -1, "no region carries a dropped anchor")
         self.assertTrue(np.any(held.current.valid.numpy()[:live]), "the regions place their anchors anew")
+        np.testing.assert_array_equal(held.current.displacement.numpy()[:live], 0.0, "at zero displacement")
+
+    def test_held_builds_move_the_anchors_with_their_bodies(self):
+        """Move a held frame's anchors with their bodies, as the law (:func:`_rebased`) does in float64.
+
+        Each substep's build reads the contacts' points as a build that sorts does, keeps what the pass decided
+        (:func:`_assert_same_pass`), and places and carries each anchor by the bodies' pose increments since the
+        stored poses; a few bodies jump past the take's slip gate and anchor anew.
+        """
+        scene, plain, held, decisions = self._states(65)
+        carried = released = 0
+        for step in range(3):
+            scene.move()
+            live = scene.frame()
+            for state in (plain, held):
+                state.build(scene.model, scene.state, scene.contacts)
+                store_frame(state, scene.state)
+            for substep in range(1, 4):
+                context = f"step {step} substep {substep}"
+                scene.move()
+                before = _host_state(held)
+                for state in (plain, held):
+                    state.build(scene.model, scene.state, scene.contacts)
+                self.assertEqual(decisions[-1], "keep", context)
+                _assert_same_pass(held, plain, live, context)
+                law = _rebased(before, scene.poses.astype(np.float64), held.current.center.numpy()[:live])
+                moved = ~np.isnan(law["twist"])
+                # float32 points and poses a metre out round the bodies' motions at a point to about 1e-6 m.
+                record = held.view.record.numpy()[:live]
+                frame = held.current
+                np.testing.assert_allclose(
+                    record["point"][moved], law["point"][moved], rtol=1e-6, atol=2e-6, err_msg=context
+                )
+                np.testing.assert_allclose(
+                    frame.displacement.numpy()[:live][moved], law["displacement"][moved], atol=2e-6, err_msg=context
+                )
+                np.testing.assert_allclose(frame.twist.numpy()[:live][moved], law["twist"][moved], atol=2e-6)
+                np.testing.assert_allclose(
+                    np.linalg.norm(record["phi"][moved], axis=1), law["phi"][moved], atol=2e-6, err_msg=context
+                )
+                np.testing.assert_array_equal(frame.valid.numpy()[:live][moved], 1, context)
+                np.testing.assert_allclose(
+                    _world_points(scene.poses, frame.body_a.numpy()[:live], frame.anchor_a.numpy()[:live])[moved],
+                    law["point"][moved],
+                    rtol=1e-6,
+                    atol=2e-6,
+                    err_msg=f"{context} anchor_a",
+                )
+                carried += int(np.count_nonzero(law["phi"][moved] > 0.0))
+                released += int(np.count_nonzero(moved & (before["valid"][:live] != 0) & (law["phi"] == 0.0)))
+                for state in (plain, held):
+                    store_frame(state, scene.state)
+                _copy_state(plain, held)
+        self.assertGreater(carried, 0, "the substeps must carry displacements")
+        self.assertGreater(released, 0, "a jump past the slip gate must anchor anew")
 
 
 class TestPatchFrameModes(unittest.TestCase):
@@ -2195,7 +2421,9 @@ class TestPatchFrameModes(unittest.TestCase):
         run_sorting_prepare_parity(self, "cuda:0", worlds=48, contacts=2048, capacity=3072)
 
     def test_kept_builds_match_builds_that_sort(self):
-        """Keep a frame's sorted pairs on the substeps that share it, bitwise as builds that sort it anew."""
+        """Keep a frame's sorted pairs on the substeps that share it, as builds that sort it anew: a new frame's build
+        bitwise, a held one's in what the pass decides and the points it reads (:func:`_assert_same_pass`); after each
+        held store the chain that sorts takes the held history (:func:`_copy_state`)."""
         scene = _Scene("cpu", 42)
         plain, recording = _recording_pair(scene, 128)
         decisions = _decisions(recording)
@@ -2211,12 +2439,18 @@ class TestPatchFrameModes(unittest.TestCase):
                     state.build(scene.model, scene.state, scene.contacts)
                 expected = "empty" if live == 0 else ("keep" if substep else "sort")
                 self.assertEqual(decisions[-1], expected, context)
-                assert_same_state(recording, plain, context, records=False)
+                held = expected == "keep"
+                if held:
+                    _assert_same_pass(recording, plain, live, context)
+                else:
+                    assert_same_state(recording, plain, context, records=False)
                 _assert_record(self, recording, _frame_identity(recording, scene.contacts), context)
                 assert_empty_tail(recording, context)
                 kept += live if substep else 0
                 for state in (plain, recording):
                     store_frame(state, scene.state)
+                if held:
+                    _copy_state(plain, recording)
                 assert_same_state(recording, plain, f"{context} store", records=False)
         self.assertGreater(kept, 0, "substeps must reuse live pairs")
 
@@ -2372,8 +2606,8 @@ def _falling_boxes(device):
 class _SolverTwin:
     """A FeatherPGS scene under default patch friction with two contact streams and double-buffered states.
 
-    :meth:`sort_every_build` makes the twin the always-sort chain that frame
-    reuse must match bitwise (:func:`_sort_every_build`). ``jaws`` selects the
+    :meth:`sort_every_build` makes the twin the always-sort chain, which a
+    new frame's build matches bitwise (:func:`_sort_every_build`). ``jaws`` selects the
     squeezing gripper of the friction-anchor tests, whose graphs capture two
     solver steps each, and ``boxes`` free boxes above a ground plane, whose
     contact frames are empty until they land, instead of the arms over boxes.
@@ -2508,27 +2742,30 @@ _STEP_PLAN = (
 
 
 class TestPatchSolverFrameReuse(unittest.TestCase):
-    def test_solver_steps_keep_frames_bitwise_as_the_always_sort_chain(self):
-        """Keep the sorted pairs on substeps that share a frame, bitwise as the always-sort chain.
+    def test_solver_steps_keep_frames_on_the_substeps_that_share_them(self):
+        """Keep the sorted pairs and the regions on substeps that share a frame.
 
         Every first substep after a collision pass, a lowered count, an
         advanced generation, a shape change, another contact stream or a return
-        to the first sorts, and every other substep keeps its pairs, a body
-        change included.
+        to the first sorts, and every other substep keeps its pairs and its
+        regions, a body change included.
         """
-        twin, plain = _SolverTwin("cpu"), _SolverTwin("cpu").sort_every_build()
+        twin = _SolverTwin("cpu")
         decisions = _decisions(twin.patches)
-        for each in (twin, plain):
-            each.pair(collide=True)
+        twin.pair(collide=True)
         for index, (event, first) in enumerate(_STEP_PLAN):
             context = f"pair {index} {event}"
-            stream = _change((twin, plain), event)
+            stream = _change((twin,), event)
             for substep in range(2):
-                for each in (twin, plain):
-                    each.substep(stream, collide=substep == 0 and event == "collide")
+                twin.substep(stream, collide=substep == 0 and event == "collide")
                 self.assertEqual(decisions[-1], "keep" if substep else first, f"{context} substep {substep}")
                 twin.assert_sorted(self, stream, f"{context} substep {substep}")
-                _assert_same_twins(twin, plain, f"{context} substep {substep}")
+                live = int(twin.patches.extent.numpy()[1])
+                owner = twin.patches.current.owner.numpy()[:live]
+                if substep == 0:
+                    first_owner = owner.copy()
+                else:
+                    np.testing.assert_array_equal(owner, first_owner, f"{context}: the held frame's regions")
 
     def test_caller_count_writes_make_the_next_step_sort(self):
         """Sort a step whose contact count a caller lowered since the last build, as a chain that sorts it does.
@@ -2559,7 +2796,7 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "graph capture needs CUDA")
     def test_solver_graphs_reuse_built_frames(self):
-        """Replay collide and substep graphs bitwise as eager always-sort steps, sorting only new frames.
+        """Replay collide and substep graphs bitwise as eager steps, sorting only new frames.
 
         A probe captured after each build shows on every replay how it prepared
         its frame (:class:`_DecisionProbe`): a graph's second build keeps its
@@ -2570,7 +2807,6 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
         for _ in range(3):
             for twin in (graph, eager):
                 twin.pair(collide=True)
-        eager.sort_every_build()
         captured = {}
         probe = _DecisionProbe(graph.patches, 2)
         for name, stream, collide in (("collide", 0, True), ("step", 0, False), ("swap", 1, False)):
@@ -2597,7 +2833,6 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
         # Eager steps leave the slots holding the first stream's frame, recorded as sorted.
         for twin in (graph, eager):
             twin.pair(collide=True)
-        eager.sort_every_build()
         order = np.arange(graph.streams[0].rigid_contact_max)
         # The replacement holds the frame, with the same generation and count.
         reused = [_replace_first_stream(twin, order) for twin in (graph, eager)]
@@ -2616,7 +2851,7 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "graph capture needs CUDA")
     def test_graphs_with_a_caller_fork_across_steps_step_as_eager_steps(self):
-        """Step bitwise as eager always-sort steps while a stream the caller forked is unjoined.
+        """Step bitwise as eager steps while a stream the caller forked is unjoined.
 
         Both builds keep the frame that the last eager step left sorted, as without the fork.
         """
@@ -2625,7 +2860,6 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
         for _ in range(3):
             for twin in (graph, eager):
                 twin.pair(collide=True)
-        eager.sort_every_build()
         side = wp.Stream("cuda:0")
         overlapped = wp.zeros(1024, dtype=float, device="cuda:0")
         probe = _DecisionProbe(graph.patches, 2)
@@ -2655,8 +2889,6 @@ class TestPatchSolverFrameReuse(unittest.TestCase):
         for _ in range(12):
             for twin in (*graphs, *eagers):
                 twin.pair(collide=True)
-        for twin in eagers:
-            twin.sort_every_build()
         with wp.ScopedCapture(device="cuda:0") as capture:
             for twin in graphs:
                 twin.pair(collide=True)
@@ -2766,7 +2998,7 @@ _COLLISION_PASSES = {
 
 
 def run_captured_collision_passes(test, device, replays):
-    """Replay graphs of collision passes bitwise as the eager always-sort chain, sorting once per pass.
+    """Replay graphs of collision passes bitwise as eager steps, sorting once per pass.
 
     A probe captured after each build shows on every replay that each pass's
     first substep sorts and its later substeps keep their pairs
@@ -2782,7 +3014,6 @@ def run_captured_collision_passes(test, device, replays):
             for _ in range(2 if cuda else 12):
                 for twin in (graph, eager):
                     twin.pair(collide=True)
-            eager.sort_every_build()
             probe = _DecisionProbe(graph.patches, sum(passes))
             with wp.ScopedCapture(device=device) as capture:
                 _step_passes(graph, passes, probe)
@@ -2809,7 +3040,6 @@ def run_captured_steps_without_a_collision_pass(test, device, replays):
     for _ in range(12):
         for twin in (graph, eager):
             twin.pair(collide=True)
-    eager.sort_every_build()
     probe = _DecisionProbe(graph.patches, 2)
     with wp.ScopedCapture(device=device) as capture:
         graph.substep()
@@ -2840,7 +3070,7 @@ def run_captured_contact_writes(test, device):
     The caller's kernel runs between the two captured substeps of a collision
     pass: it lowers the count, advances the generation, or clears the contacts
     and restores their count. Each makes the second substep sort, bitwise as
-    the always-sort chain, with its anchors kept.
+    eager steps, with its anchors kept.
     """
     for write in ("count", "generation", "clear"):
         with test.subTest(device=device, write=write):
@@ -2849,7 +3079,6 @@ def run_captured_contact_writes(test, device):
             for _ in range(12):
                 for twin in (graph, eager):
                     twin.pair(collide=True)
-            eager.sort_every_build()
             test.assertTrue(np.any(graph.patches.previous.valid.numpy()), "the landed boxes must store anchors")
             saved = {twin: wp.zeros(1, dtype=wp.int32, device=device) for twin in (graph, eager)}
 
@@ -2890,8 +3119,8 @@ def run_captured_entry_filter(test, device, replays):
     a coupled entry and builds the patch frame of the filtered buffer twice, as
     an entry's substeps do. The collision pass advances its own buffer's
     generation only, so the filter's advance of the entry buffer's generation
-    alone makes each pass's first build sort. Replays match an always-sort
-    patch state bitwise.
+    alone makes each pass's first build sort. Replays match a patch state
+    built eagerly bitwise.
     """
     from newton.solvers import SolverSemiImplicit  # noqa: PLC0415
     from newton.solvers.experimental.coupled import SolverCoupled  # noqa: PLC0415
@@ -2934,7 +3163,6 @@ def run_captured_entry_filter(test, device, replays):
         return filtered
 
     filtered = entry_passes((plain, patches), passes=1)
-    _sort_every_build(plain)
     test.assertIsNot(filtered, contacts)
     test.assertGreater(int(filtered.rigid_contact_count.numpy()[0]), 0, "the boxes must touch the ground")
     probe = _DecisionProbe(patches, 4)
@@ -3004,8 +3232,8 @@ def run_replay_past_the_captured_rows(test, device, replays=3):
 class TestPatchCapturedFrameReuse(unittest.TestCase):
     """Graphs captured as Isaac Lab captures them, replayed on the CPU and on CUDA."""
 
-    def test_collision_pass_graphs_step_as_the_always_sort_chain(self):
-        """Replay [collide, step, ...] graphs bitwise as eager always-sort steps, sorting once per collision pass."""
+    def test_collision_pass_graphs_step_as_eager_steps(self):
+        """Replay [collide, step, ...] graphs bitwise as eager steps, sorting once per collision pass."""
         run_captured_collision_passes(self, "cpu", replays=4)
 
     def test_graphs_without_a_collision_pass_sort_only_new_frames(self):
@@ -3021,8 +3249,8 @@ class TestPatchCapturedFrameReuse(unittest.TestCase):
         run_captured_entry_filter(self, "cpu", replays=4)
 
     @unittest.skipUnless(wp.is_cuda_available(), "graph capture needs CUDA")
-    def test_collision_pass_graphs_step_as_the_always_sort_chain_on_the_device(self):
-        """Replay collision-pass graphs on CUDA bitwise as eager always-sort steps, with one sort per pass."""
+    def test_collision_pass_graphs_step_as_eager_steps_on_the_device(self):
+        """Replay collision-pass graphs on CUDA bitwise as eager steps, with one sort per pass."""
         run_captured_collision_passes(self, "cuda:0", replays=100)
 
     @unittest.skipUnless(wp.is_cuda_available(), "graph capture needs CUDA")
