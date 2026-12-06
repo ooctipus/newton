@@ -30,6 +30,7 @@ _NUMBER_RULES = (
     ("pgs_contact_regularization", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("restitution_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("sleep_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
+    ("substeps", int, lambda value: value >= 1, "must be positive", False),
     ("dense_max_constraints", int, lambda value: value >= 1, "must be positive", False),
     # The free bodies' rows per world. Every class but native sparse factors and the sparse diagonal runs the
     # matrix-free sweeps, whatever this capacity: none selects a route.

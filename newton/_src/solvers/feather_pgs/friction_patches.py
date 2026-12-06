@@ -2337,9 +2337,12 @@ class _FrictionPatchState:
         articulation_pair_gap_gate=0.0,
         friction_gap=float("inf"),
         tracking=None,
+        held=False,
     ):
         """Build the current patch frame from ``contacts``, in the collision pipeline's order (see
-        :class:`_FrictionPatchState`); ``tracking`` is each shape's tracking word (``None`` where no shape tracks)."""
+        :class:`_FrictionPatchState`); ``tracking`` is each shape's tracking word (``None`` where no shape tracks).
+        ``held``: the frame is the last build's, which a store followed (a later substep of one collision pass), so
+        the launches over a new frame's work, which would find none, are not issued."""
         bodies = 0 if state.body_q is None else state.body_q.shape[0]
         if pair_key_stride(bodies, model.shape_body.shape[0]) != self.key_stride:
             raise ValueError(
@@ -2363,7 +2366,7 @@ class _FrictionPatchState:
         )
         generation, stream = self.frame_of(contacts)
         self._launch_prepare([*prepare_inputs, generation, stream, self.built_frame])
-        self._launch_build(model, state, generation, stream)
+        self._launch_build(model, state, generation, stream, held)
 
     def _launch_prepare(self, inputs):
         """Prepare the slots, a pass over every slot an earlier frame used, then follow its published extent.
@@ -2385,10 +2388,41 @@ class _FrictionPatchState:
         )
         self.pool.begin_updates()
 
-    def _launch_build(self, model, state, generation, stream):
+    def _launch_build(self, model, state, generation, stream, held):
         """Build the regions of the prepared, sorted slots and record their frame: ``generation``'s, of ``stream``.
         A new frame's are made (:func:`_build`) and listed in the frame's order (:func:`_count_regions`,
-        :func:`_list_regions`), then every frame's placed (:func:`_place`)."""
+        :func:`_list_regions`), then every frame's placed (:func:`_place`). A ``held`` frame's build has only the
+        placement's first step (its other launches follow a new frame's work, which it has none of)."""
+        if not held:
+            self._launch_new_frame(model, generation, stream)
+        # The placement's steps: the first over every frame's regions, the others over a new frame's only.
+        for step, work in ((0, _PLACE_EXTENT), (1, _BUILD_EXTENT), (2, _BUILD_EXTENT)):
+            if held and work == _BUILD_EXTENT:
+                continue
+            self.pool.launch(
+                _place,
+                self.build_threads,
+                inputs=[
+                    self.extent,
+                    state.body_q,
+                    self.previous_q,
+                    model.shape_transform,
+                    model.shape_collision_radius,
+                    self.build_threads,
+                    self.current,
+                    self.previous,
+                    self.view,
+                    self.regions,
+                    step,
+                ],
+                outputs=[self.fresh],
+                extent=self.extent[work : work + 1],
+                clamp=True,
+                block_dim=self.build_block_dim,
+            )
+
+    def _launch_new_frame(self, model, generation, stream):
+        """A new frame's regions (:func:`_build`), counted and listed in the frame's order."""
         self.pool.launch(
             _build,
             self.build_threads,
@@ -2429,29 +2463,6 @@ class _FrictionPatchState:
             extent=self.extent[_BUILD_EXTENT : _BUILD_EXTENT + 1],
             clamp=True,
         )
-        # The placement's steps: the first over every frame's regions, the others over a new frame's only.
-        for step, work in ((0, _PLACE_EXTENT), (1, _BUILD_EXTENT), (2, _BUILD_EXTENT)):
-            self.pool.launch(
-                _place,
-                self.build_threads,
-                inputs=[
-                    self.extent,
-                    state.body_q,
-                    self.previous_q,
-                    model.shape_transform,
-                    model.shape_collision_radius,
-                    self.build_threads,
-                    self.current,
-                    self.previous,
-                    self.view,
-                    self.regions,
-                    step,
-                ],
-                outputs=[self.fresh],
-                extent=self.extent[work : work + 1],
-                clamp=True,
-                block_dim=self.build_block_dim,
-            )
 
     def _prepare_inputs(
         self,

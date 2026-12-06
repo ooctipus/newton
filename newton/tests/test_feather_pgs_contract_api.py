@@ -241,6 +241,66 @@ for _test in (
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# substeps
+#
+# The ``substeps`` option: one step runs a collision pass's substeps, each from the last one's state, as the caller's
+# own loop of steps against the same contacts would.
+# ---------------------------------------------------------------------------------------------------------------------
+
+SUBSTEPS = 3
+
+
+def _frames(model, substeps, frames=4):
+    """Collide once a frame, then run the frame's ``SUBSTEPS`` steps: in one step of ``substeps`` substeps, or in the
+    caller's loop of one-substep steps. Return the published state after each frame."""
+    solver = SolverFeatherPGS(model, enable_joint_limits=True, pgs_iterations=16, substeps=substeps)
+    pipeline = newton.CollisionPipeline(model, growable_contacts=True)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    published = []
+    for _ in range(frames):
+        pipeline.collide(state_0, contacts)
+        state_0.clear_forces()
+        for _ in range(SUBSTEPS // substeps):
+            solver.step(state_0, state_1, control, contacts, DT * substeps)
+            state_0, state_1 = state_1, state_0
+        published.append({name: getattr(state_0, name).numpy().copy() for name in STATE_FIELDS})
+    return contacts, published
+
+
+def test_substeps_run_one_collision_pass(test, device):
+    """Publish each frame's state from one step of three substeps as from three steps against the frame's contacts:
+    bitwise on the CPU."""
+    model = _scene(device)
+    contacts, looped = _frames(model, 1)
+    _, inside = _frames(model, SUBSTEPS)
+    test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+    for frame, (expected, actual) in enumerate(zip(looped, inside, strict=True)):
+        for name, values in expected.items():
+            test.assertTrue(np.all(np.isfinite(values)), f"frame {frame} {name}")
+            if wp.get_device(device).is_cuda:
+                np.testing.assert_allclose(actual[name], values, rtol=0.0, atol=CUDA_INSTANCE_ATOL)
+            else:
+                np.testing.assert_array_equal(actual[name], values, err_msg=f"frame {frame} {name}")
+
+
+class TestFeatherPGSSubsteps(unittest.TestCase):
+    def test_substeps_must_be_positive(self):
+        """Refuse a step of no substeps."""
+        with self.assertRaisesRegex(ValueError, "substeps"):
+            SolverFeatherPGS(_scene("cpu"), substeps=0)
+
+
+add_function_test(
+    TestFeatherPGSSubsteps,
+    test_substeps_run_one_collision_pass.__name__,
+    test_substeps_run_one_collision_pass,
+    devices=devices,
+)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # hetero guard
 #
 # Construction of SolverFeatherPGS on heterogeneous multi-world models.

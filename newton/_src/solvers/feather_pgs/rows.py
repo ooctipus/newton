@@ -1037,10 +1037,11 @@ class RowLaws:
                 clamp=True,
             )
 
-    def build_patches(self, solver, state_in: State, contacts: Contacts | None) -> None:
+    def build_patches(self, solver, state_in: State, contacts: Contacts | None, held: bool = False) -> None:
         """Build the step's friction regions (:meth:`.friction_patches.FrictionPatches.build`) where its contacts hold
-        rows. They read the input poses, the contacts and their own last frame only, and publish whether the contact
-        set is the last step's (:meth:`bound_topology`), so the step builds them beside the tree factor's chain."""
+        rows, ``held`` on a later substep of the collision pass. They read the input poses, the contacts and their own
+        last frame only, and publish whether the contact set is the last step's (:meth:`bound_topology`), so the step
+        builds them beside the tree factor's chain."""
         if _holds_contact_rows(contacts):
             self.friction_patches.build(
                 solver.model,
@@ -1055,6 +1056,7 @@ class RowLaws:
                 articulation_pair_gap_gate=solver.options.articulation_pair_contact_gap_gate,
                 friction_gap=solver.options.contact_friction_gap_threshold,
                 tracking=self.shape_tracking,
+                held=held,
             )
 
     def link_regions(self, solver, contacts):

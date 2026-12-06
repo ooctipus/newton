@@ -236,6 +236,7 @@ class SolverFeatherPGS(SolverBase):
         self,
         model: Model,
         *,
+        substeps: int = 1,
         angular_damping: float = 0.0,
         update_mass_matrix_interval: int = 1,
         enable_contact_friction: bool = True,
@@ -270,6 +271,10 @@ class SolverFeatherPGS(SolverBase):
 
         Args:
             model (Model): the model to be simulated.
+            substeps (int, optional): The substeps one :meth:`step` runs, each of ``dt / substeps``, against the
+                step's contacts: one collision pass. What the pass decides (the contacts' friction regions) is decided
+                once; each substep integrates from the last one's state, under the step's control and applied wrenches
+                (``state_in.body_f``). A step that collides each time takes 1. Must be positive. Defaults to 1.
             contact_torsion: Resist spin about each contact's normal: a friction contact takes a spin row beside its
                 friction pair, and the pair and the spin row share the elliptic cone
                 ``|(t1 / mu, t2 / mu, s / mu_t)| <= lambda_n`` (the soft-finger contact). ``mu_t`` [m] is the
@@ -454,11 +459,17 @@ class SolverFeatherPGS(SolverBase):
         super().__init__(model)
         # Every scalar option coerced and checked once (configuration.OPTION_RULES).
         self.options = options = check_options(SolverFeatherPGS.__init__, requested_options, contact_identity=identity)
+        if options.substeps > 1 and model.particle_count:
+            # The particles' forces are evaluated into the step's input state, which a step's substeps share.
+            raise ValueError("substeps above 1 step models without particles")
 
         # The solver's device fields (the primitives' field groups), on the model's device.
         self._arrays = SolverArrays(self, model.device)
 
         self._step = 0
+        # The states between a step's substeps (:meth:`_between`): two of the caller's model, made here, outside any
+        # capture (a cut model mirrors each state it steps where the state is made).
+        self._substates = (self.cut.source.state(), self.cut.source.state()) if options.substeps > 1 else ()
         # The tree factor: the augmented state, the mass-update cadence and the FK/ID cache now; its masks, drives,
         # factors and evaluator as construction reaches them.
         self.factor = TreeFactor(model, options)
@@ -1043,12 +1054,14 @@ class SolverFeatherPGS(SolverBase):
         *,
         observables: SolverBase.Observables | None = None,
     ):
-        """Advance one step; with :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` requested in
+        """Advance one step of ``dt`` in the solver's ``substeps`` (the ``substeps`` option); with
+        :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` requested in
         ``observables``, also write each contact's solved force into ``observables.contact_f``; with
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`, each body's incoming joint wrench over the step
         into ``observables.body_parent_f`` (world frame, at the body's centre of mass: the joint's constraint wrench with
         its drive, limit and passive forces, from the bodies' momentum balance over the solve; see
-        :mod:`.joint_wrenches`). A body whose joint the solver cuts into a loop reports its tree joint's wrench.
+        :mod:`.joint_wrenches`). A body whose joint the solver cuts into a loop reports its tree joint's wrench. Both
+        are the last substep's.
 
         The contact force is linear only: its torque half is zero, not a solved wrench about body0's center of
         mass. With persistent patches, normal and friction rows can act at different points, so crossing the
@@ -1071,22 +1084,50 @@ class SolverFeatherPGS(SolverBase):
             self._plan_anew(dataclasses.replace(self.options, contact_identity=identity))
         # A step of the current plan: no graph replays a retired one from here (:meth:`_grow_rows`).
         self._retired = None
-        while True:
-            try:
-                self._plan.run(Step(state_in, state_out, control, contacts, dt, collide_done_event, self._step))
-                break
-            except RowsDropped as dropped:
-                # Outside capture a world that asked past a capacity ended the step before it latched a status or wrote
-                # anything it keeps: grow the capacity and repeat the step, which then drops nothing. The growth runs
-                # past this handler, whose traceback holds the old plan.
-                asked = dropped.asked
-            if not self._grow_rows(asked):
-                raise RuntimeError(f"FeatherPGS: a world asked for {asked} rows, and the capacities did not grow")
+        # The substeps, each from the last one's state (the solver's own between them), all against the step's
+        # contacts: every substep after the first holds the collision pass's frame.
+        substeps = self.options.substeps
+        states = (state_in, *self._between(state_in, substeps - 1), state_out)
+        held = False
+        for k in range(substeps):
+            while True:
+                try:
+                    self._plan.run(
+                        Step(
+                            states[k],
+                            states[k + 1],
+                            control,
+                            contacts,
+                            dt / substeps,
+                            collide_done_event if k == 0 else None,
+                            self._step,
+                            held,
+                        )
+                    )
+                    break
+                except RowsDropped as dropped:
+                    # Outside capture a world that asked past a capacity ended the substep before it latched a status
+                    # or wrote anything it keeps: grow the capacity and repeat the substep, which then drops nothing
+                    # and, on the grown plan, decides the pass's frame itself. The growth runs past this handler, whose
+                    # traceback holds the old plan.
+                    asked = dropped.asked
+                held = False
+                if not self._grow_rows(asked):
+                    raise RuntimeError(f"FeatherPGS: a world asked for {asked} rows, and the capacities did not grow")
+            held = True
+        last_in, last_out = states[-2], states[-1]
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
             self.sweep.forces(contacts, observables.contact_f)
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
-            parent_wrenches(self, state_in, state_out, contacts, observables.body_parent_f)
+            parent_wrenches(self, last_in, last_out, contacts, observables.body_parent_f)
         return state_out
+
+    def _between(self, state_in: State, count: int) -> tuple[State, ...]:
+        """The ``count`` states between a step's substeps: the solver's two, in turn; each takes the step's applied
+        wrenches (``state_in.body_f``, the same array)."""
+        for state in self._substates:
+            state.body_f = state_in.body_f
+        return tuple(self._substates[k % 2] for k in range(count))
 
     def collision_sleep_filter(self) -> tuple[wp.array[wp.vec2i], wp.array2d[wp.int32]] | None:
         """Return the shapes' sleep index and the live sleep state for

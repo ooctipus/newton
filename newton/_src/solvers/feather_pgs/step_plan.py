@@ -331,6 +331,7 @@ class Step:
         "control",
         "dt",
         "event",
+        "held",
         "index",
         "qd",
         "source_in",
@@ -339,7 +340,7 @@ class Step:
         "state_out",
     )
 
-    def __init__(self, state_in, state_out, control, contacts, dt: float, event, index: int):
+    def __init__(self, state_in, state_out, control, contacts, dt: float, event, index: int, held: bool = False):
         # The caller's states, which the leave publishes; the forest's states and control (body_cut), the caller's
         # on a pure forest, from the enter on.
         self.source_in, self.source_out = state_in, state_out
@@ -347,6 +348,8 @@ class Step:
         self.contacts, self.dt, self.index = contacts, dt, index
         # The collision pass's event, waited on once, before the first stage that reads what it produced.
         self.event = event
+        # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
+        self.held = held
 
     def enter(self, cut, cache_valid) -> None:
         self.state_in, self.state_out, self.control = cut.enter(
@@ -410,7 +413,7 @@ class Read(NamedTuple):
     name: str | None = None
 
 
-STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, QD, SOURCE_IN, SOURCE_OUT = (
+STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, QD, SOURCE_IN, SOURCE_OUT = (
     Read(name)
     for name in (
         None,
@@ -419,6 +422,7 @@ STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, QD, SOURCE_IN, SOURCE_OUT = (
         "control",
         "contacts",
         "dt",
+        "held",
         "state_in.joint_qd",
         "source_in",
         "source_out",
@@ -557,7 +561,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
             s1,
             "build_patches",
             True,
-            (STEP, "beside_contacts", patch_build, laws, "build_patches", solver, STATE_IN, CONTACTS),
+            (STEP, "beside_contacts", patch_build, laws, "build_patches", solver, STATE_IN, CONTACTS, HELD),
         ),
         (s1, "join_drives", forked, (overlap, "join")),
         (s1, "turn_forces", turning, (STEP, "beside", factor.turn_beside, factor, "turn_forces", STATE_IN, DT)),
