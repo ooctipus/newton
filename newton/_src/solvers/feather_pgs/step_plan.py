@@ -327,12 +327,16 @@ class Step:
     stages that read or set them."""
 
     __slots__ = (
+        "ahead",
         "contacts",
         "control",
         "dt",
         "event",
+        "first",
         "held",
         "index",
+        "last",
+        "later",
         "qd",
         "source_in",
         "source_out",
@@ -340,7 +344,20 @@ class Step:
         "state_out",
     )
 
-    def __init__(self, state_in, state_out, control, contacts, dt: float, event, index: int, held: bool = False):
+    def __init__(
+        self,
+        state_in,
+        state_out,
+        control,
+        contacts,
+        dt: float,
+        event,
+        index: int,
+        held: bool = False,
+        first: bool = True,
+        last: bool = True,
+        ahead: tuple = (),
+    ):
         # The caller's states, which the leave publishes; the forest's states and control (body_cut), the caller's
         # on a pure forest, from the enter on.
         self.source_in, self.source_out = state_in, state_out
@@ -350,11 +367,19 @@ class Step:
         self.event = event
         # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
         self.held = held
+        # The substep's place in the step (the stages only some substeps run, :data:`WHEN`); on the first, the other
+        # caller's states the step's later substeps write, which the enter passes the bodies no tree holds into.
+        self.first, self.later, self.last = first, not first, last
+        self.ahead = ahead
 
     def enter(self, cut, cache_valid) -> None:
         self.state_in, self.state_out, self.control = cut.enter(
-            self.state_in, self.state_out, self.control, cache_valid
+            self.state_in, self.state_out, self.control, cache_valid, self.ahead
         )
+
+    def within(self, cut) -> None:
+        """A later substep's states as the forest holds them: the last substep left its output there."""
+        self.state_in, self.state_out, self.control = cut.within(self.state_in, self.state_out, self.control)
 
     def default_control(self, model) -> None:
         if self.control is None:
@@ -434,12 +459,20 @@ def _itself(step: Step) -> Step:
     return step
 
 
+WHEN = MappingProxyType({"enter": "first", "within": "later", "leave": "last", "follow_shadows": "last"})
+"""The stages only some of a step's substeps run, by name, with the :class:`Step` field that names those substeps
+(``first``, ``later`` or ``last``): the solver holds the bodies for the step, entering the caller's state on its first
+substep and publishing on its last. Every other stage runs every substep."""
+
+
 class Stage(NamedTuple):
-    """One stage of the step: its name and its owners' calls, each ``(owner, arguments, method, reads)``: the method
-    read by name when the stage runs, on ``arguments`` with the step's fields in place (``reads``)."""
+    """One stage of the step: its name, its owners' calls, each ``(owner, arguments, method, reads)``: the method
+    read by name when the stage runs, on ``arguments`` with the step's fields in place (``reads``), and the substep
+    that run it (a :class:`Step` field, :data:`WHEN`), or ``None`` for every substep."""
 
     name: str
     calls: tuple[tuple, ...]
+    when: str | None = None
 
     @classmethod
     def bind(cls, name: str, calls) -> Stage:
@@ -454,9 +487,11 @@ class Stage(NamedTuple):
                 if type(read) is Read
             )
             bound.append((*held, method, reads))
-        return cls(name, tuple(bound))
+        return cls(name, tuple(bound), WHEN.get(name))
 
     def run(self, step: Step) -> None:
+        if self.when is not None and not getattr(step, self.when):
+            return
         for owner, arguments, method, reads in self.calls:
             values = list(arguments)
             for index, read in reads:
@@ -543,6 +578,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     rows = (
         # The call's bind: the contacts' material and pool.
         (call, "enter", not pure, (STEP, "enter", cut, factor.fk_id_cache_valid)),
+        (call, "within", not pure, (STEP, "within", cut)),
         # A kinematic root whose body state was written since the last publication follows it (before FK/ID).
         (call, "follow_prescribed", factor.prescribes, (factor, "follow_prescribed", STATE_IN)),
         (call, "default_control", True, (STEP, "default_control", model)),

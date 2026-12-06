@@ -170,9 +170,10 @@ class _Live:
 @wp.struct
 class _Boundary:
     """A step's input across the boundary (:meth:`BodyCut.enter`): the caller's state and control (``caller_*``), their
-    mirrors' arrays, and the output's mirror's poses and twists, which take the input's for the bodies outside every
-    tree. ``bodies`` counts the caller's bodies (none: no state crosses, a notification's gather), ``controls`` the
-    control's joint inputs that exist, a bit each (force, target position, target speed, actuation)."""
+    mirrors' arrays, and the poses and twists of the output's mirror and of the ``ahead`` mirrors the step's later
+    substeps write (none, one or two), which take the input's for the bodies outside every tree. ``bodies`` counts the
+    caller's bodies (none: no state crosses, a notification's gather), ``controls`` the control's joint inputs that
+    exist, a bit each (force, target position, target speed, actuation)."""
 
     bodies: int
     caller_joint_q: wp.array[float]
@@ -187,6 +188,11 @@ class _Boundary:
     body_f: wp.array[wp.spatial_vector]
     out_body_q: wp.array[wp.transform]
     out_body_qd: wp.array[wp.spatial_vector]
+    ahead: int
+    ahead_body_q: wp.array[wp.transform]
+    ahead_body_qd: wp.array[wp.spatial_vector]
+    last_body_q: wp.array[wp.transform]
+    last_body_qd: wp.array[wp.spatial_vector]
     controls: int
     caller_joint_f: wp.array[float]
     caller_joint_target_q: wp.array[float]
@@ -280,8 +286,17 @@ def _gather(
         boundary.body_qd[i] = boundary.caller_body_qd[i]
         boundary.body_f[i] = boundary.caller_body_f[i]
         if _moves(outside, i):
-            boundary.out_body_q[outside.into[i]] = boundary.caller_body_q[outside.outof[i]]
-            boundary.out_body_qd[outside.into[i]] = boundary.caller_body_qd[outside.outof[i]]
+            k = outside.into[i]
+            q = boundary.caller_body_q[outside.outof[i]]
+            qd = boundary.caller_body_qd[outside.outof[i]]
+            boundary.out_body_q[k] = q
+            boundary.out_body_qd[k] = qd
+            if boundary.ahead > 0:
+                boundary.ahead_body_q[k] = q
+                boundary.ahead_body_qd[k] = qd
+            if boundary.ahead > 1:
+                boundary.last_body_q[k] = q
+                boundary.last_body_qd[k] = qd
 
 
 @wp.kernel(enable_backward=False)
@@ -982,7 +997,7 @@ class BodyCut:
             self._rederived = wp.zeros(topology.trees, dtype=wp.bool, device=device)
         self._seat_map = mapped(loops.size, indices(self.primary), indices(self.shadow), self._seated_links)
         # The bodies no tree holds stand outside the solver: the step passes their pose and twist through (no finish
-        # writes them), so the output's mirror takes the input's at the enter.
+        # writes them), so the mirror of every output the step's substeps write takes the input's at the enter.
         outside = np.flatnonzero(body_tree[: caller.body_count] < 0)
         self._outside = mapped(outside.size, indices(outside), indices(outside)).items
         # The gathers' and the publication's one launch each, an item a thread of the widest map.
@@ -1019,6 +1034,8 @@ class BodyCut:
         self._gather_model()
         # The mirrors of the caller's states, one a state, allocated with the state (:meth:`_follow`).
         self._states: weakref.WeakKeyDictionary[State, State] = weakref.WeakKeyDictionary()
+        # The forest wrenches the last enter gathered, which a step's later substeps take (:meth:`within`).
+        self._entered_f = None
         caller.follow_states(self._follow)
 
     # --- the model's properties ---------------------------------------------------------------------------------
@@ -1153,7 +1170,12 @@ class BodyCut:
         return mirror
 
     def enter(
-        self, state_in: State, state_out: State, control: Control | None, cache_valid: wp.array
+        self,
+        state_in: State,
+        state_out: State,
+        control: Control | None,
+        cache_valid: wp.array,
+        ahead: tuple[State, ...] = (),
     ) -> tuple[State, State, Control | None]:
         """The step's input in the forest's layout, its output's mirror and its control, seated (the module docstring).
 
@@ -1163,8 +1185,12 @@ class BodyCut:
             control: The caller's control.
             cache_valid: Each tree's kinematics cache bit; every tree of a component that holds a cleared one clears
                 its own, since seating moves it.
+            ahead: The other outputs the step's later substeps write (at most two), whose mirrors the bodies no tree
+                holds pass through too: a later substep moves nothing across the boundary (:meth:`within`).
         """
         forest_in, forest_out = self.mirror(state_in), self.mirror(state_out)
+        # The step's wrenches, which its later substeps take too (within).
+        self._entered_f = forest_in.body_f
         mirror = self._control(control)
         boundary = _Boundary()
         boundary.bodies = self.source.body_count
@@ -1174,6 +1200,10 @@ class BodyCut:
             setattr(boundary, f"caller_{name}", getattr(state_in, name))
             setattr(boundary, name, getattr(forest_in, name))
         boundary.out_body_q, boundary.out_body_qd = forest_out.body_q, forest_out.body_qd
+        boundary.ahead = len(ahead)
+        for name, state in zip(("ahead", "last"), ahead, strict=False):
+            setattr(boundary, f"{name}_body_q", self.mirror(state).body_q)
+            setattr(boundary, f"{name}_body_qd", self.mirror(state).body_qd)
         if control is not None:
             controls = 0
             for bit, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd", "joint_act")):
@@ -1275,6 +1305,14 @@ class BodyCut:
             outputs=[forest_in.joint_q, forest_in.joint_qd],
             device=device,
         )
+
+    def within(self, state_in: State, state_out: State, control: Control | None) -> tuple[State, State, Control | None]:
+        """A later substep of a step's states as the forest holds them: their mirrors, the input the last substep's
+        output, unseated, with the wrenches and the control the step's enter gathered and the bodies no tree holds,
+        which it passed into every output's mirror."""
+        forest_in = self.mirror(state_in)
+        forest_in.body_f = self._entered_f
+        return forest_in, self.mirror(state_out), self._control(control)
 
     def leave(self, state_in: State, state_out: State) -> None:
         """Publish the step: the output's coordinates, and both states' bodies (the step's primary pieces, the model's

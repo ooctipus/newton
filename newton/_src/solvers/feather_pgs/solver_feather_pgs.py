@@ -1088,6 +1088,8 @@ class SolverFeatherPGS(SolverBase):
         # contacts: every substep after the first holds the collision pass's frame.
         substeps = self.options.substeps
         states = (state_in, *self._between(state_in, substeps - 1), state_out)
+        # The outputs past the first substep's: the second state between substeps (where one is) and the step's.
+        ahead = (*self._substates[1 : substeps - 1], state_out) if substeps > 1 else ()
         held = False
         for k in range(substeps):
             while True:
@@ -1102,6 +1104,9 @@ class SolverFeatherPGS(SolverBase):
                             collide_done_event if k == 0 else None,
                             self._step,
                             held,
+                            first=k == 0,
+                            last=k == substeps - 1,
+                            ahead=ahead,
                         )
                     )
                     break

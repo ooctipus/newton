@@ -250,8 +250,8 @@ for _test in (
 SUBSTEPS = 3
 
 
-def _frames(model, substeps, frames=4):
-    """Collide once a frame, then run the frame's ``SUBSTEPS`` steps: in one step of ``substeps`` substeps, or in the
+def _frames(model, substeps, frames=4, count=SUBSTEPS):
+    """Collide once a frame, then run the frame's ``count`` steps: in one step of ``substeps`` substeps, or in the
     caller's loop of one-substep steps. Return the published state after each frame."""
     solver = SolverFeatherPGS(model, enable_joint_limits=True, pgs_iterations=16, substeps=substeps)
     pipeline = newton.CollisionPipeline(model, growable_contacts=True)
@@ -262,7 +262,7 @@ def _frames(model, substeps, frames=4):
     for _ in range(frames):
         pipeline.collide(state_0, contacts)
         state_0.clear_forces()
-        for _ in range(SUBSTEPS // substeps):
+        for _ in range(count // substeps):
             solver.step(state_0, state_1, control, contacts, DT * substeps)
             state_0, state_1 = state_1, state_0
         published.append({name: getattr(state_0, name).numpy().copy() for name in STATE_FIELDS})
@@ -285,6 +285,58 @@ def test_substeps_run_one_collision_pass(test, device):
                 np.testing.assert_array_equal(actual[name], values, err_msg=f"frame {frame} {name}")
 
 
+def _loose_figures(device):
+    """Two figures of two capsules on a ball joint outside every articulation (the solver roots each and keeps the
+    ball's coordinates), bent, dropped onto a turned static box that no joint holds: a body the step passes through."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg.mu = 0.6
+    ground = builder.add_link(
+        xform=wp.transform((0.0, 0.0, -0.05), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3))
+    )
+    builder.add_shape_box(ground, hx=1.0, hy=1.0, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.6))
+    along_x = wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi))
+    bend = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -0.4)
+    for x in (-0.3, 0.3):
+        joint = wp.vec3(x, 0.0, 0.07)
+        links = (
+            builder.add_link(
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3) * 0.01),
+                xform=wp.transform(joint - wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+            ),
+            builder.add_link(
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3) * 0.01),
+                xform=wp.transform(joint + wp.quat_rotate(bend, wp.vec3(0.15, 0.0, 0.0)), bend),
+            ),
+        )
+        for link in links:
+            builder.add_shape_capsule(link, xform=along_x, radius=0.05, half_height=0.1)
+        builder.add_joint_ball(
+            parent=links[0],
+            child=links[1],
+            parent_xform=wp.transform((0.15, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform((-0.15, 0.0, 0.0), wp.quat_identity()),
+        )
+    return builder.finalize(device=device, skip_validation_joints=True), ground
+
+
+def test_substeps_pass_a_body_no_tree_holds(test, device):
+    """Hold loose ball-jointed figures for a step of eight substeps on a body no joint holds: the step passes that
+    body through every substep, so the figures land as in eight steps against the frame's contacts (the balls'
+    coordinates are not re-derived from their bodies between substeps: float32 rounding) and the body stays put."""
+    model, ground = _loose_figures(device)
+    pose = model.body_q.numpy()[ground]
+    contacts, looped = _frames(model, 1, count=8)
+    _, inside = _frames(model, 8, count=8)
+    test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+    for frame, (expected, actual) in enumerate(zip(looped, inside, strict=True)):
+        for name, values in expected.items():
+            test.assertTrue(np.all(np.isfinite(actual[name])), f"frame {frame} {name}")
+            np.testing.assert_allclose(actual[name], values, rtol=1.0e-5, atol=1.0e-6, err_msg=f"frame {frame} {name}")
+        np.testing.assert_array_equal(actual["body_q"][ground], pose, err_msg=f"frame {frame}")
+
+
 class TestFeatherPGSSubsteps(unittest.TestCase):
     def test_substeps_must_be_positive(self):
         """Refuse a step of no substeps."""
@@ -296,6 +348,12 @@ add_function_test(
     TestFeatherPGSSubsteps,
     test_substeps_run_one_collision_pass.__name__,
     test_substeps_run_one_collision_pass,
+    devices=devices,
+)
+add_function_test(
+    TestFeatherPGSSubsteps,
+    test_substeps_pass_a_body_no_tree_holds.__name__,
+    test_substeps_pass_a_body_no_tree_holds,
     devices=devices,
 )
 
