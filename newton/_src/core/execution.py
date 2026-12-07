@@ -518,12 +518,14 @@ class Beside:
         device: The device of the work.
         priority: The stream's priority: 0 (the default), or -1 for work the step joins soon after it starts, whose
             blocks then go first wherever the work in between leaves a multiprocessor free.
+        stream: Another beside work's stream to run on, after what that work queued there, where this work must
+            precede that work's next start (the step joins each on its own); a stream of its own otherwise.
     """
 
-    def __init__(self, device=None, priority: int = 0):
+    def __init__(self, device=None, priority: int = 0, stream: wp.Stream | None = None):
         cuda = wp.get_device(device).is_cuda
         self.device = device
-        self.stream = wp.Stream(device, priority=priority) if cuda else None
+        self.stream = (wp.Stream(device, priority=priority) if stream is None else stream) if cuda else None
         self.started = wp.Event(device) if cuda else None
         self.done = wp.Event(device) if cuda else None
 

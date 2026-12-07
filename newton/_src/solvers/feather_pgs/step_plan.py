@@ -331,6 +331,7 @@ class Step:
         "contacts",
         "control",
         "dt",
+        "early",
         "event",
         "first",
         "held",
@@ -369,7 +370,7 @@ class Step:
         self.held = held
         # The substep's place in the step (the stages only some substeps run, :data:`WHEN`); on the first, the other
         # caller's states the step's later substeps write, which the enter passes the bodies no tree holds into.
-        self.first, self.later, self.last = first, not first, last
+        self.first, self.later, self.early, self.last = first, not first, not last, last
         self.ahead = ahead
 
     def enter(self, cut, cache_valid) -> None:
@@ -459,10 +460,23 @@ def _itself(step: Step) -> Step:
     return step
 
 
-WHEN = MappingProxyType({"enter": "first", "within": "later", "leave": "last", "follow_shadows": "last"})
+WHEN = MappingProxyType(
+    {
+        "enter": "first",
+        "within": "later",
+        "join_carries": "later",
+        "carry_patches_beside": "early",
+        "carry_beside": "early",
+        "carry_patches": "last",
+        "carry": "last",
+        "leave": "last",
+        "follow_shadows": "last",
+    }
+)
 """The stages only some of a step's substeps run, by name, with the :class:`Step` field that names those substeps
-(``first``, ``later`` or ``last``): the solver holds the bodies for the step, entering the caller's state on its first
-substep and publishing on its last. Every other stage runs every substep."""
+(``first``, ``later``, ``early`` or ``last``): the solver holds the bodies for the step, entering the caller's state on
+its first substep and publishing on its last, and a substep before the last carries its contacts beside the next one's
+trees. Every other stage runs every substep."""
 
 
 class Stage(NamedTuple):
@@ -542,6 +556,12 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     # chain none of what it writes: it runs beside the chain from FK/ID on, joined before the row pass's bound, which
     # reads the pass word it publishes (rows.RowLaws.bound_topology). Its contact launches bind on its stream.
     patch_build = Beside(device)
+    # A substep's carry (the regions' finish, then the warm start's carry) reads the solve's impulses and acts words and
+    # both states, and the next substep's trees none of what it writes: on a substep before the step's last it runs
+    # beside them, on the patch build's stream (the next build reads the history it writes), joined before the next
+    # row pass, which clears what it reads. The step's last substep carries on its stream: a step leaves nothing beside.
+    carries = Beside(device, stream=patch_build.stream)
+    several = options.substeps > 1
     # The impulses' start under the warm start (the clear, the gather, the seed walk) reads the row pass's counts, slots
     # and routes, the carry and the factor, and nothing the one writer writes: it runs beside the writer from the claims
     # on, joined before the closures' seeds, which read it.
@@ -615,6 +635,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # placement's sink after the row pass, each row's rhs by the row law; the free bodies' writer runs in the row
         # pass, after their families' slots, beside the topology part), the patches' link once every contact row's
         # records are written, and the sweep's claims, which read the rows.
+        (s4, "join_carries", several, (carries, "join")),
         (s4, "begin_rows", True, (laws, "begin", solver, STATE_IN, factor, DT)),
         (s4, "write_mimics", laws.mimic_warp_kernels and holds, (laws, "write_mimics", solver, STATE_IN, DT)),
         (s4, "write_links", laws.link_count > 0 and holds, (laws, "write_links", solver, STATE_IN)),
@@ -676,6 +697,13 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # The carry: the patches' history, then under the warm start the contacts' normals and normal impulses.
         (s7p, "carry_patches", True, (sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT)),
         (s7w, "carry", warm, (sweep, "carry", CONTACTS)),
+        (
+            s7p,
+            "carry_patches_beside",
+            several,
+            (STEP, "beside", carries, sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT),
+        ),
+        (s7w, "carry_beside", warm and several, (STEP, "beside", carries, sweep, "carry", CONTACTS)),
         (dynamics, "watermarks", "row_watermark" in diagnostics, (placement, "record_watermarks", CONTACTS)),
         # The forest's boundary: a pure forest is the caller's, so it enters and leaves nothing.
         (call, "count", True, (STEP, "count", solver)),
