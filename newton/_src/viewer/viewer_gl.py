@@ -995,8 +995,14 @@ class ViewerGL(ViewerBase):
         # Inactive body-variant shapes are not rendered and must not count as changed.
         return bool(np.any(current_mask[rendered_shapes] != self._shape_transparent_mask[rendered_shapes]))
 
-    def _rebuild_shape_batches_for_opacity_groups(self):
-        """Rebuild shape batches after opacity changes move shapes between render passes."""
+    def refresh_shapes(self) -> None:
+        """Rebuild render batches after in-place shape geometry or visibility changes.
+
+        Call between frames after changing the current model's shape sources,
+        dimensions, flags, or opacity groups. Reuse geometry resources and preserve
+        camera state, markers, visible worlds, and picking buffers. Topology changes
+        require :meth:`set_model` instead.
+        """
         from .gl.opengl import MeshInstancerGL  # noqa: PLC0415
 
         shape_prefix = self._qualify("/model/shapes/")
@@ -2175,12 +2181,12 @@ class ViewerGL(ViewerBase):
         if self.model_changed:
             if self._shape_batches_have_transparency:
                 if self._shape_opacity_groups_changed():
-                    self._rebuild_shape_batches_for_opacity_groups()
+                    self.refresh_shapes()
                     return self.log_state(state)
                 self._sync_shape_opacities_from_model()
         elif not use_packed_cuda:
             if self._shape_opacity_groups_changed():
-                self._rebuild_shape_batches_for_opacity_groups()
+                self.refresh_shapes()
                 return self.log_state(state)
             self._sync_shape_opacities_from_model()
 

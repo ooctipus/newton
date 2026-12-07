@@ -453,6 +453,33 @@ def _record_reduction_overflow(
         overflow[0] = 1
 
 
+@wp.kernel
+def filter_sleeping_pairs(
+    shape_enabled: wp.array[wp.bool],
+    shape_awake: wp.array[wp.bool],
+    shape_awake_previous: wp.array[wp.bool],
+    pair_count: wp.array[wp.int32],
+    pairs: wp.array[wp.vec2i],
+):
+    i = wp.tid()
+    if i >= pair_count[0]:
+        return
+    pair = pairs[i]
+    a, b = pair[0], pair[1]
+    if a < 0 or b < 0:
+        return
+    keep = bool(True)
+    if shape_enabled:
+        keep = shape_enabled[a] and shape_enabled[b]
+    if shape_awake:
+        keep = keep and (shape_awake[a] or shape_awake[b])
+    if shape_awake_previous:
+        keep = keep and not (shape_awake_previous[a] or shape_awake_previous[b])
+    if not keep:
+        # NarrowPhase already treats negative pair indices as inactive work items.
+        pairs[i] = wp.vec2i(-1, -1)
+
+
 @wp.kernel(enable_backward=False)
 def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.array[wp.int32]):
     """Raise the contact stream's fallback flag if body-pair reduction fell back this pass."""
@@ -486,6 +513,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_collision_aabb_upper: wp.array[wp.vec3],
         shape_flags: wp.array[wp.int32],
         shape_variant_row: wp.array[wp.bool],
+        shape_enabled: wp.array[wp.bool],
+        append: bool,
         # Fused counter arrays — zeroed by thread 0 to avoid separate kernel launches.
         contact_counters: wp.array[wp.int32],
         contact_generation: wp.array[wp.int32],
@@ -514,8 +543,9 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         # Clear collision counters and bump the contact generation before
         # either broad or narrow phase can consume their work queues.
         if tid == 0:
-            for c in range(num_contact_counters):
-                contact_counters[c] = 0
+            if not append:
+                for c in range(num_contact_counters):
+                    contact_counters[c] = 0
             g = contact_generation[0]
             if g == 2147483647:
                 g = 0
@@ -528,6 +558,11 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
                 recovery.generation[0] = g
             for c in range(narrow_phase_counters.shape[0]):
                 narrow_phase_counters[c] = 0
+
+        if shape_enabled and not shape_enabled[shape_id]:
+            aabb_lower[shape_id] = wp.vec3(_EMPTY_AABB_EXTENT)
+            aabb_upper[shape_id] = wp.vec3(-_EMPTY_AABB_EXTENT)
+            return
 
         # Empty variant rows have their collision flags cleared; give them an empty AABB because broad
         # phases include every row that could hold a colliding variant shape.
@@ -3345,6 +3380,9 @@ class CollisionPipeline:
         *,
         soft_self_contact: bool = False,
         dt: float | None = None,
+        shape_enabled: wp.array | None = None,
+        shape_awake: wp.array | None = None,
+        shape_awake_previous: wp.array | None = None,
     ):
         """Run the collision pipeline using NarrowPhase.
 
@@ -3364,7 +3402,19 @@ class CollisionPipeline:
 
         Args:
             state: The current simulation state.
-            contacts: The contacts buffer to populate (will be cleared first).
+            contacts: The contacts buffer to populate, cleared unless appending a wake pass.
+            shape_enabled: Optional boolean array of shape ``(shape_count,)``. False excludes
+                a rigid shape from broad and narrow phase. This does not change rendering.
+            shape_awake: Optional boolean array of shape ``(shape_count,)``. A pair needs at
+                least one awake shape. Static shapes should be marked False.
+            shape_awake_previous: Optional previous awake mask. Appends only pairs that are
+                awake now but had neither shape awake in the preceding pass. Supply the same
+                state and enabled mask as the preceding pass. Masks support rigid contacts
+                without contact matching, gradients, particles, or speculative contacts.
+            soft_contact_margin: Deprecated; set ``soft_contact_gap`` on the
+                :class:`CollisionPipeline` constructor instead. When not
+                ``None``, the value is still honored for this call and a
+                :class:`DeprecationWarning` is emitted.
             soft_self_contact: Also run soft (cloth) self-contact detection
                 into ``contacts.soft_self_contact_data``. Requires
                 :meth:`init_soft_self_contact` to have been called. The
@@ -3385,6 +3435,26 @@ class CollisionPipeline:
             contacts.rigid_contact_max != self._rigid_contact_max or str(contacts.device) != str(self.device)
         ):
             raise ValueError("body_pair_reduction requires a Contacts buffer allocated by this pipeline's contacts()")
+        append = shape_awake_previous is not None
+        masked = shape_enabled is not None or shape_awake is not None or append
+        if append and shape_awake is None:
+            raise ValueError("shape_awake_previous requires shape_awake.")
+        if masked and (
+            self._contact_matcher is not None
+            or self._reduces_body_pairs
+            or self.model.particle_count
+            or self.requires_grad
+            or self._speculative_enabled
+        ):
+            raise ValueError(
+                "Collision activity masks require rigid contacts without matching, gradients, or speculation."
+            )
+        for mask in (shape_enabled, shape_awake, shape_awake_previous):
+            if mask is not None and (
+                mask.shape != (self.model.shape_count,) or mask.dtype != wp.bool or mask.device != self.device
+            ):
+                raise ValueError("Collision masks must be boolean shape_count arrays on the model device.")
+
         # Keep the buffer's full-surface capability marker in sync with this pipeline on every call.
         # collide() may be handed a Contacts created elsewhere (or by a flag-off pipeline); the edge/
         # face passes below would otherwise populate records while the marker stayed False, so
@@ -3401,7 +3471,7 @@ class CollisionPipeline:
         # Only call contacts.clear() if clear_buffers mode is enabled (debug path).
         # Skip the generation bump here since compute_shape_aabbs will bump it immediately
         # afterwards -- otherwise the generation would advance by 2 per collide() call.
-        if contacts.clear_buffers:
+        if contacts.clear_buffers and not append:
             contacts.clear(bump_generation=False)
         elif self._soft_mesh_contact_data is not None or contacts._soft_contact_mesh_features is not None:
             # Non-mesh emitters must not inherit rigid primitive IDs from mesh rows.
@@ -3459,6 +3529,8 @@ class CollisionPipeline:
                 model.shape_collision_aabb_upper,
                 model.shape_flags,
                 self._shape_variant_row,
+                shape_enabled,
+                append,
                 contacts.contact_counters,
                 contacts.contact_generation,
                 self.broad_phase_pair_count,
@@ -3604,6 +3676,16 @@ class CollisionPipeline:
         writer_data.max_speculative_extension = max_speculative_extension
         # Run narrow phase with custom contact writer (writes directly to Contacts format)
         launch_narrow_phase = self.narrow_phase.launch_custom_write
+        if masked:
+            wp.launch(
+                filter_sleeping_pairs,
+                self.shape_pairs_max,
+                inputs=[shape_enabled, shape_awake, shape_awake_previous, self.broad_phase_pair_count],
+                outputs=[self.broad_phase_shape_pairs],
+                device=self.device,
+                record_tape=False,
+            )
+
         narrow_phase_extension_kwargs = {}
         if type(self.narrow_phase).launch_custom_write is NarrowPhase.launch_custom_write:
             if model.shape_count:

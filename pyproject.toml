@@ -39,6 +39,7 @@ optix = [
 
 # Core simulation dependencies
 sim = [
+    "gpu-components>=0.1.0",
     # MuJoCo simulation
     "mujoco-warp~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo, warp-accelerated
     "mujoco-core~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
@@ -160,6 +161,11 @@ name = "nvidia"
 url = "https://pypi.nvidia.com/"
 explicit = true
 
+[[tool.uv.index]]
+name = "mujoco"
+url = "https://py.mujoco.org/"
+explicit = true
+
 [tool.uv]
 conflicts = [
     [
@@ -169,7 +175,9 @@ conflicts = [
 ]
 
 [tool.uv.sources]
-warp-lang = { index = "nvidia" }
+# The application selects the custom Warp build for prepared execution.
+gpu-components = { git = "https://github.com/ooctipus/gpu-components.git", rev = "5426148600ceac55f5f2d781883f13d8d29060a3" }
+mujoco-warp = { git = "https://github.com/ooctipus/mujoco_warp.git", rev = "4485f704b833d01d5bd33bd8e99d793658af6c40" }
 torch = [
     { index = "pytorch-cu128", extra = "torch-cu12" },
     { index = "pytorch-cu130", extra = "torch-cu13" },
@@ -382,6 +390,8 @@ pnd = "pnd"
 
 [tool.typos.default.extend-identifiers]
 ABD = "ABD" # Affine Body Dynamics
+# NumPy's public ndarray.flags attribute uses this spelling.
+writeable = "writeable"
 PNGs = "PNGs"
 Haa = "Haa"
 iy = "iy"

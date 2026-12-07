@@ -112,6 +112,28 @@ Downstream callers must account for the following boundaries:
 * Warp global/module compilation options are shared process state. Scoped
   restoration supports sequential calls, not concurrent threads changing
   determinism options or compiling conflicting solver configurations.
+Prepared numeric correspondence
+-------------------------------
+
+``SolverMuJoCo.model_mapping`` exposes an experimental, passive
+:class:`~newton.solvers.MuJoCoModelMapping` produced during conversion. It retains
+the exact Newton and native model endpoints and read-only integer relations for
+coordinates, DOFs, bodies, mocap roots and actuator inputs. Consumers select
+columns from these relations rather than decoding the solver's internal actuator
+encoding or reconstructing conversion from native names.
+
+Coordinate mappings describe only scalar affine conversions. A ``-1`` entry
+marks an unsupported or absent correspondence; a DOF identity alone does not
+describe the frame conversion of a free or ball joint. Scalar reference offsets
+use Newton coordinates plus the recorded offset on native writes. Actuator
+position, velocity and direct-control inputs have separate numeric relations.
+The consumer remains responsible for its supported joint and reset-frame policy.
+
+This is a preparation snapshot for immutable prototypes. Model notifications
+invalidate the solver's published snapshot; previously borrowed records must not
+be used after modifying either model endpoint. State stepping does not change
+the topology correspondence. Solver replication publishes a record with the new
+model endpoints and rebased world IDs.
 
 
 Joint types
@@ -1509,9 +1531,12 @@ Benchmark representative workloads before enabling it::
     )
 
 Sleeping is only supported by Newton's MuJoCo Warp GPU path. It requires
-``solver="newton"`` and ``use_mujoco_contacts=True`` so MuJoCo Warp's
-collision pipeline can wake sleeping bodies, and it does not support the RK4
-integrator. Unsupported combinations raise ``ValueError`` during solver
+``solver="newton"`` and does not support the RK4 integrator. Both native MuJoCo
+contacts and Newton rigid contacts support sleeping. With Newton contacts, pass
+``use_mujoco_contacts=False`` and ``collision_pipeline=pipeline`` to the solver.
+The solver owns collision timing and overwrites the supplied contacts during
+``step``; do not call ``pipeline.collide`` separately. This mode does not support
+contact matching, particles, gradients, or speculative contacts. Unsupported combinations raise ``ValueError`` during solver
 construction. When an imported MJCF contains
 ``<option><flag sleep="enable"/></option>``, leaving ``enable_sleeping`` as
 ``None`` honors that setting. An explicit constructor value takes precedence.
@@ -1563,9 +1588,53 @@ wake them; apply a force or set a nonzero velocity first. Newton-side
 joint-position edits wake only the affected sleeping trees.
 :meth:`~newton.solvers.SolverMuJoCo.reset` restores the initial sleep state in
 selected worlds, while
-:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` wakes all worlds
-after model-property updates. The sleeping path supports whole-step CUDA graph
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` wakes selected worlds
+when given ``world_mask`` (all worlds by default) after model-property updates.
+The mask limits waking; callers must restrict their property writes to those
+worlds because property synchronization still processes the complete arrays. The sleeping path supports whole-step CUDA graph
 capture.
+
+Fixed-capacity heterogeneous tasks can disable unused moving bodies at runtime::
+
+    pipeline = newton.CollisionPipeline(model)
+    solver = SolverMuJoCo(
+        model, enable_sleeping=True, use_mujoco_contacts=False, collision_pipeline=pipeline,
+    )
+    inactive_bodies = wp.array(inactive_body_ids, dtype=wp.int32, device=model.device)
+    solver.set_body_sleep_policy(inactive_bodies, SolverMuJoCo.SleepPolicy.ALWAYS)
+    # Re-enable explicitly; ALLOWED permits normal sleeping, NEVER keeps the tree awake.
+    solver.set_body_sleep_policy(inactive_bodies, SolverMuJoCo.SleepPolicy.ALLOWED)
+
+``ALWAYS`` is a runtime policy and cannot be authored in the CPU MuJoCo model.
+It survives reset, pose edits, force inputs, and property notifications. It
+preserves joint coordinates while clearing disabled DOF motion. Select every
+moving body in a partition: six sliders attached to a fixed base compile into
+six MuJoCo trees, even if Newton groups them into one articulation. Disable any
+equality constraints joining disabled trees to active trees separately.
+
+This changes active dynamics and contact generation while keeping the compiled
+body, joint, shape, and DOF layout fixed. It does not hide rendered geometry or
+mask task observations, actions, rewards, or target sampling. The task owns those
+masks and its partition/variant selections. Allocate ``nvmax`` for the largest
+simultaneously active world, including the robot; per-world policy does not make
+allocation ragged.
+
+For same-topology variants, write selected Newton body/joint/shape properties
+and call ``notify_model_changed`` with the corresponding flags and world mask,
+then reset the selected worlds. Primitive shape sizes refresh both MuJoCo
+bounding spheres and local AABBs. Mesh resources and mesh topology remain fixed
+at construction; this path does not provide runtime mesh-resource registration.
+The keyboard's cuboid collision shapes use the primitive update path. Variant
+parameter tables belong to the task rather than a second solver abstraction.
+
+Backend ownership is deliberately narrow: ``CollisionPipeline`` consumes generic
+shape activity masks; ``SolverMuJoCo`` maps Newton IDs and supplies contacts at
+MJWarp's collision callback; MJWarp owns policies, cycle traversal, wake/reset,
+and active-DOF compaction. A first contact pass wakes trees, followed by a second
+pass for newly awake pairs so support contacts exist in the same step. Do not
+introduce Newton sleep override tables, duplicate sleep-cycle kernels, or dormant
+contact replay caches. The architecture regression in ``test_mujoco_sleeping``
+guards these rejected patterns.
 
 See MuJoCo's `sleeping-islands documentation
 <https://mujoco.readthedocs.io/en/stable/programming/simulation.html#sleeping-islands>`_
@@ -1996,6 +2065,58 @@ contributions. Apply reset-time inertia and configuration changes first, then
 compute and publish the next step's budgets. Full notifications also copy the
 current budgets. This API synchronizes existing runtime model arrays; it does
 not add actuator external-load feedback or authored USD properties.
+
+Prepared variant constants
+--------------------------
+
+.. experimental::
+
+   ``SolverMuJoCo.prepare_model_constants`` and the ``constant_variant_ids`` and
+   ``root_poses_only`` notification parameters may change without notice.
+
+Applications that repeatedly select immutable scalar-joint variants can prepare
+their reference constants once. The application owns authored properties and
+variant IDs; the solver owns one compact constants row per variant. During cold
+preparation, ``prepare_model_constants(count, apply_variant, world_index=0)`` calls
+``apply_variant(id)`` for every ID. That callback must install the variant in the
+representative world and perform an ordinary eager model notification. Preparation
+leaves the final variant installed; restore the desired assignments afterward.
+Choose a representative world whose fixed roots are near the origin to reduce
+float32 cancellation during preparation; ``world_index=0`` does not guarantee
+that placement in a centered environment grid.
+
+After writing registered properties, call ``notify_model_changed`` with the complete
+``BODY_INERTIAL_PROPERTIES | JOINT_PROPERTIES | JOINT_DOF_PROPERTIES | SHAPE_PROPERTIES``
+flags and ``constant_variant_ids``. The IDs are an int32 or int64 Warp array with
+one valid registered ID per native world. A supplied ``world_mask`` restricts
+constant replacement and waking; unselected worlds' authored properties and IDs
+must remain unchanged. The ID values are a caller-owned device-input precondition.
+
+The bank replaces reference inertia calculations, subtree mass accumulation and
+body-inertia diagonalization. It does not cache live state: native current-pose
+restoration, joint-limit parameter conversion, shape/site synchronization and
+sleep transitions retain their normal ordering. Fixed world-root ``joint_X_p``
+edits may use ``root_poses_only=True`` with exactly ``JOINT_PROPERTIES``. Internal
+joint frames must not use that exemption. Every ordinary nonzero model notification
+invalidates the bank; native array descriptors must not be replaced while registered.
+
+The initial scope requires native MJWarp contacts, scalar hinge/slide joints and
+joint actuator transmissions. Kinematic locking armature, equality constraints,
+tendons, flex, cameras, lights and active actuator damping-ratio conversion are
+excluded. ``model_constants_bytes`` reports bank storage and
+``model_constants_prepare_seconds`` includes completion of the cold device copies.
+Cached notifications run outside CUDA graph capture.
+
+These reference constants are invariant under rigid root placement in the admitted
+uncoupled trees. Recomputing them at distant float32 world origins can introduce
+cancellation error. Qualification therefore also compares against independent
+double-precision reference calculations, retaining MJWarp's documented zero-trace
+regularization; cached values need not reproduce the less accurate distant-origin
+rounding of eager refresh.
+Small float32 constant differences can affect iterative-solver acceleration and
+warm-start histories even when joint positions and velocities remain within a
+comparison's limits. This API does not promise identical solver histories to eager
+refresh or bounded trajectory differences for arbitrary workloads.
 
 
 .. _mujoco-code-pointers:

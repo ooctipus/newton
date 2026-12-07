@@ -48,6 +48,18 @@ vec12 = wp.types.vector(length=12, dtype=wp.float32)
 
 
 # Utility functions
+@wp.kernel(enable_backward=False)
+def replicate_solver_indices_kernel(
+    source: wp.array[wp.int32], offset: int, components: int, target: wp.array[wp.int32]
+):
+    i = wp.tid()
+    world = i // source.shape[0]
+    value = source[i % source.shape[0]]
+    if i % components == 0 and value >= 0:
+        value += world * offset
+    target[i] = value
+
+
 @wp.func
 def safe_div(x: float, y: float) -> float:
     return x / wp.where(y != 0.0, y, FLOAT64_EPS)
@@ -3819,106 +3831,22 @@ def reset_world_buffers_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def reset_sleeping_state_kernel(
-    world_mask: wp.array[wp.bool],
-    clear_overflow: int,
-    nv: int,
-    nbody: int,
-    ntree: int,
-    awake_value: int,
-    sleep_state_static: int,
-    sleep_state_awake: int,
-    body_rootid: wp.array[wp.int32],
-    body_mocapid: wp.array[wp.int32],
-    body_treeid: wp.array[wp.int32],
-    tree_asleep: wp.array2d[wp.int32],
-    tree_awake: wp.array2d[wp.int32],
-    body_awake: wp.array2d[wp.int32],
-    body_awake_ind: wp.array2d[wp.int32],
-    dof_awake_ind: wp.array2d[wp.int32],
-    ntree_awake: wp.array[wp.int32],
-    nbody_awake: wp.array[wp.int32],
-    nv_awake: wp.array[wp.int32],
-    overflow: wp.array[wp.int32],
-):
-    """Wake every tree and rebuild sleep bookkeeping in selected worlds."""
-    worldid, elemid = wp.tid()
-    if world_mask and not world_mask[worldid]:
-        return
-
-    if elemid < ntree:
-        tree_asleep[worldid, elemid] = awake_value
-        tree_awake[worldid, elemid] = 1
-
-    if elemid < nbody:
-        if body_treeid[elemid] < 0:
-            rootid = body_rootid[elemid]
-            if body_mocapid[rootid] < 0:
-                body_awake[worldid, elemid] = sleep_state_static
-            else:
-                body_awake[worldid, elemid] = sleep_state_awake
-        else:
-            body_awake[worldid, elemid] = sleep_state_awake
-        body_awake_ind[worldid, elemid] = elemid
-
-    if elemid < nv:
-        dof_awake_ind[worldid, elemid] = elemid
-
-    if elemid == 0:
-        ntree_awake[worldid] = ntree
-        nbody_awake[worldid] = nbody
-        nv_awake[worldid] = nv
-        if clear_overflow:
-            overflow[worldid] = 0
+def clear_world_overflow_kernel(world_mask: wp.array[wp.bool], overflow: wp.array[wp.int32]):
+    worldid = wp.tid()
+    if not world_mask or world_mask[worldid]:
+        overflow[worldid] = 0
 
 
 @wp.kernel(enable_backward=False)
-def restore_sleeping_state_kernel(
-    world_mask: wp.array[wp.bool],
-    clear_overflow: int,
-    nv: int,
-    nbody: int,
-    ntree: int,
-    initial_ntree_awake: int,
-    initial_nbody_awake: int,
-    initial_nv_awake: int,
-    initial_tree_asleep: wp.array[wp.int32],
-    initial_tree_awake: wp.array[wp.int32],
-    initial_body_awake: wp.array[wp.int32],
-    initial_body_awake_ind: wp.array[wp.int32],
-    initial_dof_awake_ind: wp.array[wp.int32],
-    tree_asleep: wp.array2d[wp.int32],
-    tree_awake: wp.array2d[wp.int32],
-    body_awake: wp.array2d[wp.int32],
-    body_awake_ind: wp.array2d[wp.int32],
-    dof_awake_ind: wp.array2d[wp.int32],
-    ntree_awake: wp.array[wp.int32],
-    nbody_awake: wp.array[wp.int32],
-    nv_awake: wp.array[wp.int32],
-    overflow: wp.array[wp.int32],
+def select_sleep_trees_kernel(
+    body_ids: wp.array[wp.int32], body_sleep_index: wp.array[wp.vec2i], tree_mask: wp.array2d[wp.int32]
 ):
-    """Restore the initial sleep bookkeeping in selected worlds."""
-    worldid, elemid = wp.tid()
-    if world_mask and not world_mask[worldid]:
-        return
-
-    if elemid < ntree:
-        tree_asleep[worldid, elemid] = initial_tree_asleep[elemid]
-        tree_awake[worldid, elemid] = initial_tree_awake[elemid]
-
-    if elemid < nbody:
-        body_awake[worldid, elemid] = initial_body_awake[elemid]
-        body_awake_ind[worldid, elemid] = initial_body_awake_ind[elemid]
-
-    if elemid < nv:
-        dof_awake_ind[worldid, elemid] = initial_dof_awake_ind[elemid]
-
-    if elemid == 0:
-        ntree_awake[worldid] = initial_ntree_awake
-        nbody_awake[worldid] = initial_nbody_awake
-        nv_awake[worldid] = initial_nv_awake
-        if clear_overflow:
-            overflow[worldid] = 0
+    i = wp.tid()
+    bodyid = body_ids[i]
+    if bodyid >= 0 and bodyid < body_sleep_index.shape[0]:
+        index = body_sleep_index[bodyid]
+        if index[0] >= 0 and index[1] >= 0:
+            wp.atomic_max(tree_mask, index[0], index[1], 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -4137,3 +4065,35 @@ def convert_mj_particles_to_warp_kernel(
     va = particle_qvel_adr[p]
     particle_q[i] = particle_q0[p] + wp.vec3(qpos[world, qa], qpos[world, qa + 1], qpos[world, qa + 2])
     particle_qd[i] = wp.vec3(qvel[world, va], qvel[world, va + 1], qvel[world, va + 2])
+
+
+@wp.kernel(enable_backward=False)
+def project_sleep_collision_masks_kernel(
+    geom_to_shape: wp.array2d[wp.int32],
+    shape_world: wp.array[wp.int32],
+    geom_bodyid: wp.array[wp.int32],
+    body_treeid: wp.array[wp.int32],
+    tree_policy: wp.array2d[wp.int32],
+    body_awake: wp.array2d[wp.int32],
+    body_awake_previous: wp.array2d[wp.int32],
+    awake_value: int,
+    shape_enabled: wp.array[wp.bool],
+    shape_awake: wp.array[wp.bool],
+    shape_awake_previous: wp.array[wp.bool],
+):
+    worldid, geomid = wp.tid()
+    shapeid = geom_to_shape[worldid, geomid]
+    if shapeid < 0:
+        return
+    bodyid = geom_bodyid[geomid]
+    treeid = body_treeid[bodyid]
+    # Global static shapes appear in every world's mapping; only one world writes them.
+    if shape_world[shapeid] < 0 and worldid != 0:
+        return
+    enabled = bool(True)
+    if treeid >= 0:
+        enabled = tree_policy[worldid % tree_policy.shape[0], treeid] != 6
+    shape_enabled[shapeid] = enabled
+    shape_awake[shapeid] = enabled and body_awake[worldid, bodyid] == awake_value
+    if body_awake_previous:
+        shape_awake_previous[shapeid] = enabled and body_awake_previous[worldid, bodyid] == awake_value

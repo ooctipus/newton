@@ -3,15 +3,407 @@
 
 """Tests for optional MuJoCo Warp sleeping support."""
 
+import ast
+import inspect
+import textwrap
+import types
 import unittest
+from contextlib import nullcontext
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton import ModelFlags
+from newton._src.solvers.mujoco import kernels
+from newton._src.solvers.mujoco.solver_mujoco import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
+
+
+class TestPreparedModelConstants(unittest.TestCase):
+    """Exercise bank ownership and notification contracts without a CUDA device."""
+
+    def _solver(self):
+        solver = object.__new__(SolverMuJoCo)
+        device = wp.get_device("cpu")
+        solver.model = types.SimpleNamespace(
+            device=device,
+            body_flags=wp.array([0, 0], dtype=wp.int32, device=device),
+            joint_parent=wp.array([-1, -1], dtype=wp.int32, device=device),
+            joint_type=wp.array([int(newton.JointType.FIXED)] * 2, dtype=wp.int32, device=device),
+        )
+
+        def array(shape):
+            return wp.zeros(shape, dtype=wp.float32, device=device)
+
+        solver.mjw_model = types.SimpleNamespace(
+            stat=types.SimpleNamespace(meaninertia=array((2,))),
+            dof_invweight0=array((2, 1)),
+            body_invweight0=array((2, 2)),
+            actuator_acc0=array((2, 1)),
+            body_subtreemass=array((2, 2)),
+            body_inertia=array((2, 2)),
+            body_iquat=array((2, 2)),
+            jnt_solref=array((2, 1, 2)),
+            neq=0,
+            ntendon=0,
+            nflex=0,
+            ncam=0,
+            nlight=0,
+            nu=1,
+            jnt_type=wp.array([3], dtype=wp.int32, device=device),
+            actuator_trntype=wp.array([0], dtype=wp.int32, device=device),
+            actuator_biastype=wp.array([1], dtype=wp.int32, device=device),
+            actuator_biasprm=array((2, 1, 10)),
+            actuator_gainprm=array((2, 1, 10)),
+        )
+        solver.mjw_data = types.SimpleNamespace(nworld=2)
+        solver.mjc_mocap_to_newton_jnt = wp.array([[0], [1]], dtype=wp.int32, device=device)
+        solver._mujoco = types.SimpleNamespace(
+            mjMINVAL=1e-15,
+            mjtJoint=types.SimpleNamespace(mjJNT_HINGE=3, mjJNT_SLIDE=2),
+            mjtTrn=types.SimpleNamespace(mjTRN_JOINT=0),
+            mjtBias=types.SimpleNamespace(mjBIAS_AFFINE=1),
+        )
+        solver._mujoco_warp = types.SimpleNamespace(restore_const_state=mock.Mock())
+        solver._model_constants = None
+        solver._model_constants_prepare_seconds = 0.0
+        solver._preparing_model_constants = False
+        solver._constant_roots_validated = False
+        solver._has_dampratio_actuators = False
+        solver._initial_model_sync = False
+        solver._joint_limit_ke_snapshot = wp.full(2, 1000.0, dtype=wp.float32, device=device)
+        solver._joint_limit_kd_snapshot = wp.full(2, 10.0, dtype=wp.float32, device=device)
+        solver._solreflimit_mode_snapshot = wp.full(2, SOLREF_MODE_FORCE_SPACE, dtype=wp.int32, device=device)
+        solver.use_mujoco_cpu = False
+        solver._use_mujoco_contacts = True
+        return solver
+
+    def _prepare(self, solver, *, fail_at=None):
+        outputs = [solver.mjw_model.stat.meaninertia]
+        outputs.extend(
+            getattr(solver.mjw_model, name)
+            for name in (
+                "dof_invweight0",
+                "body_invweight0",
+                "actuator_acc0",
+                "body_subtreemass",
+                "body_inertia",
+                "body_iquat",
+                "jnt_solref",
+            )
+        )
+
+        def apply(variant):
+            if variant == fail_at:
+                raise RuntimeError("Authored variant failed")
+            for field, output in enumerate(outputs):
+                output.fill_(10 * variant + field + 1)
+
+        solver.prepare_model_constants(3, apply)
+        return outputs
+
+    def test_registered_rows_are_immutable_and_masked(self):
+        """Keep independent registered rows and preserve unselected worlds for both ID dtypes."""
+        for dtype in (wp.int32, wp.int64):
+            with self.subTest(dtype=dtype):
+                solver = self._solver()
+                outputs = self._prepare(solver)
+                for output in outputs:
+                    output.fill_(-1)
+                with wp.ScopedDevice(solver.model.device):
+                    solver._restore_model_constants(
+                        wp.array([1, 0], dtype=dtype, device="cpu"),
+                        wp.array([True, False, False], dtype=wp.bool, device="cpu"),
+                    )
+                for field, output in enumerate(outputs):
+                    np.testing.assert_array_equal(output.numpy()[0], 11 + field)
+                    np.testing.assert_array_equal(output.numpy()[1], -1)
+                solver._mujoco_warp.restore_const_state.assert_called_once_with(solver.mjw_model, solver.mjw_data)
+                self.assertGreater(solver.model_constants_bytes, 0)
+                self.assertGreater(solver.model_constants_prepare_seconds, 0)
+
+    def test_failed_preparation_never_publishes_partial_bank(self):
+        """Invalidate the old registration before a failed replacement preparation."""
+        solver = self._solver()
+        self._prepare(solver)
+        with self.assertRaisesRegex(RuntimeError, "Authored variant failed"):
+            self._prepare(solver, fail_at=1)
+        self.assertEqual(solver.model_constants_bytes, 0)
+        self.assertFalse(solver._preparing_model_constants)
+
+    def test_solref_bank_requires_unchanged_uniform_edit_history(self):
+        """Exclude changing, nonuniform or RAW provenance without rejecting the ordinary constant bank."""
+        for case in (
+            "uniform",
+            "varying_gain",
+            "varying_mode",
+            "nonuniform_gain",
+            "nonuniform_mode",
+            "raw",
+            "broadcast",
+        ):
+            with self.subTest(case=case):
+                solver = self._solver()
+                if case == "nonuniform_gain":
+                    solver._joint_limit_ke_snapshot.numpy()[1] += 1.0
+                elif case == "nonuniform_mode":
+                    solver._solreflimit_mode_snapshot.numpy()[1] = SOLREF_MODE_MJCF_DEFAULT
+                elif case == "raw":
+                    solver._solreflimit_mode_snapshot.numpy()[:] = SOLREF_MODE_RAW
+                elif case == "broadcast":
+                    solver.mjw_model.jnt_solref = wp.zeros((1, 1, 2), dtype=wp.float32, device="cpu")
+
+                def apply(variant, case=case, solver=solver):
+                    if case == "varying_gain":
+                        solver._joint_limit_ke_snapshot.numpy()[0] += variant
+                    elif case == "varying_mode":
+                        solver._solreflimit_mode_snapshot.numpy()[0] = SOLREF_MODE_MJCF_DEFAULT
+                    solver.mjw_model.jnt_solref.fill_(float(variant))
+
+                solver.prepare_model_constants(2, apply)
+                contains_solref = any(
+                    output.ptr == solver.mjw_model.jnt_solref.ptr for _, output in solver._model_constants
+                )
+                self.assertEqual(contains_solref, case == "uniform")
+                self.assertGreater(solver.model_constants_bytes, 0)
+
+    def test_cached_solref_preserves_later_generic_gain_detection(self):
+        """Restore selected references without gain readbacks, then honor a later generic edit."""
+        for mode, edit in (
+            (SOLREF_MODE_FORCE_SPACE, "gain"),
+            (SOLREF_MODE_MJCF_DEFAULT, "gain"),
+            (SOLREF_MODE_MJCF_DEFAULT, "mode"),
+        ):
+            with self.subTest(mode=mode, edit=edit):
+                model = _build_sleep_model(2, register_custom_attributes=True)
+                model.joint_limit_ke.fill_(1000.0)
+                model.joint_limit_kd.fill_(10.0)
+                model.mujoco.solreflimit_mode.fill_(mode)
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, iterations=1)
+                flags = (
+                    ModelFlags.BODY_INERTIAL_PROPERTIES
+                    | ModelFlags.JOINT_PROPERTIES
+                    | ModelFlags.JOINT_DOF_PROPERTIES
+                    | ModelFlags.SHAPE_PROPERTIES
+                )
+
+                def apply(variant, model=model, solver=solver, flags=flags):
+                    inertia = model.body_inertia.numpy().copy()
+                    inverse = model.body_inv_inertia.numpy().copy()
+                    inertia[0] = np.eye(3) * (1.0 + variant)
+                    inverse[0] = np.eye(3) / (1.0 + variant)
+                    model.body_inertia.assign(inertia)
+                    model.body_inv_inertia.assign(inverse)
+                    solver.notify_model_changed(flags)
+
+                solver.prepare_model_constants(2, apply)
+                snapshots = tuple(
+                    getattr(solver, name).numpy().copy()
+                    for name in ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot")
+                )
+                ids = wp.array([1, 0], dtype=wp.int32, device=model.device)
+                mask = wp.array([True, False, False], dtype=wp.bool, device=model.device)
+                expected = solver.mjw_model.jnt_solref.numpy().copy()
+                original_numpy = wp.array.numpy
+                gain_pointers = {model.joint_limit_ke.ptr, model.joint_limit_kd.ptr, model.mujoco.solreflimit_mode.ptr}
+
+                def reject_gain_readback(
+                    array, *args, gain_pointers=gain_pointers, original_numpy=original_numpy, **kwargs
+                ):
+                    self.assertNotIn(array.ptr, gain_pointers)
+                    return original_numpy(array, *args, **kwargs)
+
+                with (
+                    mock.patch.object(wp.array, "numpy", reject_gain_readback),
+                    mock.patch.object(solver, "_update_solref_from_invweight0", side_effect=AssertionError("Uncached")),
+                ):
+                    solver.notify_model_changed(flags, world_mask=mask, constant_variant_ids=ids)
+                np.testing.assert_array_equal(solver.mjw_model.jnt_solref.numpy(), expected)
+                for name, value in zip(
+                    ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot"),
+                    snapshots,
+                    strict=True,
+                ):
+                    np.testing.assert_array_equal(getattr(solver, name).numpy(), value)
+                if edit == "gain":
+                    model.joint_limit_ke.assign(np.array([2000.0, 1000.0], dtype=np.float32))
+                    expected_mode = SOLREF_MODE_FORCE_SPACE
+                else:
+                    model.mujoco.solreflimit_mode.assign(np.array([SOLREF_MODE_RAW, mode], dtype=np.int32))
+                    expected_mode = SOLREF_MODE_RAW
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_PROPERTIES)
+                self.assertIsNone(solver._model_constants)
+                np.testing.assert_array_equal(model.mujoco.solreflimit_mode.numpy(), [expected_mode, mode])
+                with self.assertRaisesRegex(RuntimeError, "invalidated"):
+                    solver.notify_model_changed(flags, constant_variant_ids=ids)
+
+    def test_world_transfer_withdraws_prepared_solref_before_mutation(self):
+        """Keep ordinary constants while withdrawing a certificate before transferred history can replace it."""
+        for case in ("empty", "success", "failure"):
+            with self.subTest(case=case):
+                source, target = self._solver(), self._solver()
+                prototype = object()
+                for solver in (source, target):
+                    solver._replication_source_solver = prototype
+                    solver.model.world_count = 2
+                    solver.update_data_interval = solver._step = 0
+                    solver._replication_offsets = dict.fromkeys(
+                        ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot"), 0
+                    )
+                self._prepare(target)
+                source._joint_limit_ke_snapshot.numpy()[0] += 1.0
+                source._solreflimit_mode_snapshot.numpy()[0] = SOLREF_MODE_MJCF_DEFAULT
+                registered = tuple((bank.ptr, output.ptr) for bank, output in target._model_constants)
+
+                def copy(*args, target=target, case=case):
+                    self.assertEqual(
+                        any(output.ptr == target.mjw_model.jnt_solref.ptr for _, output in target._model_constants),
+                        case == "empty",
+                    )
+                    if case == "failure":
+                        raise RuntimeError("Transfer failed")
+                    return wp.zeros(1, dtype=wp.int32, device="cpu")
+
+                target._mujoco_warp.copy_worlds = copy
+                with (
+                    mock.patch("newton._src.sim.model_replication._world_copy_arrays", return_value=[]),
+                    self.assertRaisesRegex(RuntimeError, "Transfer failed") if case == "failure" else nullcontext(),
+                ):
+                    ids = [] if case == "empty" else [0]
+                    target.copy_worlds_from(source, ids, ids, states=((None, None),), controls=((None, None),))
+                remaining = tuple((bank.ptr, output.ptr) for bank, output in target._model_constants)
+                expected = (
+                    registered
+                    if case == "empty"
+                    else tuple(pair for pair in registered if pair[1] != target.mjw_model.jnt_solref.ptr)
+                )
+                self.assertEqual(remaining, expected)
+                if case == "success":
+                    self.assertEqual(
+                        target._joint_limit_ke_snapshot.numpy().reshape(-1)[0],
+                        source._joint_limit_ke_snapshot.numpy()[0],
+                    )
+                    self.assertEqual(target._solreflimit_mode_snapshot.numpy().reshape(-1)[0], SOLREF_MODE_MJCF_DEFAULT)
+
+    def test_generic_edit_invalidates_but_root_placement_preserves_bank(self):
+        """Reject reuse after ordinary property edits and retain the explicit root-only path."""
+        solver = self._solver()
+        self._prepare(solver)
+        with (
+            mock.patch.object(solver, "_normalize_reset_world_mask", side_effect=lambda mask: mask),
+            mock.patch.object(solver, "_scoped_mujoco_warp_execution", side_effect=nullcontext),
+            mock.patch.object(solver, "_notify_model_changed"),
+        ):
+            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES, root_poses_only=True)
+            self.assertGreater(solver.model_constants_bytes, 0)
+            solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+            self.assertEqual(solver.model_constants_bytes, 0)
+            flags = (
+                ModelFlags.BODY_INERTIAL_PROPERTIES
+                | ModelFlags.JOINT_PROPERTIES
+                | ModelFlags.JOINT_DOF_PROPERTIES
+                | ModelFlags.SHAPE_PROPERTIES
+            )
+            with self.assertRaisesRegex(RuntimeError, "invalidated"):
+                solver.notify_model_changed(flags, constant_variant_ids=wp.array([0, 0], dtype=wp.int64, device="cpu"))
+
+    def test_reject_unsupported_scope_and_root_mutation(self):
+        """Reject features whose reference constants cannot use this scalar-joint bank."""
+        for name in ("neq", "ntendon", "nflex", "ncam", "nlight"):
+            solver = self._solver()
+            setattr(solver.mjw_model, name, 1)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "exclude"):
+                self._prepare(solver)
+        solver = self._solver()
+        solver.model.body_flags.assign([int(newton.BodyFlags.KINEMATIC), 0])
+        with self.assertRaisesRegex(ValueError, "kinematic"):
+            self._prepare(solver)
+        solver = self._solver()
+        solver._has_dampratio_actuators = True
+        with self.assertRaisesRegex(ValueError, "dampratio"):
+            self._prepare(solver)
+        solver = self._solver()
+        solver.model.joint_parent.assign([-1, 0])
+        with self.assertRaisesRegex(ValueError, "fixed world-root"):
+            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES, root_poses_only=True)
+        with self.assertRaisesRegex(ValueError, "only JOINT_PROPERTIES"):
+            solver.notify_model_changed(ModelFlags.BODY_PROPERTIES, root_poses_only=True)
+
+    def test_dampratio_admission_matches_native_tolerance_and_bias_type(self):
+        """Reject active near-equal affine gains while admitting non-affine positive bias."""
+        solver = self._solver()
+        bias = solver.mjw_model.actuator_biasprm.numpy().copy()
+        bias[..., 1], bias[..., 2] = 5e-16, 1.0
+        solver.mjw_model.actuator_biasprm.assign(bias)
+        with self.assertRaisesRegex(ValueError, "dampratio"):
+            self._prepare(solver)
+        solver.mjw_model.actuator_biastype.assign([0])
+        self._prepare(solver)
+
+    def test_preparation_rejects_new_dampratio_before_eager_conversion(self):
+        """Reject freshly uploaded positive damping ratios before native conversion hides them."""
+        solver = self._solver()
+        solver._preparing_model_constants = True
+        solver.has_connect_constraints = solver.has_jnt_connect_constraints = False
+
+        def upload():
+            bias = solver.mjw_model.actuator_biasprm.numpy().copy()
+            bias[..., 2] = 1.0
+            solver.mjw_model.actuator_biasprm.assign(bias)
+
+        with (
+            mock.patch.object(solver, "_update_joint_dof_properties", side_effect=upload),
+            mock.patch.object(solver, "_invalidate_contact_fast_path"),
+            mock.patch.object(solver, "_set_const_0_with_physical_meaninertia") as convert,
+            self.assertRaisesRegex(ValueError, "dampratio"),
+        ):
+            solver._notify_model_changed(ModelFlags.JOINT_DOF_PROPERTIES)
+        convert.assert_not_called()
+
+    def test_reject_malformed_ids_before_notification(self):
+        """Reject float or matrix variant IDs before any model properties are synchronized."""
+        solver = self._solver()
+        self._prepare(solver)
+        flags = (
+            ModelFlags.BODY_INERTIAL_PROPERTIES
+            | ModelFlags.JOINT_PROPERTIES
+            | ModelFlags.JOINT_DOF_PROPERTIES
+            | ModelFlags.SHAPE_PROPERTIES
+        )
+        for ids in (wp.zeros(2, dtype=float, device="cpu"), wp.zeros((1, 2), dtype=int, device="cpu")):
+            with (
+                self.subTest(shape=ids.shape, dtype=ids.dtype),
+                mock.patch.object(solver, "_notify_model_changed") as notify,
+                self.assertRaisesRegex(ValueError, "full native-world"),
+            ):
+                solver.notify_model_changed(flags, constant_variant_ids=ids)
+            notify.assert_not_called()
+
+    def test_current_pose_restore_has_one_engine_owner(self):
+        """Reject duplicated current-state pipelines or host readback in the cached restore boundary."""
+        tree = ast.parse(textwrap.dedent(inspect.getsource(SolverMuJoCo._restore_model_constants)))
+        calls = [
+            node.func.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        ]
+        self.assertEqual(calls.count("restore_const_state"), 1)
+        forbidden = {
+            "kinematics",
+            "com_pos",
+            "camlight",
+            "flex",
+            "tendon",
+            "crb",
+            "tendon_armature",
+            "factor_m",
+            "transmission",
+            "numpy",
+        }
+        self.assertFalse(forbidden.intersection(calls), "MJWarp alone owns the state-refresh pipeline.")
 
 
 def _build_sleep_model(world_count: int = 1, *, register_custom_attributes: bool = False) -> newton.Model:
@@ -112,6 +504,172 @@ def _build_selective_wake_model() -> newton.Model:
 
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSleeping(unittest.TestCase):
+    def test_sleep_ownership_stays_in_mjwarp(self):
+        """Reject duplicate Newton sleep transitions and dormant contact caches."""
+        for name in (
+            "reset_sleeping_state_kernel",
+            "restore_sleeping_state_kernel",
+            "wake_changed_trees_kernel",
+            "wake_contact_trees_kernel",
+        ):
+            self.assertFalse(hasattr(kernels, name), name)
+        source = inspect.getsource(SolverMuJoCo)
+        for name in ("_body_sleep_override", "dormant_contact"):
+            self.assertNotIn(name, source)
+
+    def test_policy_and_reset_use_model_device(self):
+        """Policy and reset methods work when the model is on a non-current GPU."""
+        if len(wp.get_cuda_devices()) < 2:
+            self.skipTest("Requires two CUDA devices")
+        with wp.ScopedDevice("cuda:1"):
+            model, solver, state, *_ = self._make_sim(enable_sleeping=True)
+        selected = wp.array([0], dtype=wp.int32, device=model.device)
+        solver.set_body_sleep_policy(selected, solver.SleepPolicy.ALWAYS)
+        solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+        solver.reset(state)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0]])
+
+    def test_property_change_wakes_only_selected_world(self):
+        """Changing inertia in one world preserves ordinary sleep in its untouched neighbor."""
+        model, solver, state, state_out, control, contacts = self._make_sim(world_count=2, enable_sleeping=True)
+        self._sleep_all(solver, state, state_out, control, contacts)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0], [0]])
+        untouched = solver.mjw_data.tree_asleep.numpy()[1].copy()
+        model.body_mass.assign([2.0, 1.0])
+        solver.notify_model_changed(
+            ModelFlags.BODY_INERTIAL_PROPERTIES, world_mask=wp.array([True, False, False], dtype=wp.bool)
+        )
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[1], [0]])
+        np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy()[1], untouched)
+        self.assertEqual(solver.mjw_model.body_mass.numpy()[0, 1], 2.0)
+
+    def test_partitioned_keyboard_capacity_and_captured_policy_changes(self):
+        """Run 6, 36, and 108 active sliders using the same eighteen six-key partitions."""
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        moving = []
+        for partition in range(18):
+            root = template.add_link()
+            joints = [template.add_joint_fixed(-1, root)]
+            for key in range(6):
+                body = template.add_link()
+                moving.append(body)
+                template.add_shape_box(body, hx=0.003, hy=0.004, hz=0.001)
+                joints.append(
+                    template.add_joint_prismatic(
+                        root,
+                        body,
+                        axis=(0.0, 0.0, 1.0),
+                        parent_xform=wp.transform(((partition * 6 + key) * 0.02, 0.0, 0.0), wp.quat_identity()),
+                    )
+                )
+            template.add_articulation(joints)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for world in range(3):
+            builder.add_world(template, xform=wp.transform((0.0, world * 0.2, 0.0), wp.quat_identity()))
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+        solver = SolverMuJoCo(model, enable_sleeping=True, use_mujoco_contacts=False, collision_pipeline=pipeline)
+        all_keys = wp.array([body + world * 126 for world in range(3) for body in moving], dtype=wp.int32)
+        active_keys = wp.array(
+            [body + world * 126 for world, count in enumerate((6, 36, 108)) for body in moving[:count]], dtype=wp.int32
+        )
+        state, state_out = model.state(), model.state()
+        contacts, control = pipeline.contacts(), model.control()
+        solver.set_body_sleep_policy(all_keys, solver.SleepPolicy.ALWAYS)
+        solver.set_body_sleep_policy(active_keys, solver.SleepPolicy.NEVER)
+        solver.step(state, state_out, control, contacts, 0.001)
+        with wp.ScopedCapture() as capture:
+            solver.set_body_sleep_policy(all_keys, solver.SleepPolicy.ALWAYS)
+            solver.set_body_sleep_policy(active_keys, solver.SleepPolicy.NEVER)
+            solver.step(state, state_out, control, contacts, 0.001)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver.mjw_data.nv_awake.numpy(), [6, 36, 108])
+        np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), 0)
+        self.assertEqual(solver.mjw_model.ntree, 108)
+
+        # Change physical parameters in one world through the existing property-update API.
+        unchanged_qpos = solver.mjw_data.qpos.numpy()[1:].copy()
+        scales = model.shape_scale.numpy()
+        scales[0] *= 2
+        model.shape_scale.assign(scales)
+        mask = wp.array([True, False, False, False], dtype=wp.bool)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES, world_mask=mask)
+        np.testing.assert_allclose(solver.mjw_model.geom_aabb.numpy()[0, 0, 1], scales[0])
+        np.testing.assert_allclose(solver.mjw_model.geom_rbound.numpy()[0, 0], np.linalg.norm(scales[0]))
+        np.testing.assert_array_equal(solver.mjw_data.nv_awake.numpy(), [6, 36, 108])
+        solver.reset(state, world_mask=mask)
+        np.testing.assert_array_equal(solver.mjw_data.nv_awake.numpy(), [6, 36, 108])
+        np.testing.assert_array_equal(solver.mjw_data.qpos.numpy()[1:], unchanged_qpos)
+        self.assertEqual(solver.mjw_data.nvmax, 108)
+        solver.set_body_sleep_policy(all_keys, solver.SleepPolicy.ALWAYS)
+        solver.step(state, state_out, control, contacts, 0.001)
+        np.testing.assert_array_equal(solver.mjw_data.nv_awake.numpy(), 0)
+        np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), 0)
+        self.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
+        self.assertTrue(np.isfinite(state_out.joint_q.numpy()).all())
+
+    def test_newton_contacts_wake_and_restore_support_in_same_step(self):
+        """A waking collision restores floor support without duplicating the first pass."""
+        for broad_phase in ("nxn", "sap", "explicit"):
+            with self.subTest(broad_phase=broad_phase):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                for x in (0.0, -0.19):
+                    body = builder.add_link(xform=wp.transform((x, 0.0, 0.099), wp.quat_identity()))
+                    builder.add_shape_sphere(body=body, radius=0.1)
+                    builder.add_articulation([builder.add_joint_free(child=body)])
+                builder.add_ground_plane()
+                model = builder.finalize()
+                pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
+                solver = SolverMuJoCo(
+                    model, enable_sleeping=True, use_mujoco_contacts=False, collision_pipeline=pipeline, iterations=2
+                )
+                state, state_out = model.state(), model.state()
+                contacts = pipeline.contacts()
+                solver._mujoco_warp.reset_sleep(
+                    solver.mjw_model,
+                    solver.mjw_data,
+                    initial_tree_asleep=wp.array([[0, -11]], dtype=wp.int32, device=model.device),
+                )
+                solver.step(state, state_out, model.control(), contacts, 0.001)
+                np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[1, 1]])
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                pairs = list(
+                    zip(
+                        contacts.rigid_contact_shape0.numpy()[:count],
+                        contacts.rigid_contact_shape1.numpy()[:count],
+                        strict=True,
+                    )
+                )
+                self.assertEqual({tuple(sorted(pair)) for pair in pairs}, {(0, 1), (0, 2), (1, 2)})
+                self.assertEqual(len(pairs), 3)
+                solver.set_body_sleep_policy(
+                    wp.array([0], dtype=wp.int32, device=model.device), solver.SleepPolicy.ALWAYS
+                )
+                solver.step(state_out, state, model.control(), contacts, 0.001)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertNotIn(0, contacts.rigid_contact_shape0.numpy()[:count])
+                self.assertNotIn(0, contacts.rigid_contact_shape1.numpy()[:count])
+                np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0, 1]])
+
+    def test_per_world_permanent_sleep_survives_reset_and_model_changes(self):
+        """Preserve disabled trees through resets, pose edits, and property notifications."""
+        model, solver, state, state_out, control, contacts = self._make_sim(world_count=2, enable_sleeping=True)
+        selected = wp.array([0], dtype=wp.int32, device=model.device)
+        solver.set_body_sleep_policy(selected, SolverMuJoCo.SleepPolicy.ALWAYS)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0], [1]])
+        state.joint_qd.fill_(3.0)
+        state.joint_q.fill_(0.2)
+        solver.step(state, state_out, control, contacts, 0.01)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0], [1]])
+        self.assertEqual(state_out.joint_qd.numpy()[0], 0.0)
+        self.assertAlmostEqual(state_out.joint_q.numpy()[0], 0.2)
+        solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+        solver.reset(state, flags=0)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[0], [1]])
+        self.assertEqual(solver.mjw_data.qvel.numpy()[0, 0], 0.0)
+        solver.set_body_sleep_policy(selected, SolverMuJoCo.SleepPolicy.ALLOWED)
+        np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy(), [[1], [1]])
+
     def _make_sim(self, *, world_count: int = 1, **solver_kwargs):
         model = _build_sleep_model(world_count)
         solver = SolverMuJoCo(
@@ -243,7 +801,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
             ],
         )
         np.testing.assert_array_equal(
-            solver.mjw_model.tree_sleep_policy.numpy(),
+            solver.mjw_model.tree_sleep_policy.numpy()[0],
             [
                 mujoco_policy.mjSLEEP_AUTO_ALLOWED,
                 mujoco_policy.mjSLEEP_AUTO_NEVER,

@@ -78,7 +78,7 @@ extensions = [
     "sphinx_copybutton",
     "sphinx_design",
     "autodoc_filter",
-    "autodoc_wpfunc",
+    "autodoc_warp",
     "experimental",
 ]
 
