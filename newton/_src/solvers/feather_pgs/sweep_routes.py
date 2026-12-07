@@ -1807,7 +1807,7 @@ __syncthreads();"""
 
 # A world's job words where it takes a group of blocks (region_phase, _colored_units, group_rows): the generation of
 # its last post, the level's first and last places (a colored world's units: the sweep's index), the world's end, the
-# blocks that joined, their exit votes.
+# blocks that joined, their exit votes, their meetings, the sweep's next group (its tickets, TICKET_GROUPS).
 WIDE_JOB = 8
 
 _VERIFY_TURNS = 4
@@ -2223,6 +2223,16 @@ GROUP_WARPS = sweep_units.GROUP_WARPS
 GROUP_WARPS_MOST = 16
 """The most warps a grouped world's block takes (:attr:`GeneralSweep.group_warps`): sixteen, a block of 512 threads at
 the 128-register line its plain run fits without a stack (STUDY22, EXEC24)."""
+TICKET_GROUPS = 26
+"""The groups a resident warp of a world's group of blocks takes a sweep (the world's groups over its blocks' warps)
+from which the warps take them by ticket, the next fetched while one runs, rather than at a fixed stride
+(:func:`group_rows`): many groups a warp spread unevenly by their rows, and a ticket gives a warp that finished early
+the next one; few groups a warp wait on their trees' chain, and a ticket's fetch only adds to it. Results are the
+same either way. Measured by the ragdoll piles of 4,096, 8,000, 16,384 and 32,000 figures, each timed with either
+assignment in one hold, two rounds, the states bit for bit; the threshold is where they cost the same on the GPU that
+favors the tickets least. Groups a warp and the frame with tickets, RTX PRO 6000 (3,008 resident warps): 7.0, 4.3%
+slower; 13.7, 3.1% slower; 32.8, 3.0% faster; 63.2, 2.2% faster (level at about 23); GB300 (2,432): 8.7, 7.4% slower;
+17.0, 1.6% slower; 40.5, 2.4% faster; 78.2, 1.3% faster (level at about 26)."""
 if COLORED_THREADS != 32 * GROUP_WARPS:
     raise ValueError("a grouped world's block holds the colored mapping's threads, a warp a group")
 
@@ -2406,9 +2416,10 @@ def group_rows(
 
     Over a world's ``group`` of blocks (:func:`worlds`' ranks) the world's block (rank 0) runs the topology rows, then
     opens the sweep (its job words, :data:`WIDE_JOB`), which the other blocks take, the world's end last. The world's
-    groups in their colors' order are spread over the group's warps (``warps`` a block; ``warp * group + rank``, each
-    warp's in turn),
-    and each runs once the groups before it on its trees ran, not once its color's every group did: a tree's count
+    groups in their colors' order are spread over the group's warps (``warps`` a block): by ticket where each warp
+    holds at least :data:`TICKET_GROUPS` (a counter in the world's job words, which the world's block sets to zero
+    after the sweep's meeting; the next ticket taken while a group runs), else at a fixed stride (``warp * group +
+    rank``), each warp's in turn, and each runs once the groups before it on its trees ran, not once its color's every group did: a tree's count
     (``tree_run``, at its first coordinate, ``sides(row)`` of a group's first row; from zero each launch) holds the
     sweep's stamp (``wide_gen``) with the groups of the sweep that ran on it, and a group's places on its trees
     (``group_follows``) are the counts it waits for, once its first row's operands are loading (``loop(begin, end, pad,
@@ -2482,7 +2493,15 @@ __syncwarp();
     // its rows, lane 0 releases its counts on its trees.
     const int stamp = wide_gen << 8;
     const int group_count = group_offsets[group_colors];
-    for (int row_group = warp * group + rank; row_group < group_count; row_group += {warps} * group) {{
+    const bool tickets = group > 1 && group_count >= {TICKET_GROUPS} * {warps} * group;
+    int row_group = warp * group + rank;
+    if (tickets) {{
+        if (lane == 0) row_group = atomicAdd(wide_job + 7, 1);
+        row_group = __shfl_sync(0xffffffffu, row_group, 0);
+    }}
+    while (row_group < group_count) {{
+        int next_group = row_group + {warps} * group;
+        if (tickets && lane == 0) next_group = atomicAdd(wide_job + 7, 1);
         const int row_begin = min(group_rows[row_group], m_dense);
         const int row_end = min(group_rows[row_group + 1], m_dense);
         if (row_end <= row_begin) break;
@@ -2496,14 +2515,16 @@ __syncwarp();
         if (lane == 0) {{
 {indent(release_counts(*posts), "            ")}
         }}
+        if (tickets) next_group = __shfl_sync(0xffffffffu, next_group, 0);
+        row_group = next_group;
     }}
     if (group > 1) {{
 {indent(meet, "    ")}
     }} else {{
         __syncthreads();
     }}
-    // The world's block takes the group's votes (each counted in at the sweep's meeting) and clears them for the next
-    // sweep, which it opens; the others reset theirs and take its next.
+    // The world's block takes the group's votes (each counted in at the sweep's meeting) and clears them and the tickets
+    // for the next sweep, which it opens; the others reset theirs and take its next.
     if (group > 1) {{
         if (rank == 0) {{
             if (tid == 0) {{
@@ -2512,6 +2533,7 @@ __syncwarp();
                     job[5] = 0;
                     iteration_changed = 1;
                 }}
+                job[7] = 0;
             }}
         }} else {{
             iteration_changed = 0;
