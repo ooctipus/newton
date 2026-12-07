@@ -1044,7 +1044,9 @@ def _scan_tile_status(flag: wp.int64, value: int) -> wp.int64:
 __threadfence();
 #endif
 """)
-def _scan_thread_fence(): ...
+def thread_fence():
+    """Make this thread's global writes visible to the device before its later writes and atomics."""
+    ...
 
 
 # Its own module, outside Warp's deterministic lowering: the integer scan is exact, and its atomics only hand out
@@ -1136,9 +1138,9 @@ def _scan_tiles_kernel(
     finished = wp.int64(0)
     if t == 0:
         # Fenced so this block's tickets and statuses land before the last block zeroes them.
-        _scan_thread_fence()
+        thread_fence()
         finished = wp.atomic_add(scratch, 1, wp.int64(1))
-        _scan_thread_fence()
+        thread_fence()
     if int(wp.tile_extract(wp.tile(finished), 0)) == block_count - 1:
         for k in range(t, active_tiles + 2, block_dim):
             scratch[k] = wp.int64(0)
