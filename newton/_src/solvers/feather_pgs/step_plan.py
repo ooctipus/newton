@@ -503,6 +503,10 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     # chain none of what it writes: it runs beside the chain from FK/ID on, joined before the row pass's bound, which
     # reads the pass word it publishes (rows.RowLaws.bound_topology). Its contact launches bind on its stream.
     patch_build = Beside(device)
+    # The impulses' start under the warm start (the clear, the gather, the seed walk) reads the row pass's counts, slots
+    # and routes, the carry and the factor, and nothing the one writer writes: it runs beside the writer from the claims
+    # on, joined before the closures' seeds, which read it.
+    impulses = Beside(device, priority=-1) if warm else None
     # The free bodies' bases read only the factor and the predictor, so they run beside the contact pass from the
     # predictor on, joined before the regions' listing.
     regions = sweep.regions is not None
@@ -597,6 +601,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # The claim stage: each world into its claim's bucket once the counts are final; the unit builder and the
         # sweeps walk their buckets.
         (s4, "claim_worlds", sweep.claims is not None, (sweep, "claim_worlds")),
+        (s4, "warm_start", warm, (STEP, "beside", impulses, sweep, "warm_start", solver, STATE_IN, CONTACTS, DT)),
         # The one writer writes its contact rows' records after the row pass, each normal row's ring parent with its
         # kind and each row's streamed record once the row is final; only the free bodies' regions, whose rows their
         # fill writes, are linked here, before their listing reads the rings. The sparse diagonal's schedule reads the
@@ -613,8 +618,8 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # bilateral blocks and corrected the other rows, the blocks' kept rows start at -r_Q, after the warm start's
         # gather), the claims that follow the published rows, and the sweep, which adds its velocity change to the
         # predictor's (a world without rows keeps it).
-        (s5, "prepare_impulses", True, (placement, "prepare_impulses")),
-        (s5, "warm_start", warm, (sweep, "warm_start", solver, STATE_IN, CONTACTS, DT)),
+        (s5, "prepare_impulses", not warm, (placement, "prepare_impulses")),
+        (s5, "join_warm_start", warm, (impulses, "join")),
         (s5j, "seed_blocks", preelimination, seeds),
         (s5j, "start_velocity", True, (wp, "copy", v_out, v_hat)),
         (s5j, "build_colored_units", colored is not None, (sweep, "join_claims"), build),

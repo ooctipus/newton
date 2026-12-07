@@ -224,7 +224,7 @@ def gather_carried_normals(
     kept: wp.array[int],
     carry: ContactCarry,
     first: wp.array[int],
-    row_type: wp.array2d[int],
+    world_acts: wp.array[int],
     clock: wp.array[Clock],
     data: ContactInput,
     law: PatchRowLaw,
@@ -248,10 +248,12 @@ def gather_carried_normals(
     a contact of the last collision pass, not of the last step: read on a step that shares its pass, it would hand
     each contact whatever contact the carry holds at that index.
 
-    Runs in the warm-start stage, after the row pass wrote the rows' types and the clears zeroed every row of the line,
-    so fresh contacts and every friction row stay cold (a carried zero writes the zero there). An accepted contact's
-    slot lies below its class's count (:func:`.device_preludes.reserve`), and a matched contact keeps its class (the
-    matcher matches within a shape pair, whose articulations fix the class): the map needs no class.
+    Runs after the clear zeroed every row of the line, so fresh contacts and every friction row stay cold (a carried zero
+    writes the zero there), beside the one writer, which writes the rows' kinds: it reads the route the row pass wrote,
+    not the kind. A contact with a slot holds its normal row there wherever the writer writes its world's rows (the
+    world acts, :data:`.placement.WORLD_ACTS`). An accepted contact's slot lies below its class's count
+    (:func:`.device_preludes.reserve`), and a matched contact keeps its class (the matcher matches within a shape pair,
+    whose articulations fix the class): the map needs no class.
 
     The step clock's ratio (:func:`.factor.kernels.clock_dt_ratio`, dt_now / dt_prev) rescales carried impulses across
     step-size changes (impulse is proportional to dt for quasi-static loads); 1.0 at fixed dt. A row starts from its
@@ -266,9 +268,10 @@ def gather_carried_normals(
         mi = match_index[c]
     if slot < 0 or mi < 0:
         return
-    line = first[routes.world[c]]
-    if row_type[line, slot] != ROW_CONTACT:
+    world = routes.world[c]
+    if world_acts.shape[0] > 0 and world_acts[world] == 0:
         return
+    line = first[world]
     frame = contact_frame(data, law, c)
     impulse = carried_normal(
         carry_share(data, c, frame) * clock_dt_ratio(clock[0]) * carry.impulse[mi], routes.normal[c], carry.normal[mi]

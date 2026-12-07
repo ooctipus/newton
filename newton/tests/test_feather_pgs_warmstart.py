@@ -213,7 +213,7 @@ def gather_rows(
             wp.array([int(kept)], dtype=wp.int32, device=device),
             carry_of(prev_impulses, prev_types, prev_slots, device),
             row_lines(device),
-            wp.array([current_types], dtype=wp.int32, device=device),
+            wp.array([1], dtype=wp.int32, device=device),  # world 0 acts: its contacts' slots hold their normal rows
             step_clock(dt_scale, device),
             # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
             field_group.upload(

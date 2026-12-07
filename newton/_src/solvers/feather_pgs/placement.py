@@ -1518,8 +1518,13 @@ class Placement:
         memory the graph's replays read after it is gone. None without an arena's reserve."""
         if not self.arena_reserve or not self.forest.world_count:
             return
-        # The store's fields (a feature's one-line placeholder holds no world's rows, nor a field of no rows a world).
-        fields = [array for array in self.arrays.line_fields if array.shape[0] == self.lines and array.shape[1] > 0]
+        # The store's fields (a feature's one-line placeholder holds no world's rows, nor a field of no rows a world), but
+        # the impulses: the impulses' start writes every live row's (prepare_impulses), beside the one writer.
+        fields = [
+            array
+            for array in self.arrays.line_fields
+            if array.shape[0] == self.lines and array.shape[1] > 0 and array.ptr != self.impulses.ptr
+        ]
         if self.dense_record_words and self.row_record.shape[0] == self.lines:
             fields.append(self.row_record)
         device = self.model.device
