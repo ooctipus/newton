@@ -35,16 +35,17 @@ from .utils import thread_fence
 wp.set_module_options({"enable_backward": False})
 
 
-TREE_SHAPES = 30_000
+TREE_SHAPES = 22_000
 """The colliding shapes of a world (its own and the global ones) from which the tree serves it instead of the sweep and
 prune (:meth:`BroadPhaseTree.serves`): the measured crossover, where the two cost the same on the GPU that favors the
-tree least. Method: PhoenX's ragdoll pile (six shapes a figure and a ground plane) at 2,048, 4,096 and 8,000 figures
-(12,289, 24,577 and 48,001 shapes), each timed alone with the sweep and prune and with the tree in one hold, two rounds,
-the states bit for bit. RTX PRO 6000, ms a frame: 8.73 against 9.24, 12.39 against 12.31, 21.93 against 18.90 (level
-at about 23,100 shapes); GB300: 10.73 against 11.25, 15.46 against 15.66, 25.46 against 24.84 (level at about 30,300).
-Above it the tree takes less time (the 1,024-robot warehouse, 65,233 shapes, 8% less on the PRO; the 32,000-figure
-pile, 192,001 shapes, 37% less); below it the sweep and prune is cheap and the tree's fixed cost a pass is not (the
-128-robot warehouse 7%, 64 falling ragdolls 13%, the conveyor 16% more time)."""
+tree least. Method: scenes of 4,097 to 24,577 shapes, each timed in the frame with the sweep and prune and with the
+tree in one hold, two rounds, the states bit for bit. Tree against sweep and prune, ms a frame, RTX PRO 6000: a pile of
+4,096 cubes (4,097 shapes) 2.80 against 2.60, 128 robots in a warehouse (8,862) 1.91 against 1.85, piles of 2,048 and
+4,096 ragdolls (six shapes a figure and a ground plane: 12,289 and 24,577) 6.55 against 6.39 and 7.63 against 8.05
+(level at about 15,600 shapes); GB300: 3.43 against 3.17, 2.26 against 2.18, 7.67 against 7.43 and 8.96 against 9.02
+(level at about 22,000). Above it the tree takes less time (the 1,024-robot warehouse, 65,233 shapes; the
+32,000-figure pile, 192,001 shapes); below it the sweep and prune is cheap and the tree's sort and refit a pass are
+not."""
 
 MORTON_CELL = 0.02
 """The Morton curve's cell [m]: 16 bits an axis cover 1,310 m around the origin; a center outside sorts at the edge."""
