@@ -18,8 +18,9 @@ _DT, _SUBSTEPS = 0.01, 8
 
 
 def _run(model, steps, bind=True, on_step=None, **options):
-    """Step ``model`` at 100 Hz collision and 8 substeps (the solver's ``options``); return the body poses after each
-    step, the asleep flag of each body's tree after each step (``None`` unbound) and the solver."""
+    """Step ``model`` at 100 Hz collision and 8 substeps (the solver's ``options``; with its ``substeps`` option, a
+    call steps that many of them); return the body poses after each step, the asleep flag of each body's tree after
+    each step (``None`` unbound) and the solver."""
     pipeline = newton.CollisionPipeline(model, broad_phase="sap", include_static_kinematic_pairs=False)
     solver = SolverFeatherPGS(model, pgs_iterations=8, **options)
     contacts = pipeline.contacts()
@@ -35,8 +36,9 @@ def _run(model, steps, bind=True, on_step=None, **options):
         if on_step is not None:
             on_step(step, solver, s0, control)
         pipeline.collide(s0, contacts, dt=_DT / _SUBSTEPS)
-        for _ in range(_SUBSTEPS):
-            solver.step(s0, s1, control, contacts, _DT / _SUBSTEPS)
+        calls = _SUBSTEPS // options.get("substeps", 1)
+        for _ in range(calls):
+            solver.step(s0, s1, control, contacts, _DT / calls)
             s0, s1 = s1, s0
         poses.append(s0.body_q.numpy().copy())
         if sleep is not None:
@@ -69,6 +71,28 @@ class TestFeatherPGSSleep(unittest.TestCase):
         for k in held:
             np.testing.assert_array_equal(poses[k], poses[k + 1])
         self.assertGreater(poses[-1][:, 2].min(), _H - 1.0e-4)
+
+    def test_the_law_decides_once_a_step(self):
+        """A step of the solver's own substeps tests the law once, on its last substep, counting the step's substeps
+        after a quiet test and one after a moving one: the boxes fall asleep no sooner than when each substep is a step
+        of its own and within a step of it, and hold their pose."""
+        tests = []
+
+        def count_tests(step, solver, *_):
+            if step == 0:
+                test = solver.sleep.test
+                solver.sleep.test = lambda *arguments: (tests.append(step), test(*arguments))
+
+        _, each, _ = _run(_boxes(), 40)
+        poses, once, _ = _run(_boxes(), 40, on_step=count_tests, substeps=_SUBSTEPS)
+        self.assertEqual(len(tests), 40, "one test a step")
+        onset = [int(np.flatnonzero(asleep.all(axis=1))[0]) for asleep in (each, once)]
+        self.assertLessEqual(onset[0], onset[1])
+        self.assertLessEqual(onset[1], onset[0] + 1)
+        held = [k for k in range(len(poses) - 1) if once[k].all() and once[k + 1].all()]
+        self.assertTrue(held)
+        for k in held:
+            np.testing.assert_array_equal(poses[k], poses[k + 1])
 
     def test_a_falling_box_wakes_the_box_it_strikes_before_the_impact(self):
         poses, asleep, _ = _run(_boxes(striker_height=0.5), 60)

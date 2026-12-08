@@ -474,12 +474,13 @@ WHEN = MappingProxyType(
         "carry": "last",
         "leave": "last",
         "follow_shadows": "last",
+        "rest_test": "last",
     }
 )
 """The stages only some of a step's substeps run, by name, with the :class:`Step` field that names those substeps
 (``first``, ``later``, ``early`` or ``last``): the solver holds the bodies for the step, entering the caller's state on
-its first substep and publishing on its last, and a substep before the last carries its contacts beside the next one's
-trees. Every other stage runs every substep."""
+its first substep and publishing on its last, a substep before the last carries its contacts beside the next one's
+trees, and the rest law decides once a step (:mod:`.sleep`). Every other stage runs every substep."""
 
 
 class Stage(NamedTuple):
@@ -694,7 +695,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # Stage 7: the finish (qdd, integration, publication), the carry the next step reads, the leave.
         (s7, "finish", True, (factor, "finish", STATE_IN, STATE_OUT, DT)),
         (s7, "publish_prescribed", factor.prescribes, (factor, "publish_prescribed", STATE_OUT)),
-        # Each tree's quiet substeps, from the published velocities and the substep's contact forces.
+        # Each tree's quiet substeps, once a step: from the published velocities and the last substep's contact forces.
         (s7, "rest_test", rest is not None, (rest, "test", STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT)),
         (call, "integrate_particles", particles, (solver, "integrate_particles", model, STATE_IN, STATE_OUT, DT)),
         # The carry: the patches' history, then under the warm start the contacts' normals and normal impulses.

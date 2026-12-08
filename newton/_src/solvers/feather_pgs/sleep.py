@@ -3,21 +3,25 @@
 
 """Sleeping, the rest law of FeatherPGS: a tree at rest is held, and its contacts with what holds it are not made.
 
-**The law.** A tree (a coordinate tree of the forest plan: a free body, or the moving part of an articulation) is
-*quiet* in a substep when its kinetic energy is under ``M V^2 / 2`` (``M`` its mass, ``V`` the rest speed, the
-solver's ``sleep_velocity_threshold``, so
-the mass-weighted RMS speed of its material points is under ``V``), its contacts stick (the friction force of its
-contacts within :data:`STICK` of their cone, lumped over the tree), and no *agent* touches it: a body of a tree that
-never rests (a robot) while that tree is commanded or moves, a moving kinematic body, or a tree that moved in the last
-substep. A tree that never rests is an agent (:data:`~newton._src.geometry.sleep_filter.AGENT`) while it is commanded
-(a coordinate's drive targets or joint force differ from the last substep's) or moves (its own rest
-test: its RMS speed at ``V`` or past it), else it is still (:data:`~newton._src.geometry.sleep_filter.STILL`):
-resting load, which joins no island, so what rests on a still robot may sleep, and an asleep tree is a static side in
-its contacts with it (:mod:`.row_slots`). A tree a joint force or a body wrench acts on is *acted on*
-(:data:`~newton._src.geometry.sleep_filter.ACTED`); an island sleeps as a whole and an acted-on member never rests, so
-every other tree of an island that held an acted-on tree at the last pass is *loaded* and counts no quiet substep until
-a pass finds its island free of one. After :data:`QUIET_SUBSTEPS` quiet substeps a tree is *ready*. At the next
-collision pass an island of ready trees (trees joined by candidate pairs whose grown boxes overlap) falls asleep, and
+**The law.** The law decides once a step, on its last substep, as PhoenX decides activity once a frame: what it reads
+there (the published velocities, the last substep's contact forces, the step's control) stands for each of the step's
+substeps, so a quiet test after a quiet one counts the step's substeps, and the first quiet test after a moving one
+counts one (the only substep known quiet): a tree turning quiet within a step counts no more than that step's last
+substep. A tree (a coordinate tree of the forest plan: a free body, or
+the moving part of an articulation) is *quiet* in a substep when its kinetic energy is under ``M V^2 / 2`` (``M`` its
+mass, ``V`` the rest speed, the solver's ``sleep_velocity_threshold``, so the mass-weighted RMS speed of its material
+points is under ``V``), its contacts stick (the friction force of its contacts within :data:`STICK` of their cone,
+lumped over the tree), and no *agent* touches it: a body of a tree that never rests (a robot) while that tree is
+commanded or moves, a moving kinematic body, or a tree that moved at the last test. A tree that never rests is an
+agent (:data:`~newton._src.geometry.sleep_filter.AGENT`) while it is commanded (a coordinate's drive targets or joint
+force differ from the last test's) or moves (its own rest test: its RMS speed at ``V`` or past it), else it is still
+(:data:`~newton._src.geometry.sleep_filter.STILL`): resting load, which joins no island, so what rests on a still robot
+may sleep, and an asleep tree is a static side in its contacts with it (:mod:`.row_slots`). A tree a joint force or
+a body wrench acts on is *acted on* (:data:`~newton._src.geometry.sleep_filter.ACTED`); an island sleeps as a whole
+and an acted-on member never rests, so every other tree of an island that held an acted-on tree at the last pass is
+*loaded* and counts no quiet substep until a pass finds its island free of one. After :data:`QUIET_SUBSTEPS` quiet
+substeps a tree is *ready*. At the next collision pass an island of ready trees (trees joined by candidate pairs whose
+grown boxes overlap) falls asleep, and
 an asleep tree whose island holds an awake tree that is not ready, or that an agent reaches, wakes, before the narrow
 phase makes its contacts
 (:mod:`newton._src.geometry.sleep_filter`, which the collision pipeline runs on :meth:`Sleep.collision_sleep_filter`'s
@@ -344,6 +348,7 @@ def _rest_test(
     trees: int,
     speed_squared: float,
     stick: float,
+    substeps: int,
     load_n: wp.array[wp.int64],
     load_t: wp.array2d[wp.int64],
     load_unit: wp.array[float],
@@ -353,12 +358,13 @@ def _rest_test(
     command: wp.array2d[float],
     asleep_substeps: wp.array[wp.int32],
 ):
-    """Count each awake tree's quiet substeps (see the module docstring); consume its contact load; say whether it
-    moved (for the next substep's :func:`_agent`). A tree that can count had its contacts' load this substep, so every
-    counted substep is checked. A tree that never rests is an agent where it is commanded (a coordinate's drive
-    target, velocity target or joint force differs from the last substep's, kept in ``command``) or moves (twice its
-    energy at ``M V^2`` or past it): it acts on what it touches in the next substep, and on what it reaches at the next
-    pass. A lane group tests a tree (``lanes`` lanes, its coordinates and bodies a lane each)."""
+    """Count each awake tree's quiet substeps, ``substeps`` a step after a quiet test and one after a moving one (the
+    test runs on a step's last substep, see the module docstring); consume its contact load; say whether it moved (for the next step's :func:`_agent`). A tree that
+    can count had its contacts' load this substep, so every counted step is checked. A tree that never rests is an
+    agent where it is commanded (a coordinate's drive target, velocity target or joint force differs from the last
+    test's, kept in ``command``) or moves (twice its energy at ``M V^2`` or past it): it acts on what it touches in the
+    next step, and on what it reaches at the next pass. A lane group tests a tree (``lanes`` lanes, its coordinates and
+    bodies a lane each)."""
     # One launch of two shapes: the trees that can rest a thread each (whole warps), then the agents a lane group each.
     t = wp.tid()
     lanes = int(1)
@@ -393,7 +399,7 @@ def _rest_test(
     state = tree_asleep[w, t]
     if first and not never:
         # Substeps since it fell asleep, up to HELD_SUBSTEPS (the held tree's passes read them).
-        asleep_substeps[i] = wp.where(state >= 0, wp.min(asleep_substeps[i] + 1, HELD_SUBSTEPS), 0)
+        asleep_substeps[i] = wp.where(state >= 0, wp.min(asleep_substeps[i] + substeps, HELD_SUBSTEPS), 0)
     if never and state == AGENT:
         # Acting since the last pass: an agent until the pass reads it, so nothing to test.
         if first:
@@ -461,9 +467,10 @@ def _rest_test(
         return
     still = wp.length(friction) <= stick * capacity and twice_energy < slot_mass[i] * speed_squared
     moving[i] = wp.where(still, 0, 1)
-    # A tree an agent touches is loaded by it, not at rest: its count restarts until the agent lets go.
+    # A tree an agent touches is loaded by it, not at rest: its count restarts until the agent lets go. The first quiet
+    # test after a moving one counts one substep (the only one known quiet); a quiet test after a quiet one, the step's.
     if still and not touched:
-        tree_asleep[w, t] = wp.min(wp.max(state, AWAKE) + 1, READY)
+        tree_asleep[w, t] = wp.min(wp.max(state, AWAKE) + wp.where(state > AWAKE, substeps, 1), READY)
     else:
         tree_asleep[w, t] = AWAKE
 
@@ -701,8 +708,8 @@ class Sleep:
         )
 
     def test(self, state_in, state_out, control, contacts, dt: float) -> None:
-        """After the finish: lump the substep's contact forces on the trees, then count each tree's quiet substeps, where
-        a pipeline filters by the law: elsewhere no count is read."""
+        """After a step's last finish: lump the substep's contact forces on the trees, then count each tree's quiet
+        substeps (the step's), where a pipeline filters by the law: elsewhere no count is read."""
         if not self.filtered:
             return
         solver = self.solver
@@ -796,6 +803,7 @@ class Sleep:
                     self.trees,
                     solver.options.sleep_velocity_threshold**2,
                     STICK,
+                    solver.options.substeps,
                 ],
                 outputs=[
                     self.load_n,
