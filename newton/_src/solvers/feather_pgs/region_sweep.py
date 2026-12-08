@@ -1060,7 +1060,9 @@ def member_laws(rows: DenseRows, bias: RowBias, data: ContactInput, law: PatchRo
     count = int(1)
     if data.slots_needed[c] >= 3:
         count = data.slots_needed[c]
-    rows.row_type[line, slot] = ROW_CONTACT
+    # A step that holds its collision pass's rows and regions holds their kinds (.placement.CONTACT_PASS).
+    if data.writes[0, data.world[c]] == 0:
+        rows.row_type[line, slot] = ROW_CONTACT
     phi, beta, target, restitution = member_row_law(data, law, frame, c, 0, False)
     for row in range(1, count):
         row_phi, row_beta, row_target, row_restitution = member_contact_row(data, law, frame, c, row, False)

@@ -575,11 +575,10 @@ def walked_rows_kernel(
                         index = source & ((1 << UNIT_SHIFT) - 1)
                         contact_row_kind(data, law, ContactFrame(), index // 4, index - 4 * (index // 4), False)
                 return
-        # A split line's contact rows keep their records' patch ring words from the pass's first step that wrote them
-        # (.placement.CONTACT_PASS): this step writes the world's.
-        if wp.static(split and not has_blocks):
-            if part != WRITE_TOPOLOGY and lane == 0:
-                records.writes[1, world] = 1
+        # This step writes the world's rows (.placement.CONTACT_PASS): the pass's later steps that hold them keep their
+        # kinds and ring parents (.row_build.contact_row_writer) and a split line's records their patch ring words.
+        if part != WRITE_TOPOLOGY and lane == 0:
+            records.writes[1, world] = 1
         if wp.static(stage > 0):
             forms = metric.shape[2] > 1
             base = records.base[line]
@@ -1691,11 +1690,15 @@ def support_units_kernel(max_rows: int, lanes: int, device_arch) -> wp.Kernel:
         data: ContactInput,
         law: PatchRowLaw,
         units: UnitList,
+        writes: wp.array2d[int],
     ):
         world, lane = wp.tid()
         line = rows.first[world]
         count = wp.min(counts[world], units.capacity)
         bucket = world % UNIT_BUCKETS
+        # This step writes the world's rows (.placement.CONTACT_PASS).
+        if lane == 0:
+            writes[1, world] = 1
         for base in range(0, count, wp.static(lanes)):
             slot = base + lane
             unit_rows = int(0)
@@ -2054,10 +2057,14 @@ def slot_rows_kernel(side: bool, tables: tuple, *, device_arch) -> wp.Kernel:
         law: PatchRowLaw,
         v_hat: wp.array[float],
         bias: RowBias,
+        writes: wp.array2d[int],
     ):
         world, lane = wp.tid()
         end = wp.min(counts[world], support.units.shape[1])
         line = rows.first[world]
+        # This step writes the world's rows (.placement.CONTACT_PASS).
+        if lane == 0:
+            writes[1, world] = 1
         for slot in range(lane, end, lanes):
             unit = read_row_unit(rows, data, law, JointSeeds(), line, slot, support.units[line, slot])
             if unit.rows > 0:

@@ -508,6 +508,89 @@ class TestFeatherPGSCapturedPass(unittest.TestCase):
         self.assertGreater(int(graph.contacts.rigid_contact_count.numpy()[0]), 0, "the tripods must touch")
 
 
+def _box_pile(device):
+    """A pile of free boxes, three layers of nine, dropped onto the floor."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for k in range(27):
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(0.3 * (k % 3), 0.3 * (k // 3 % 3), 0.11 + 0.25 * (k // 9)), wp.quat_identity())
+        )
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    return model, SolverFeatherPGS(model, dense_max_constraints=1024, mf_max_constraints=1024)
+
+
+def _tripods(device, free_count: int):
+    """The tripod worlds (:func:`_build_model`), beside ``free_count`` free spheres a world, on the route's options."""
+    model = _build_model(free_count=free_count, robot_count=2, device=device)
+    return model, SolverFeatherPGS(model, pins=SolverFeatherPGS.Pins(storage="dense"), **_ROUTE_OPTIONS)
+
+
+def _held_step_kinds(build, steps: int, substeps: int, dt: float) -> list[dict]:
+    """Two copies of a scene (``build``) stepped alike, ``substeps`` solver steps a collision pass, through step
+    ``steps - 1``, a later step of its pass, before which the second copy's pass words are cleared: its writers then
+    write every contact row's kind and parent as at a pass's first step (:data:`.placement.CONTACT_PASS`). Returns
+    each copy's row kinds and parents after it, which worlds held their rows and the pass words it read."""
+    runs = []
+    for cleared in (False, True):
+        model, solver = build()
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        if model.joint_count:
+            newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        for step in range(steps):
+            if step % substeps == 0:
+                pipeline.collide(state_in, contacts)
+            if cleared and step == steps - 1:
+                solver.placement.world_writes.zero_()
+            state_in.clear_forces()
+            solver.step(state_in, state_out, control, contacts, dt)
+            state_in, state_out = state_out, state_in
+        placement = solver.placement
+        runs.append(
+            {
+                "row_type": placement.row_type.numpy().copy(),
+                "row_parent": placement.row_parent.numpy().copy(),
+                "held": placement.world_held.numpy().copy(),
+                "writes": placement.world_writes.numpy()[0].copy(),
+                "contacts": int(contacts.rigid_contact_count.numpy()[0]),
+            }
+        )
+    return runs
+
+
+class TestFeatherPGSHeldKinds(unittest.TestCase):
+    """A later step of a collision pass that holds the pass's rows and patch regions keeps its contact rows' kinds and
+    ring parents (:func:`.row_build.contact_row_writer`): they equal a full writer's, the pass words cleared."""
+
+    def _check(self, device, build, steps: int, substeps: int, dt: float, written: bool = True):
+        held, full = _held_step_kinds(build, steps, substeps, dt)
+        self.assertGreater(held["contacts"], 0, "the scene touches")
+        self.assertTrue(held["held"].any(), "a world holds its rows")
+        self.assertFalse(full["writes"].any(), "the cleared copy writes every kind")
+        if written:
+            self.assertTrue(held["writes"].any(), "a world keeps the pass's kinds")
+        for name in ("row_type", "row_parent"):
+            np.testing.assert_array_equal(held[name], full[name], err_msg=name)
+
+    def _scenes(self, device):
+        from newton.tests.test_feather_pgs_scene_features import _DT, _figure_pile  # noqa: PLC0415
+
+        self._check(device, lambda: _tripods(device, 2), 11, 4, 1.0 / 240.0)
+        self._check(device, lambda: _tripods(device, 0), 11, 4, 1.0 / 240.0)
+        self._check(device, lambda: _figure_pile(device, grid=(2, 2, 2)), 95, 4, _DT)
+        self._check(device, lambda: _box_pile(device), 63, 4, 1.0 / 240.0, written=False)
+
+    def test_a_held_step_keeps_its_rows_kinds_cpu(self):
+        self._scenes(wp.get_device("cpu"))
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
+    def test_a_held_step_keeps_its_rows_kinds_cuda(self):
+        self._scenes(wp.get_device("cuda:0"))
+
+
 class TestFeatherPGSRowAllocationCPU(unittest.TestCase):
     def test_overflowing_allocation_launches_and_bounds_rows_cpu(self):
         """Launch the overflowing allocation on CPU, so its operand list is checked without a GPU.

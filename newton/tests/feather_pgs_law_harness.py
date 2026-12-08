@@ -741,6 +741,9 @@ def bind_struct(struct_type, values, device):
     for name in ("first", "mf_first"):
         if name in fields and name not in bound:
             bound[name] = row_lines(device)
+    if "writes" in fields and "writes" not in bound:
+        # No world holds a collision pass's rows: a scene's writers write every row's kind.
+        bound["writes"] = wp.zeros((2, bound["first"].shape[0]), dtype=wp.int32, device=device)
     instance = field_group.upload(struct_type, device, **bound)
     return instance, {
         arguments[name]: value for name, value in bound.items() if isinstance(value, wp.array) and name in arguments

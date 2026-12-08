@@ -976,7 +976,15 @@ class RowLaws:
         wp.launch(
             sweep.support_units_kernel,
             dim=(solver.forest.world_count, sweep.support_lanes),
-            inputs=[dense_rows, placement.unit_source, placement.constraint_count, contact_input, law, units.list],
+            inputs=[
+                dense_rows,
+                placement.unit_source,
+                placement.constraint_count,
+                contact_input,
+                law,
+                units.list,
+                placement.world_writes,
+            ],
             block_dim=walk_rows.WRITERS["support_units"].block,
             device=model.device,
         )
@@ -1020,6 +1028,7 @@ class RowLaws:
                 patch_row_law(solver),
                 solver.v_hat,
                 self.bias(solver.options, dt),
+                placement.world_writes,
             ],
             block_dim=walk_rows.WRITERS["slots"].block,
             device=solver.model.device,

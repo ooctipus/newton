@@ -120,8 +120,9 @@ last reservation added (``contact_rows_kept``; -1 in the dense class where it re
 the world's contact rows (``world_held``), whether the step's contact frame is the last step's (``pass_words[0]``:
 no collision pass since), and whether the one writer wrote the world's rows at an earlier step of the pass whose rows
 and patch regions the step holds (``world_writes[0]``) and at this step (``world_writes[1]``, the writer's): a pass's
-words of a world's records are fixed from the first step that writes them (the writer skips a world none of whose rows
-can act), which the writer keeps from then (:func:`.response_builds_rows.record_writers`)."""
+words of a world's records and its contact rows' kinds and ring parents are fixed from the first step that writes them
+(the writer skips a world none of whose rows can act), which the writers keep from then
+(:func:`.response_builds_rows.record_writers`, :func:`.row_build.contact_row_writer`)."""
 
 ROW_WATERMARKS = FieldGroup(
     *(

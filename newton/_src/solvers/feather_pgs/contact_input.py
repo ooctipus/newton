@@ -46,6 +46,10 @@ CONTACT_INPUT = (
     # Whether the contact's rows may act at the predictor (1) or keep zero impulse there (0, or no rows): its normal's
     # verdict by the one unilateral law (row_laws.separates).
     Field("acts", wp.int32, ("contact",), attr="contact_acts", owner="placement"),
+    # Whether a writer wrote each world's rows at an earlier step of the collision pass whose rows and patch regions the
+    # step holds (``writes[0]``), then at this step (``writes[1]``): .placement.CONTACT_PASS. A held step's contact
+    # rows keep the kinds and ring parents the pass wrote (row_build.contact_row_writer).
+    Field("writes", wp.int32, (2, "world"), attr="world_writes", owner="placement"),
     # Shapes, bodies and articulations.
     Field("shape_body", wp.int32, ("shape",), owner="model"),
     Field("body_q", wp.transform, ("body",), owner="state_in"),

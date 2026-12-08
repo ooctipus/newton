@@ -127,7 +127,9 @@ def contact_gap_rate(data: ContactInput, c: int, phi: float, beta: float, bias_s
 def contact_row_writer(kinds: bool = True, laws: bool = True, stores: bool = True) -> wp.Function:
     """Write contact ``c``'s row ``row`` (0 the normal, 1 and 2 the tangents, 3 the spin row under contact torsion) at
     ``slot + row``: with ``kinds`` its kind (its type and parent, what the warm start reads before any reader; a
-    normal's parent its ring's next row, :func:`.friction_patches.ring_parent`), with ``laws`` its other records from
+    normal's parent its ring's next row, :func:`.friction_patches.ring_parent`) where its world's rows are not the
+    collision pass's (``data.writes[0]``, :data:`.placement.CONTACT_PASS`: a step that holds the pass's slots and patch
+    regions holds the kinds and parents its writer wrote), with ``laws`` its other records from
     its front end ``frame`` (:func:`.contact_input.contact_frame`) and, ``with_rhs``, its position-pass ``rhs`` and CFM
     seed, returning ``(body_a, body_b, direction, row_point)``; both, :data:`write_contact_row`. A row's law words
     that only its rhs reads (``phi``, ``beta``, ``target``, ``restitution``) and its sides are stored where ``stores``,
@@ -173,6 +175,9 @@ def contact_row_writer(kinds: bool = True, laws: bool = True, stores: bool = Tru
             authored = contact_authored(data.shape0[c], data.shape1[c], data.shape_flags)
         if stiffness > 0.0 or authored:
             restitution = 0.0
+        if wp.static(kinds):
+            # A step that holds its collision pass's rows and regions holds their kinds and ring parents.
+            kind = data.writes[0, world] == 0
         if wp.static(laws):
             direction, row_point = contact_row_frame(
                 row, normal, frame.tangent0, frame.tangent1, point, frame.friction_point
@@ -196,8 +201,9 @@ def contact_row_writer(kinds: bool = True, laws: bool = True, stores: bool = Tru
         if row == CONTACT_SPIN_ROW:
             spin_phi, spin_beta, spin_mu = patch_spin_row(law, c, friction_mu, contact_torsion_mu(data, c))
             if wp.static(kinds):
-                data.row_type[line, r] = ROW_TORSION
-                data.row_parent[line, r] = slot
+                if kind:
+                    data.row_type[line, r] = ROW_TORSION
+                    data.row_parent[line, r] = slot
             if wp.static(laws):
                 data.row_mu[line, r] = spin_mu
                 if wp.static(stores):
@@ -211,8 +217,11 @@ def contact_row_writer(kinds: bool = True, laws: bool = True, stores: bool = Tru
             if wp.static(laws):
                 normal_beta = contact_normal_beta(data, c, body_a, body_b, phi)
             if wp.static(kinds):
-                data.row_type[line, r] = ROW_CONTACT
-                data.row_parent[line, r] = ring_parent(law.patches, data.world, data.slot, data.path, c, data.path[c])
+                if kind:
+                    data.row_type[line, r] = ROW_CONTACT
+                    data.row_parent[line, r] = ring_parent(
+                        law.patches, data.world, data.slot, data.path, c, data.path[c]
+                    )
             if wp.static(laws):
                 data.row_mu[line, r] = mu
                 if wp.static(stores):
@@ -226,8 +235,9 @@ def contact_row_writer(kinds: bool = True, laws: bool = True, stores: bool = Tru
         else:
             tangent_phi, beta = patch_tangent_row(law, c, row)
             if wp.static(kinds):
-                data.row_type[line, r] = ROW_FRICTION
-                data.row_parent[line, r] = slot
+                if kind:
+                    data.row_type[line, r] = ROW_FRICTION
+                    data.row_parent[line, r] = slot
             if wp.static(laws):
                 data.row_mu[line, r] = friction_mu
                 if wp.static(stores):
