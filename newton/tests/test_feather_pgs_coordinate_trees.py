@@ -541,7 +541,7 @@ def check_owner_launches(test, device):
                 # The predictor's shape its fit chooses (both: the cache-validity launch check).
                 kernels = {
                     group.repair_kernel: "repair",
-                    group.finish_kernel: "finish",
+                    group.end_kernel if group.ends_in_one() else group.finish_kernel: "finish",
                     group.one_predictor_kernel if group.predicts_in_one() else group.predictor_kernel: "predict",
                 }
             groups.append((group, kernels))

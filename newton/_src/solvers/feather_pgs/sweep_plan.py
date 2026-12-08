@@ -1542,11 +1542,15 @@ class Sweep:
             stage=launch.stage,
         )
 
+    def sweeps(self) -> bool:
+        """Whether a step sweeps (:meth:`solve`): with iterations, or from the seeds or the carry alone."""
+        return self.options.pgs_iterations > 0 or self.seeded or self.carried
+
     def solve(self, v_hat: wp.array, v_out: wp.array) -> None:
         """Launch the step's sweeps from the predictor ``v_hat`` into ``v_out``: each claim's sweep over its worlds,
         in line, or on the claims' streams where they are open (:meth:`open_streams`), then the step's one leave."""
         self.join_claims()
-        if self.options.pgs_iterations <= 0 and not (self.seeded or self.carried):
+        if not self.sweeps():
             return
         operands = self._operands(v_hat, v_out)
         main = None if self.claims_ready is None and self.closed_ready is None else wp.get_stream(self.model.device)

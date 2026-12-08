@@ -638,6 +638,9 @@ class SolverFeatherPGS(SolverBase):
         # factor's, the sweep's and, where the class walks its rows, the one writer's.
         writers = RowLaws.writer_launches(self) if route.producer == "walk" else ()
         execution.compile_ahead((*self.factor.launch_variants(), *self.sweep.launch_variants(), *writers), model.device)
+        # The held groups that end their substep in one launch, read from the compiled kernels: the step's one leave and
+        # the rest law's hold pass their trees. Only where the step leaves: a group's launch leaves as the step does.
+        self.factor.plan_ends(self.sleep, self.sweep.leaves and self.sweep.sweeps())
         # The row store's fields are laid out: the table a run's move copies is built here, outside any capture.
         self.placement.hold_runs()
         # The options as construction applied them: the row laws' friction beta, the closure's pre-elimination, and a

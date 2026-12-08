@@ -734,6 +734,12 @@ class HeldTree:
         for beside in besides:
             beside.join()
 
+    def ends(self) -> tuple[np.ndarray, np.ndarray]:
+        """The articulations and coordinates whose held group ends its substep in one launch
+        (:meth:`.tree_kinetic_owner.TreeKineticState.ends`): the step's one leave and hold pass them."""
+        parts = [group.ends() for group in self.groups if hasattr(group, "ends")]
+        return tuple(np.concatenate([part[k] for part in parts] or [np.zeros(0, np.int32)]) for k in (0, 1))
+
     def begin(self, state, augmented, dt, *, state_out=None):
         """Repair every current component before any factor or force consumer (see :meth:`TreeKineticState.begin`):
         each group's device decides which of its trees recompute."""

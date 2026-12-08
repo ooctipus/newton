@@ -867,7 +867,9 @@ class TestFeatherPGSRepairLaunches(unittest.TestCase):
             groups = []
             for group in owner.groups:
                 self.assertTrue(group.bank_compare)
-                kernels = {group.repair_kernel: "repair", group.finish_kernel: "finish"}
+                # The finish, or the end of substep in one launch where the group takes it (ends_in_one).
+                finish = group.end_kernel if group.ends_in_one() else group.finish_kernel
+                kernels = {group.repair_kernel: "repair", finish: "finish"}
                 if one:
                     kernels[group.one_predictor_kernel] = "predict"
                 else:
@@ -940,6 +942,54 @@ class TestFeatherPGSPredictorLaunches(unittest.TestCase):
     @unittest.skipUnless(wp.is_cuda_available(), "Held-tree owners are a CUDA path")
     def test_cuda_one_launch_is_three(self):
         self.check_one_launch_is_three("cuda:0")
+
+
+def _ending(one):
+    """Every held group's end of substep in one launch (``one``) or as the step's leave and hold and its finish."""
+    return patch.object(TreeKineticState, "ends_in_one", lambda self: one and self.end_kernel is not None)
+
+
+class TestFeatherPGSEndLaunches(unittest.TestCase):
+    def check_one_end_is_leave_hold_finish(self, device):
+        """Roll each held-tree owner kind out, and resting boxes the rest law holds, with each group's end of substep
+        in one launch and as the step's leave and hold then its finish: the same arithmetic in the same order, so the
+        states agree bitwise; the step's leave and hold pass the trees a group ends."""
+        from newton.tests.test_feather_pgs_sleep import _boxes, _run  # noqa: PLC0415
+
+        device = wp.get_device(device)
+        for name in ("mixed", "forest", "sparse")[: 3 if device.is_cuda else 2]:
+            with self.subTest(owner=name):
+                finals = {}
+                for one in (True, False):
+                    with _ending(one):
+                        model, solver = _owned_case(name, device)
+                        rollout = _Rollout(model, solver)
+                        for _ in range(6):
+                            rollout.step()
+                        ended = solver.factor.held.ends()[0]
+                    finals[one] = {field: getattr(rollout.states[0], field).numpy() for field in STATE_FIELDS}
+                    ends = [getattr(group, "end_kernel", None) is not None for group in solver.factor.held.groups]
+                    self.assertEqual(ended.size > 0, one and any(ends))
+                    if one and solver.factor.walk_leave is not None:
+                        left = solver.factor.leave_arts
+                        self.assertFalse(left is not None and np.isin(left.numpy(), ended).any())
+                for field in STATE_FIELDS:
+                    np.testing.assert_array_equal(finals[True][field], finals[False][field], err_msg=field)
+        with self.subTest(owner="resting boxes"):
+            runs = {}
+            for one in (True, False):
+                with _ending(one):
+                    runs[one] = _run(_boxes(striker_height=0.5, device=device), 40)
+            np.testing.assert_array_equal(runs[True][0], runs[False][0])
+            np.testing.assert_array_equal(runs[True][1], runs[False][1])
+            self.assertTrue(runs[True][1][20].any(), "the boxes rest asleep before the striker arrives")
+
+    def test_one_end_is_leave_hold_finish(self):
+        self.check_one_end_is_leave_hold_finish("cpu")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "Held-tree owners are a CUDA path")
+    def test_cuda_one_end_is_leave_hold_finish(self):
+        self.check_one_end_is_leave_hold_finish("cuda:0")
 
 
 if __name__ == "__main__":

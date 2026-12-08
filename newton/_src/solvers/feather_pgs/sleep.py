@@ -550,6 +550,9 @@ class Sleep:
             self.test_split = layout["test_split"]
             self.body_slot = wp.array(layout["body_slot"], dtype=wp.int32)
             self.dof_slot = wp.array(layout["dof_slot"], dtype=wp.int32)
+            # The slots the hold reads (hold): every coordinate's but those its held group holds (pass_held).
+            self.hold_slot = self.dof_slot
+            self._held_dofs = np.zeros(0, np.int32)
             slots = int(self.world_count * self.trees)
             # The last substep's control of each coordinate (drive target, velocity target, joint force), which a
             # tree that never rests is commanded by where it differs.
@@ -583,6 +586,7 @@ class Sleep:
         for name in ("shape_sleep_index", "slot_never", "body_slot", "dof_slot", "test_order"):
             getattr(self, name).assign(layout[name])
         self.test_split = layout["test_split"]
+        self.pass_held(self._held_dofs)
         self.wake(None)
 
     @staticmethod
@@ -694,15 +698,27 @@ class Sleep:
             return rest.shape_sleep_index, rest.tree_asleep
         return solver.no_sleep_sides
 
+    def pass_held(self, dofs: np.ndarray) -> None:
+        """Pass the coordinates ``dofs`` in the hold (:meth:`hold`): their held group's end of substep holds them
+        (:meth:`.tree_kinetic_owner.TreeKineticState.finish`)."""
+        self._held_dofs = np.asarray(dofs, np.int32)
+        if not self._held_dofs.size:
+            self.hold_slot = self.dof_slot
+            return
+        slot = self.dof_slot.numpy().copy()
+        slot[self._held_dofs] = -1
+        self.hold_slot = wp.array(slot, dtype=wp.int32, device=self.dof_slot.device) if (slot >= 0).any() else None
+
     def hold(self, v_out: wp.array) -> None:
         """Zero the solved velocity of every asleep tree (after the sweep, before the finish), where a pipeline filters
-        by the law: elsewhere no tree is asleep."""
-        if not self.filtered:
+        by the law: elsewhere no tree is asleep. A held group that ends its substep in one launch holds its own
+        (:meth:`pass_held`)."""
+        if not self.filtered or self.hold_slot is None:
             return
         wp.launch(
             _hold,
-            dim=self.dof_slot.shape[0],
-            inputs=[self.dof_slot, self.trees, self.tree_asleep],
+            dim=self.hold_slot.shape[0],
+            inputs=[self.hold_slot, self.trees, self.tree_asleep],
             outputs=[v_out],
             device=self.solver.model.device,
         )

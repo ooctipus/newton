@@ -17,6 +17,30 @@ from ..spatial_laws import free_root_transport, turn_moment
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    // quat_rotate's sums, each rounded as CUDA compiles the finish alone (its SASS: NVRTC's and ptxas's contractions):
+    // a product sum's contraction is the compiler's choice, which code sharing the finish's launch moved (2 ulp in a
+    // free root's position).
+    const float w = q.w, c = __fmaf_rn(w, __fadd_rn(w, w), -1.0f);
+    const float d = __fmaf_rn(x[2], q.z, __fmaf_rn(x[1], q.y, __fmul_rn(q.x, x[0])));
+    const float dd = __fadd_rn(d, d);
+    return wp::vec3(
+        __fmaf_rn(__fmul_rn(w, __fmaf_rn(q.y, x[2], -__fmul_rn(q.z, x[1]))), 2.0f,
+                  __fmaf_rn(x[0], c, __fmul_rn(dd, q.x))),
+        __fmaf_rn(__fmul_rn(w, __fmaf_rn(q.z, x[0], -__fmul_rn(q.x, x[2]))), 2.0f,
+                  __fmaf_rn(x[1], c, __fmul_rn(dd, q.y))),
+        __fmaf_rn(__fmul_rn(w, __fmaf_rn(q.x, x[1], -__fmul_rn(q.y, x[0]))), 2.0f,
+                  __fmaf_rn(x[2], c, __fmul_rn(dd, q.z))));
+#else
+    return wp::quat_rotate(q, x);
+#endif
+""")
+def quat_rotate_rounded(q: wp.quat, x: wp.vec3) -> wp.vec3:
+    """``wp.quat_rotate(q, x)`` rounded the same in every kernel that compiles it: on CUDA each product sum is the fused
+    multiply-add the finish's own kernel makes of it, whatever code shares the launch; on the CPU ``quat_rotate``."""
+
+
 @wp.func
 def jcalc_integrate(
     type: int,
@@ -134,7 +158,7 @@ def jcalc_integrate(
             # SolverFeatherstone integrates body poses around the COM the
             # same way.
             x_com_new = p_s + wp.quat_rotate(r_s, r_ac) + v_com * dt
-            p_s_new = x_com_new - wp.quat_rotate(r_s_new, r_ac)
+            p_s_new = x_com_new - quat_rotate_rounded(r_s_new, r_ac)
         else:
             # Descendant free joints keep the linearized relative update until
             # the moving-parent-frame transport is derived.

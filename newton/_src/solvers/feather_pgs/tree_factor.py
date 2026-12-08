@@ -216,6 +216,9 @@ class TreeFactor:
         self.held = None
         self.dynamics = None
         self.walk_arts = None
+        # The trees the step's one leave walks: every walking tree but those whose held group ends its substep in one
+        # launch (plan_ends), which leave in it.
+        self.leave_arts = None
         self.walk_classes: tuple[WalkClass, ...] = ()
         self.walk_half_host = None
         self.walk_side = True
@@ -1043,6 +1046,7 @@ class TreeFactor:
         dof_body[qd_start[j][joint] + dof] = rank[joint]
         joints, dofs = max(int(model.joint_count), 1), max(int(model.joint_dof_count), 1)
         self.walk_arts = wp.array(arts, dtype=wp.int32, device=device)
+        self.leave_arts = self.walk_arts
         # The drives' K the refresh adds where a coordinate has a drive row.
         self.walk_drive_K = self.aug_row_K if self.parallel_drives else self._arrays.placeholder(wp.float32)
         # Each coordinate's column half at its body's frame, from its joint's kind (WALK_COORDINATE): a joint's
@@ -1137,18 +1141,36 @@ class TreeFactor:
         if classes:
             self.leave_shape = execution.shape(leave_work(self.walk_arts.shape[0]), memory.device(self.model.device))
 
+    def plan_ends(self, rest, leaves: bool) -> None:
+        """Pass the trees whose held group ends its substep in one launch (:meth:`.held_tree.HeldTree.ends`, read from
+        the compiled kernels) in the step's one leave (:meth:`leave`) and the rest law's hold (``rest``,
+        :meth:`.sleep.Sleep.pass_held`): their group's launch leaves and holds them. A step that does not leave
+        (``leaves``: no sweep walks its change) ends no group in one launch."""
+        for group in self.held.groups:
+            if hasattr(group, "step_leaves"):
+                group.step_leaves = leaves
+        arts, dofs = self.held.ends()
+        self.leave_arts = self.walk_arts
+        if self.walk_leave is not None and arts.size:
+            walking = self.walk_arts.numpy()
+            left = walking[~np.isin(walking, arts)]
+            self.leave_arts = wp.array(left, dtype=wp.int32, device=self.model.device) if left.size else None
+        if rest is not None:
+            rest.pass_held(dofs)
+
     def leave(self, v_out: wp.array) -> None:
         """The step's one leave (:func:`.factor.walk.walk_leave_kernel`): every walking tree's velocity change walked down onto
         ``v_out`` (``v += P^T L^-T R^T du``): the walk's own :attr:`WalkTrees.du` at the tree's coordinates, which the
-        sweeps add into from zero each step."""
-        if self.walk_leave is None:
+        sweeps add into from zero each step; a tree whose group ends its substep in one launch leaves there
+        (:meth:`plan_ends`)."""
+        if self.walk_leave is None or self.leave_arts is None:
             return
         lanes = self.leave_shape.lanes
         wp.launch(
             self.walk_leave,
-            dim=self.walk_arts.shape[0] * lanes,
+            dim=self.leave_arts.shape[0] * lanes,
             inputs=[
-                self.walk_arts,
+                self.leave_arts,
                 lanes,
                 self.walk_trees,
                 self.walk_class,

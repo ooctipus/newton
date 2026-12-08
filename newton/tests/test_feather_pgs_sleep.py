@@ -50,7 +50,7 @@ def _run(model, steps, bind=True, on_step=None, **options):
     return np.array(poses), (np.array(asleep) if sleep is not None else None), solver
 
 
-def _boxes(striker_height=None):
+def _boxes(striker_height=None, device="cpu"):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for i, x in enumerate((0.0, 0.2, 0.4)):
@@ -59,7 +59,7 @@ def _boxes(striker_height=None):
     if striker_height is not None:
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, striker_height), wp.quat_identity()))
         builder.add_shape_box(body, hx=_H, hy=_H, hz=_H)
-    return builder.finalize(device="cpu")
+    return builder.finalize(device=device)
 
 
 class TestFeatherPGSSleep(unittest.TestCase):

@@ -1276,12 +1276,7 @@ def leave_ahead(walk: WalkClass) -> int:
     return WALK_AHEAD if len(walk.parent) == 1 else 0
 
 
-_LEAVE = """    const int tree = tid / lanes, lane = tid - tree * lanes;
-    if (tree >= arts.shape[0]) return;
-    const int art = arts.data[tree];
-    const int cls = walk_class.data[art];
-    if (cls < 0) return;
-    const int j0 = walk.joint_start.data[art], d0 = walk.dof_start.data[art], n = walk.dofs.data[art];
+_LEAVE_TREE = """    const int j0 = walk.joint_start.data[art], d0 = walk.dof_start.data[art], n = walk.dofs.data[art];
     // Coordinate c's change is change[c]: the walk's du at the tree's coordinates, which every sweep adds into.
     const float* const change = walk.du.data + d0;
     float* const v = v_out.data + d0;
@@ -1291,6 +1286,18 @@ _LEAVE = """    const int tree = tid / lanes, lane = tid - tree * lanes;
     const auto qd = [&](const int c, const float q, const float p) { v[c] = p + q; };
     const auto twist = [](const int, const float*) {};
 $classes"""
+"""A walking tree's leave (:func:`walk_leave_kernel`, :func:`leave_roots`), its ``art`` and class ``cls`` bound: its
+change and velocity, then its class's walk down (``$classes``)."""
+
+_LEAVE = (
+    """    const int tree = tid / lanes, lane = tid - tree * lanes;
+    if (tree >= arts.shape[0]) return;
+    const int art = arts.data[tree];
+    const int cls = walk_class.data[art];
+    if (cls < 0) return;
+"""
+    + _LEAVE_TREE
+)
 
 _LEAVE_CLASS = """    // The group's lanes fetch the tree's changes and velocity into L1; lane 0 prepares the change (ready) and walks the
     // tree down (WALK_DOWN: its records and links asked of L1 WALK_TOUCH items ahead, loaded leave_ahead items ahead;
@@ -1416,6 +1423,59 @@ def walk_leave_kernel(classes: tuple[WalkClass, ...], release: bool) -> wp.Kerne
         dual=True,
         native_name="walk_leave_native",
     ).kernel()
+
+
+@functools.cache
+def leave_roots(roots: tuple[tuple[int, ...], ...], classes: tuple[WalkClass, ...], release: bool) -> wp.Function:
+    """The leave of a held group's tree, a lane a root (the group's end of substep in one launch,
+    :func:`.tree_kinetic_state.get_state_kernel`): ``leave(r, art, walk, walk_class, v_out)`` walks root ``r``'s tree
+    ``art`` down onto ``v_out`` as :func:`walk_leave_kernel` does, the same text of each walking class the root's trees
+    take (``roots[r]``, indices into ``classes``, the walk's classes), which ``walk_class`` names at run time; a tree of
+    no walking class keeps ``v_out``. One lane fetches and walks: the arithmetic of the leave's lane group's walking lane.
+
+    Args:
+        roots: Each root's walking classes, indices into ``classes`` (none: the root is never walked).
+        classes: The walk's classes (:attr:`.tree_factor.TreeFactor.walk_classes`).
+        release: Whether a tree of the classes can slip (:attr:`.tree_factor.TreeFactor.walk_slip_capacity`).
+    """
+    from ..device_preludes import dual_native  # noqa: PLC0415
+
+    used = sorted({k for ks in roots for k in ks})
+    local = {k: i for i, k in enumerate(used)}
+    walks = tuple(classes[k] for k in used)
+    cases = []
+    for r, ks in enumerate(roots):
+        if not ks:
+            continue
+        switch = "\n".join(
+            f"case {k}: {{\n{indent_text(_leave_class(local[k], classes[k], release, WALK_UNROLL), 4)}\n    break;\n}}"
+            for k in ks
+        )
+        body = substitute(
+            _LEAVE_TREE,
+            classes="    switch (cls) {\n" + indent_text(switch, 4) + "\n    }",
+            coordinate=WALK_COORDINATE,
+            link=WALK_LINK,
+        )
+        cases.append(
+            f"case {r}: {{\n    const int lane = 0, lanes = 1;\n    const int cls = walk_class.data[art];\n"
+            f"    if (cls < 0) break;\n{body}\n    break;\n}}"
+        )
+    snippet = dual_native(
+        "switch (r) {\n" + "\n".join(cases) + "\n}\n" if cases else "",
+        preludes=(
+            walk_down_prelude(walks, WALK_UNROLL, tuple(leave_ahead(walk) for walk in walks), release=release),
+            DevicePrelude("memory_fetch", *memory.words("FETCH")),
+        )
+        if walks
+        else (),
+    )
+    tag = hashlib.sha256(repr((roots, walks, release)).encode()).hexdigest()[:8]
+
+    def leave(r: int, art: int, walk: WalkTrees, walk_class: wp.array[int], v_out: wp.array[float]): ...
+
+    leave.__name__ = leave.__qualname__ = f"leave_roots_{tag}"
+    return wp.func_native(snippet)(leave)
 
 
 CARRY_UNIT = 2.0**-32

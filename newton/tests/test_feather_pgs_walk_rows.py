@@ -356,6 +356,8 @@ class TestSupportSlipRelease(unittest.TestCase):
         values[d0 : d0 + n] = du[0]
         walk_view.du.assign(values)
         v_out = wp.zeros(walk_view.du.shape[0], dtype=float, device="cpu")
+        # Every walking tree in the step's leave: no group ends its substep in one launch (plan_ends).
+        solver.factor.plan_ends(solver.sleep, False)
         solver.factor.leave(v_out)
         v_out = v_out.numpy()[d0 : d0 + n]
         R = release_rows(release, 0, walk_class, np.eye(n))

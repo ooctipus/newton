@@ -996,6 +996,7 @@ def get_state_kernel(
     clocked: bool = False,
     diagonal: bool = False,
     two_half: bool = False,
+    ends: tuple | None = None,
 ):
     """Build a complete repair, or with ``finish`` a complete finish, from its stage functions.
 
@@ -1044,7 +1045,18 @@ def get_state_kernel(
     holds a joint whose step column has two halves at its frame,
     :data:`.tree_scan.WALK_BOTH`) forms the walk's step columns a second time
     at the anchor's rotation, where every other group stores S's halves.
+
+    ``ends`` builds the finish as the group's whole end of substep in one launch (:meth:`.tree_kinetic_owner.
+    TreeKineticState.ends_in_one`): ``(roots, classes, release, holds)``, the first three
+    :func:`.factor.walk.leave_roots`'s. Before the accelerations its lanes walk each root's tree down onto ``v_out`` as
+    the step's one leave does (a lane a root), then, with ``holds`` (a model the rest law holds trees of), hold every
+    asleep tree's solved velocity at zero as :meth:`.sleep.Sleep.hold` does (a lane a coordinate, by the rest law's
+    slots ``dof_slot`` and its state ``tree_asleep``, a word a slot): the step's leave and hold of the group's trees,
+    then its finish, the same arithmetic in the same order. Its launch takes the walk, its classes, the
+    slots and the state after the one ABI's arguments. Not with ``clocked`` or ``bank_coordinates``.
     """
+    if ends is not None and (not finish or clocked or bank_coordinates):
+        raise ValueError("The end of substep in one launch is an unclocked finish that publishes")
     if finish and bank_coordinates and twist_roots != (1 << len(layout.roots)) - 1:
         raise ValueError("A finish keeps its publication only where every root is prescribed")
     h = get_helpers(layout, schedules, twist_roots, clocked=clocked, diagonal=diagonal)
@@ -1546,6 +1558,52 @@ def get_state_kernel(
                 data.stage_clocks[g.group, 6] = clock_5 - clock_4
                 data.stage_clocks[g.group, 7] = clock_6 - clock_5
 
+    if ends is not None:
+        from .factor.walk import leave_roots  # noqa: PLC0415
+
+        leave = leave_roots(*ends[:3])
+        holds = ends[3]
+
+        def kinetic_end(
+            p: GroupTrees,
+            plan: HeldPlan,
+            data: PublicationData,
+            cache: KineticData,
+            requests: wp.array[int],
+            clock: wp.array[Clock],
+            bank: StateBank,
+            walk: WalkTrees,
+            walk_class: wp.array[int],
+            dof_slot: wp.array[wp.int32],
+            tree_asleep: wp.array[wp.int32],
+        ):
+            block, logical_lane = wp.tid()
+            g = admit(block, logical_lane, p, plan, data, cache, requests, clock, bank)
+            if g.admitted == 0:
+                return
+            # The leave: each root's tree walked down onto v_out, a lane a root; its lanes meet before any reads it.
+            for root in range(g.lane, wp.static(roots), g.stride):
+                leave(root, root_art(g, plan, root), walk, walk_class, data.v_out)
+            _sync()
+            # The hold: an asleep tree's solved velocity is zero (a coordinate's lane is its acceleration's).
+            if wp.static(holds):
+                for local in range(g.lane, dofs, g.stride):
+                    slot = dof_slot[g.ds + local]
+                    if slot >= 0:
+                        if tree_asleep[slot] >= 0:
+                            data.v_out[g.ds + local] = 0.0
+            g.address = _storage(plan, g.group)
+            accelerations(g, data)
+            transport(g, plan, data)
+            integrate(g, plan, data)
+            q = data.joint_q_new
+            qd = data.joint_qd_new
+            relative_poses(g, plan, data, q)
+            poses(g, plan, data)
+            motion(g, plan, data, q, qd)
+            publish(g, plan, data, cache)
+            close(g, p, plan, data, cache, q, qd)
+
     name = f"tree_kinetic_finish{bodies}" if finish else f"tree_kinetic_repair{bodies}"
     if layout.forest:
         name += f"_forest{roots}"
@@ -1562,6 +1620,8 @@ def get_state_kernel(
         name += "_rests"
     if twist_roots:
         name += "_twists"
+    if ends is not None:
+        return python_kernel(kinetic_end, name + "_ends_" + leave.key.split("_")[-1])
     return python_kernel(kinetic_state, name)
 
 

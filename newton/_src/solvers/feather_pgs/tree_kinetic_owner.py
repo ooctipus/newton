@@ -164,6 +164,12 @@ class TreeKineticState:
         # warp-sized trees whose scans keep to their lane groups (a CUDA register scan).
         self.publishes_twists = native.publishes_twists(self.layout, self.schedules, cuda=device.is_cuda)
         self._no_twists = solver._arrays.placeholder(wp.spatial_vector)
+        self._no_slots = solver._arrays.placeholder(wp.int32)
+        # Whether the step leaves (its sweeps walk their change, TreeFactor.plan_ends): only then can the group's end
+        # of substep take the leave into its one launch.
+        self.step_leaves = False
+        # The rest law's state a word a slot, which the end of substep in one launch holds by (finish).
+        self._asleep = None if solver.sleep is None else solver.sleep.tree_asleep.flatten()
         if self.publishes_twists:
             if getattr(solver, "_predicted_twist", None) is None:
                 solver._predicted_twist = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=device)
@@ -293,6 +299,10 @@ class TreeKineticState:
             "predictor": None
             if self.one_predictor_kernel is None
             else {"fit": self.predictor_fit(), "launches": "one" if self.predicts_in_one() else "split"},
+            # The same of the end of substep (ends_in_one): the leave, the hold and the finish.
+            "end": None
+            if self.end_kernel is None
+            else {"fit": self.end_fit(), "launches": "one" if self.ends_in_one() else "split"},
         }
 
     def _rest_slots(self):
@@ -349,7 +359,8 @@ class TreeKineticState:
         )
         # A rest tree (no coordinates) predicts nothing: no force, solve or response launch.
         self.force_kernel = self.walk_solve_kernel = self.predictor_kernel = self.one_predictor_kernel = None
-        self._predictor_fit = None
+        self.end_kernel = None
+        self._predictor_fit = self._end_fit = None
         if not layout.dofs:
             return
         classes = self._walk_classes()
@@ -375,6 +386,28 @@ class TreeKineticState:
         self.predictor_kernel = native.get_predictor_kernel(self.schedules, layout=layout, device_arch=arch, **response)
         # The same three in one launch, which the group takes where it fits the device as they do (predictor_fit).
         self.one_predictor_kernel = native.get_one_predictor_kernel(self.schedules, layout=layout, **response)
+        # The group's end of substep in one launch, which it takes where it predicts in one (ends_in_one): the step's
+        # leave and hold of its trees, then its finish. A prescribed group keeps its own finish, as does a clocked one
+        # and one under the audit, which reads the solved velocities between the leave and the finish.
+        if not (self.clocked or self.prescribed or self.solver.options.diagnostics.audit):
+            factor = self.solver.factor
+            walking = getattr(factor, "walk_class_host", None)
+            roots = tuple(
+                ()
+                if walking is None
+                else tuple(sorted(int(k) for k in np.unique(walking[self._root_arts[:, r]]) if k >= 0))
+                for r in range(len(layout.roots))
+            )
+            ends = (roots, tuple(factor.walk_classes) if walking is not None else (), factor.walk_slip_capacity > 0)
+            self.end_kernel = native.get_state_kernel(
+                True,
+                self.schedules,
+                layout=layout,
+                twist_roots=self._twist_roots,
+                diagonal=self.diagonal_mass,
+                two_half=self.two_half,
+                ends=(*ends, self.solver.sleep is not None),
+            )
         # The trial's words between the predictor's halves and the walk's solve, at their global coordinates.
         if getattr(self, "trial", None) is None:
             dofs = max(int(self.solver.model.joint_dof_count), 1)
@@ -390,6 +423,7 @@ class TreeKineticState:
             self.force_kernel,
             self.predictor_kernel,
             self.one_predictor_kernel,
+            self.end_kernel,
         ):
             yield kernel, self.block_dim
         yield self.walk_solve_kernel, self._walk_solve.block
@@ -432,6 +466,41 @@ class TreeKineticState:
         """Whether the group's predictor runs in one launch (:meth:`predictor_fit`)."""
         fit = self.predictor_fit()
         return fit is not None and fit["split"]["waves"] == 1 and fit["one"]["local"] <= fit["split"]["local"]
+
+    def end_fit(self) -> dict[str, dict[str, int]] | None:
+        """How the group's end of substep fits the device in one launch (``one``) and as the finish and the step's leave
+        (``split``, the larger of the two), as :meth:`predictor_fit` reads them; ``None`` without the one launch."""
+        if self.end_kernel is None:
+            return None
+        if self._end_fit is None:
+            device, factor = self.solver.model.device, self.solver.factor
+            split = [(self.finish_kernel, self.block_dim)]
+            if factor.walk_leave is not None:
+                split.append((factor.walk_leave, factor.leave_shape.block))
+            self._end_fit = {
+                "one": {
+                    "waves": execution.waves(self.end_kernel, self.launch_count, self.block_dim, device),
+                    "local": memory.local_bytes(self.end_kernel, self.block_dim, device),
+                },
+                "split": {
+                    "waves": execution.waves(self.finish_kernel, self.launch_count, self.block_dim, device),
+                    "local": max(memory.local_bytes(kernel, block, device) for kernel, block in split),
+                },
+            }
+        return self._end_fit
+
+    def ends_in_one(self) -> bool:
+        """Whether the group's end of substep runs in one launch: where the step leaves (``step_leaves``), by the
+        predictor's rule (:meth:`predicts_in_one`), where the one launch holds the finish's waves and no more local
+        memory than the finish or the leave (:meth:`end_fit`)."""
+        fit = self.end_fit()
+        return (
+            self.step_leaves
+            and fit is not None
+            and self.predicts_in_one()
+            and fit["one"]["waves"] == fit["split"]["waves"]
+            and fit["one"]["local"] <= fit["split"]["local"]
+        )
 
     def _walk_classes(self):
         """Each root's walking class (:class:`.tree_scan.WalkClass`, its path table in the walk the predictor solves
@@ -650,21 +719,40 @@ class TreeKineticState:
         )
 
     def finish(self, state_in, state_aug, state_out, dt):
-        """Integrate once, publish complete public state and construct next bias."""
+        """Integrate once, publish complete public state and construct next bias; where the group ends its substep in
+        one launch (:meth:`ends_in_one`), its trees' leave and hold first, which the step's leave and hold pass."""
+        solver = self.solver
         data = self._publication(state_in, state_aug, state_out, dt)
+        inputs = [
+            self.sparse.plan,
+            self.plan,
+            data,
+            self.data,
+            solver.factor.mass_update_requested,
+            solver.factor.clock,
+            # The input bank, which a prescribed group's finish compares its output bank with.
+            self._bank(state_in) if self.prescribed else self._no_bank,
+        ]
+        kernel = self.finish_kernel
+        if self.ends_in_one():
+            kernel = self.end_kernel
+            rest, walk_class = solver.sleep, solver.factor.walk_class
+            inputs += [
+                solver.factor.walk_view(),
+                self._no_slots if walk_class is None else walk_class,
+                self._no_slots if rest is None else rest.dof_slot,
+                self._no_slots if rest is None else self._asleep,
+            ]
         wp.launch_tiled(
-            self.finish_kernel,
-            dim=[self.launch_count],
-            inputs=[
-                self.sparse.plan,
-                self.plan,
-                data,
-                self.data,
-                self.solver.factor.mass_update_requested,
-                self.solver.factor.clock,
-                # The input bank, which a prescribed group's finish compares its output bank with.
-                self._bank(state_in) if self.prescribed else self._no_bank,
-            ],
-            block_dim=self.block_dim,
-            device=self.solver.model.device,
+            kernel, dim=[self.launch_count], inputs=inputs, block_dim=self.block_dim, device=solver.model.device
         )
+
+    def ends(self) -> tuple[np.ndarray, np.ndarray]:
+        """The articulations and the coordinates whose leave and hold the group's end of substep runs (:meth:`finish`),
+        none where it ends in the step's: the step's one leave and hold pass them."""
+        if not self.ends_in_one():
+            return np.zeros(0, np.int32), np.zeros(0, np.int32)
+        # Each group's coordinates, from its articulation's first on (the finish's: accelerations).
+        first = self.solver.forest.articulation_dof_start.numpy()[self.sparse.plan.group_to_art.numpy()]
+        dofs = (first[:, None] + np.arange(self.layout.dofs)).ravel()
+        return self._root_arts.ravel().astype(np.int32), dofs.astype(np.int32)
