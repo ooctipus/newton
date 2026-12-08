@@ -54,7 +54,10 @@ each contact's centre, and each carrier's anchor, placed where the settle
 places it (a region of one contact at its contact's centre, of several at the
 last solve's centre of pressure), with its tangential and twist displacement
 carried through the bodies' pose increments by the take's own transport; and,
-at the finish, its release.
+at the finish, its release. A substep before its step's last moves the frame right
+after its finish, to the poses the next substep starts from, and stores none of a
+held frame's history (:meth:`_FrictionPatchState.finish`): the next substep builds
+nothing, as a step that holds its contacts rebuilds no structure.
 """
 
 import itertools
@@ -2126,8 +2129,9 @@ class _FrictionPatchState:
         # from its back below the live count (their two counts): a build that makes them fills the list _prepare
         # emptied, and a held frame's builds carry them.
         self.regions = wp.zeros(2, dtype=int, device=device)
-        # Whether a store followed the last build: the stored frame then holds that build, and a build of the same
-        # contact frame is held. _finish_frame sets it and a build clears it.
+        # Whether a finish followed the last build: the stored frame then holds that build (or the finish moves the
+        # frame on: finish's ``moves``), and a build of the same contact frame is held. _finish_frame sets it and a
+        # build clears it.
         self.fresh = wp.zeros(1, dtype=int, device=device)
         self.extent = wp.zeros(_PLACE_EXTENT + 1, dtype=int, device=device)
 
@@ -2341,8 +2345,13 @@ class _FrictionPatchState:
     ):
         """Build the current patch frame from ``contacts``, in the collision pipeline's order (see
         :class:`_FrictionPatchState`); ``tracking`` is each shape's tracking word (``None`` where no shape tracks).
-        ``held``: the frame is the last build's, which a store followed (a later substep of one collision pass), so
-        the launches over a new frame's work, which would find none, are not issued."""
+        ``held``: a later substep of one collision pass, whose frame the last substep's finish moved to this
+        substep's poses (:meth:`finish`): it builds nothing, and opens only the substep's own updater, so the
+        substep's bound launches follow it rather than the collision substep's (it follows the moved frame's words:
+        the move runs on the build's stream)."""
+        if held:
+            self.pool.begin_updates()
+            return
         bodies = 0 if state.body_q is None else state.body_q.shape[0]
         if pair_key_stride(bodies, model.shape_body.shape[0]) != self.key_stride:
             raise ValueError(
@@ -2352,53 +2361,48 @@ class _FrictionPatchState:
         self._grids(self.pool.launch_rows())
         source = getattr(contacts, "_rigid_contact_pool", None)
         self._rows_used = source.rows_used if source is self.pool else None
-        prepare_inputs = self._prepare_inputs(
-            model,
-            state,
-            contacts,
-            body_to_articulation=body_to_articulation,
-            is_free_rigid=is_free_rigid,
-            contact_gap_gate=contact_gap_gate,
-            same_articulation_gap_gate=same_articulation_gap_gate,
-            articulation_pair_gap_gate=articulation_pair_gap_gate,
-            friction_gap=friction_gap,
-            tracking=tracking,
-        )
-        generation, stream = self.frame_of(contacts)
-        self._launch_prepare([*prepare_inputs, generation, stream, self.built_frame])
-        self._launch_build(model, state, generation, stream, held)
+        gates = {
+            "body_to_articulation": body_to_articulation,
+            "is_free_rigid": is_free_rigid,
+            "contact_gap_gate": contact_gap_gate,
+            "same_articulation_gap_gate": same_articulation_gap_gate,
+            "articulation_pair_gap_gate": articulation_pair_gap_gate,
+            "friction_gap": friction_gap,
+            "tracking": tracking,
+        }
+        # What the finish of a substep before the step's last moves the frame with (:meth:`finish`).
+        self._built_from = (model, contacts, gates)
+        self._launch_prepare(self._prepare_inputs(model, state, contacts, **gates), contacts, self.previous_q)
+        self.pool.begin_updates()
+        self._launch_build(model, state, *self.frame_of(contacts))
 
-    def _launch_prepare(self, inputs):
-        """Prepare the slots, a pass over every slot an earlier frame used, then follow its published extent.
+    def _launch_prepare(self, inputs, contacts, previous_q):
+        """Prepare the slots, a pass over every slot an earlier frame used: a build's, from the stored poses
+        (``previous_q``), or a moved frame's (:meth:`finish`), from the poses its substep started from.
 
         The pass visits the live slots and those of the stored and the last built
         frame, all among the rows the contact stream ever used (``rows_used``,
         when the slots share the stream's pool). It publishes the live count and
         the build's work (:func:`_publish_extent`); in a capture whose launches
-        bind, the launches after it follow them through a new updater.
+        bind, the launches after a build's follow them through a new updater.
         """
         used = self._rows_used if self._rows_used is not None else self.pool.ready_rows
         self.pool.launch(
             _prepare,
             self.warp_threads,
-            inputs=[*inputs, self.fresh, self.view, self.previous_q],
+            inputs=[*inputs, *self.frame_of(contacts), self.built_frame, self.fresh, self.view, previous_q],
             outputs=[self.extent, self.regions],
             extent=used,
             clamp=True,
         )
-        self.pool.begin_updates()
 
-    def _launch_build(self, model, state, generation, stream, held):
+    def _launch_build(self, model, state, generation, stream):
         """Build the regions of the prepared, sorted slots and record their frame: ``generation``'s, of ``stream``.
         A new frame's are made (:func:`_build`) and listed in the frame's order (:func:`_count_regions`,
-        :func:`_list_regions`), then every frame's placed (:func:`_place`). A ``held`` frame's build has only the
-        placement's first step (its other launches follow a new frame's work, which it has none of)."""
-        if not held:
-            self._launch_new_frame(model, generation, stream)
+        :func:`_list_regions`), then every frame's placed (:func:`_place`); each launch follows its work's extent."""
+        self._launch_new_frame(model, generation, stream)
         # The placement's steps: the first over every frame's regions, the others over a new frame's only.
         for step, work in ((0, _PLACE_EXTENT), (1, _BUILD_EXTENT), (2, _BUILD_EXTENT)):
-            if held and work == _BUILD_EXTENT:
-                continue
             self.pool.launch(
                 _place,
                 self.build_threads,
@@ -2517,10 +2521,17 @@ class _FrictionPatchState:
             clamp=True,
         )
 
-    def finish(self, state_in, state_out, com, world, slot, path, slots_needed, routes, dt, surface_velocity=None):
+    def finish(
+        self, state_in, state_out, com, world, slot, path, slots_needed, routes, dt, surface_velocity=None, moves=False
+    ):
         """Place the next anchors at the solved centres of pressure and release sliding anchors on the enabled routes,
         then store the frame. ``surface_velocity`` is the contacts' (``rigid_contact_surface_velocity``), ``None``
-        where no surface moves: an anchor's stuck pair is its surfaces', which slide past their bodies there."""
+        where no surface moves: an anchor's stuck pair is its surfaces', which slide past their bodies there.
+
+        ``moves``: the next substep holds the built frame (a substep before its step's last): the finish stores only
+        a new frame's slots (no build reads a held frame's store before the step's last substep stores it), then the
+        frame moves to the next substep's poses, ``state_out``'s, from ``state_in``'s (which the store would have
+        kept), as that substep's build would have moved it (:func:`_prepare`'s held branch)."""
         self._finish(
             state_in.body_q,
             state_out.body_q,
@@ -2533,9 +2544,15 @@ class _FrictionPatchState:
             routes,
             dt,
             surface_velocity,
+            moves,
         )
+        if moves:
+            model, contacts, gates = self._built_from
+            self._launch_prepare(self._prepare_inputs(model, state_out, contacts, **gates), contacts, state_in.body_q)
 
-    def _finish(self, q, q_out, qd_out, com, world, slot, path, slots_needed, routes, dt, surface_velocity=None):
+    def _finish(
+        self, q, q_out, qd_out, com, world, slot, path, slots_needed, routes, dt, surface_velocity=None, moves=False
+    ):
         self._grids(self.pool.launch_rows())
         # A thread a slot this frame visits.
         self.pool.launch(
@@ -2561,6 +2578,7 @@ class _FrictionPatchState:
                 self.previous,
                 self.previous_world,
                 self.previous_q,
+                int(moves),
             ],
             outputs=[self.stored, self.fresh],
             extent=self.extent[0:1],
@@ -2904,11 +2922,12 @@ def _finish_frame(
     prev: _PatchFrame,
     previous_world: wp.array[int],
     previous_q: wp.array[wp.transform],
+    moves: int,
     stored: wp.array[int],
     fresh: wp.array[int],
 ):
     """Finish each live anchor on its route, then store every slot this frame visits (:func:`_store_contact`), a thread
-    a slot. Only a region's carrier holds an anchor (``frame.valid``: its build sets it on the carrier alone), and
+    a slot: where the frame then ``moves`` to the next substep (:meth:`_FrictionPatchState.finish`), a new frame's only. Only a region's carrier holds an anchor (``frame.valid``: its build sets it on the carrier alone), and
     finishing writes only the carrier's own validity, centre of pressure, twist and displacement: a slot that holds an
     anchor is finished by its own thread before it is stored, and no other slot's record is written here before its
     store. Thread 0 publishes the stored count and that the stored frame now holds the last build, which this launch
@@ -2960,7 +2979,8 @@ def _finish_frame(
                 )
             if frame.valid[c] != 0 and surface_velocity.shape[0] > 0:
                 _surface_travel(c, frame, q, slip, dt)
-        _store_contact(c, carried, q, body_world, frame, prev, previous_world, previous_q)
+        if moves == 0 or carried == 0:
+            _store_contact(c, carried, q, body_world, frame, prev, previous_world, previous_q)
 
 
 @wp.kernel(enable_backward=False)

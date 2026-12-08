@@ -1607,8 +1607,10 @@ class Sweep:
             and contacts._rigid_contact_rows > 0
         )
 
-    def finish_patches(self, state_in, state_out, contacts, dt):
-        """Publish persistent patch history from the integrated public state."""
+    def finish_patches(self, state_in, state_out, contacts, dt, moves=False):
+        """Publish persistent patch history from the integrated public state; ``moves`` on a substep before its step's
+        last, whose built frame the next substep holds: the finish moves it there
+        (:meth:`.friction_patches._FrictionPatchState.finish`)."""
         if contacts is None:
             # A memset of today's rows: a capture of it is recaptured after growth.
             self.placement.contact_pool.note_unbound()
@@ -1627,6 +1629,7 @@ class Sweep:
             routes,
             dt,
             contacts.rigid_contact_surface_velocity,
+            moves and self.patch_frame_built(contacts),
         )
 
     def patch_routes(self, route: int | None = None):

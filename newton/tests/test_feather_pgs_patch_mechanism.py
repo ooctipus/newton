@@ -2474,9 +2474,8 @@ class TestPatchFrameModes(unittest.TestCase):
         indices[:live] = np.arange(live)[::-1] + 1000
         patches.current.keys.assign(keys)
         patches.current.indices.assign(indices)
-        generation = scene.contacts.contact_generation
         inputs = patches._prepare_inputs(scene.model, scene.state, scene.contacts)
-        patches._launch_prepare([*inputs, generation, patches.stream_token(generation), patches.built_frame])
+        patches._launch_prepare(inputs, scene.contacts, patches.previous_q)
         np.testing.assert_array_equal(patches.current.keys.numpy(), keys)
         np.testing.assert_array_equal(patches.current.indices.numpy(), indices)
         np.testing.assert_array_equal(patches.extent.numpy()[:2], [live, live])

@@ -562,8 +562,9 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     patch_build = Beside(device)
     # A substep's carry (the regions' finish, then the warm start's carry) reads the solve's impulses and acts words and
     # both states, and the next substep's trees none of what it writes: on a substep before the step's last it runs
-    # beside them, on the patch build's stream (the next build reads the history it writes), joined before the next
-    # row pass, which clears what it reads. The step's last substep carries on its stream: a step leaves nothing beside.
+    # beside them, on the patch build's stream, and moves the regions to the next substep's poses, which that
+    # substep's build, held, then follows; joined before the next row pass, which clears what it reads. The step's
+    # last substep carries on its stream: a step leaves nothing beside.
     carries = Beside(device, stream=patch_build.stream)
     several = options.substeps > 1
     # The impulses' start under the warm start (the clear, the gather, the seed walk) reads the row pass's counts, slots
@@ -705,7 +706,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
             s7p,
             "carry_patches_beside",
             several,
-            (STEP, "beside", carries, sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT),
+            (STEP, "beside", carries, sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT, True),
         ),
         (s7w, "carry_beside", warm and several, (STEP, "beside", carries, sweep, "carry", CONTACTS)),
         (dynamics, "watermarks", "row_watermark" in diagnostics, (placement, "record_watermarks", CONTACTS)),

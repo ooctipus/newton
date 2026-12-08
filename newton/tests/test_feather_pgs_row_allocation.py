@@ -508,7 +508,7 @@ class TestFeatherPGSCapturedPass(unittest.TestCase):
         self.assertGreater(int(graph.contacts.rigid_contact_count.numpy()[0]), 0, "the tripods must touch")
 
 
-def _box_pile(device):
+def _box_pile(device, **options):
     """A pile of free boxes, three layers of nine, dropped onto the floor."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -518,13 +518,13 @@ def _box_pile(device):
         )
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
     model = builder.finalize(device=device)
-    return model, SolverFeatherPGS(model, dense_max_constraints=1024, mf_max_constraints=1024)
+    return model, SolverFeatherPGS(model, dense_max_constraints=1024, mf_max_constraints=1024, **options)
 
 
-def _tripods(device, free_count: int):
+def _tripods(device, free_count: int, **options):
     """The tripod worlds (:func:`_build_model`), beside ``free_count`` free spheres a world, on the route's options."""
     model = _build_model(free_count=free_count, robot_count=2, device=device)
-    return model, SolverFeatherPGS(model, pins=SolverFeatherPGS.Pins(storage="dense"), **_ROUTE_OPTIONS)
+    return model, SolverFeatherPGS(model, pins=SolverFeatherPGS.Pins(storage="dense"), **_ROUTE_OPTIONS, **options)
 
 
 def _held_step_kinds(build, steps: int, substeps: int, dt: float) -> list[dict]:
@@ -588,6 +588,67 @@ class TestFeatherPGSHeldKinds(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
     def test_a_held_step_keeps_its_rows_kinds_cuda(self):
+        self._scenes(wp.get_device("cuda:0"))
+
+
+def _moved_frames(build, steps: int, passes: int, dt: float, moved: bool) -> list:
+    """A scene (``build``, four substeps a step) stepped ``steps`` times, a collision pass every ``passes`` steps (a
+    step between passes keeps its contacts: its first substep's build moves the kept frame from the stored poses). With
+    ``moved`` as the solver runs (a substep before its step's last moves the frame after its finish, and the next
+    substep builds nothing), else every substep's finish stores and every substep builds, the held frame moved there.
+    Returns each step's poses and velocities, then the last step's patch frame, records and stored anchors."""
+    model, solver = build()
+    state = solver.laws.friction_patches
+    if not moved:
+        # The patch state outlives a plan grown anew (the sweep and its stages do not).
+        finish, patches = state.finish, state.build
+        state.finish = lambda *arguments, moves=False: finish(*arguments[:10])
+        state.build = lambda model, state, contacts, held=False, **gates: patches(model, state, contacts, **gates)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out, control = model.state(), model.state(), model.control()
+    if model.joint_count:
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+    out = []
+    for step in range(steps):
+        if step % passes == 0:
+            pipeline.collide(state_in, contacts)
+        state_in.clear_forces()
+        solver.step(state_in, state_out, control, contacts, dt)
+        state_in, state_out = state_out, state_in
+        out += [state_in.body_q.numpy().copy(), state_in.body_qd.numpy().copy()]
+    stored = state.previous.valid.numpy() != 0
+    out += [
+        getattr(state.current, name).numpy().copy()
+        for name in ("center", "displacement", "anchor_a", "anchor_b", "valid", "pressured", "pressure")
+    ]
+    out += [state.view.record.numpy().copy(), state.previous.stored.numpy()[stored].copy(), stored]
+    return out
+
+
+class TestFeatherPGSMovedFrame(unittest.TestCase):
+    """A substep before its step's last moves the held patch frame right after its finish, and the next substep builds
+    nothing (:meth:`.friction_patches._FrictionPatchState.finish`): every step's bodies, the last frame, its records and
+    its stored anchors equal those of every substep storing and building, the held frame moved by the build."""
+
+    def _check(self, device, build, steps: int, dt: float):
+        moved, built = (_moved_frames(build, steps, 2, dt, moved) for moved in (True, False))
+        self.assertTrue(moved[-1].any(), "a stored anchor")
+        for k, (a, b) in enumerate(zip(moved, built, strict=True)):
+            np.testing.assert_array_equal(a, b, err_msg=f"item {k}")
+
+    def _scenes(self, device):
+        from newton.tests.test_feather_pgs_scene_features import _DT, _figure_pile  # noqa: PLC0415
+
+        self._check(device, lambda: _tripods(device, 2, substeps=4), 12, 1.0 / 60.0)
+        self._check(device, lambda: _figure_pile(device, grid=(2, 2, 2), substeps=4), 24, 4 * _DT)
+        self._check(device, lambda: _box_pile(device, substeps=4), 16, 1.0 / 60.0)
+
+    def test_a_moved_frame_equals_a_held_build_cpu(self):
+        self._scenes(wp.get_device("cpu"))
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA")
+    def test_a_moved_frame_equals_a_held_build_cuda(self):
         self._scenes(wp.get_device("cuda:0"))
 
 
