@@ -321,7 +321,7 @@ def launch_blocks(families):
     """Return ``{label: threads per block}`` for the inventory kernels whose launch block is known.
 
     Every held-tree kernel launches ``TreeLayout.block``, as do the
-    walk family's predictor halves (:func:`.kernel_identity.walk_calls`); its walk solve and its refresh launch at
+    walk family's predictor halves and one-launch predictors (:func:`.kernel_identity.walk_calls`); its walk solve and its refresh launch at
     their declared work's block (``walk_solve_work``, ``walk_work``). In the
     pins family, the one-coordinate class's repairs launch at
     :func:`coordinate_tree_blocks`'s block.
@@ -338,7 +338,7 @@ def launch_blocks(families):
         # factor's (its lane groups fit in it).
         for name, _, args, kwargs in identity.walk_calls():
             key = identity.label(name, args, kwargs)
-            if name.endswith((".get_force_kernel", ".get_predictor_kernel")):
+            if name.endswith((".get_force_kernel", ".get_predictor_kernel", ".get_one_predictor_kernel")):
                 blocks[key] = identity._value(kwargs["layout"]).block
             elif name.endswith(".get_walk_solve_kernel"):
                 blocks[key] = tree_kinetic_owner.walk_solve_work(1).block

@@ -2145,16 +2145,10 @@ def _half_kernel(prefix, schedules, layout, response, classes, flag, body, prelu
     ).kernel()
 
 
-@functools.cache
-def get_force_kernel(
-    schedules: HeldSchedules, *, layout: TreeLayout = REFERENCE_LAYOUT, response="sparse", classes, device_arch
-):
-    """The predictor's force half (Z4.2, :data:`_FORCE_HALF`): the force on every coordinate into ``trial.force``; it
-    clears each root's slip count for the response half's border. The columns' half is the walked classes'
-    (:func:`.tree_scan.classes_half`), a diagonal root's its joint's (:data:`_DIAGONAL_PROJECT`). A group none of whose
-    roots responds (prescribed roots alone, :func:`forces`) launches none. Both halves are built for the architecture
-    ``device_arch`` (their launch bound)."""
-
+def _force_fragments(layout: TreeLayout, classes: tuple) -> dict:
+    """The force half's fragments (:data:`_FORCE_HALF`): the columns' half is the walked classes'
+    (:func:`.tree_scan.classes_half`), a diagonal root's its joint's (:data:`_DIAGONAL_PROJECT`); it clears each root's
+    slip count for the response half's border."""
     walked = tuple(cls for cls in classes if cls is not None)
     diagonal = _diagonal_roots(layout)
     external = dict.fromkeys(("FRAME", "CARRY", "PROJECT"), "")
@@ -2180,6 +2174,27 @@ def get_force_kernel(
                 else f"if({_on_diagonal(layout, 'i')}){{{project[0]}}}else{{{project[1]}}}"
             ),
         }
+    return {
+        "CLEAR_SLIPS": "".join(
+            f"walk.release.count.data[{_root_articulation(layout, r)}]=0;" for r, _, _ in _walk_roots(layout)
+        ),
+        "KINEMATIC_FLAG": str(int(BodyFlags.KINEMATIC)),
+        **external,
+        # Passive springs act on no root coordinate.
+        "SPRING_GUARD": f"i>={layout.root_dofs if layout.free_root else 0}"
+        if not layout.forest
+        else "plan.dof_passive.data[i]!=0",
+        "PASSIVE": _FORCE.passive("plan.q_index.data[group*$DOFS+i]", "dof"),
+    }
+
+
+@functools.cache
+def get_force_kernel(
+    schedules: HeldSchedules, *, layout: TreeLayout = REFERENCE_LAYOUT, response="sparse", classes, device_arch
+):
+    """The predictor's force half (Z4.2, :data:`_FORCE_HALF`, :func:`_force_fragments`) in its own launch: the force on
+    every coordinate into ``trial.force``. A group none of whose roots responds (prescribed roots alone,
+    :func:`forces`) launches none. Both halves are built for the architecture ``device_arch`` (their launch bound)."""
     return _half_kernel(
         "tree_kinetic_force",
         schedules,
@@ -2190,16 +2205,7 @@ def get_force_kernel(
         _FORCE_HALF,
         (walk_loads_prelude("LDG"),),
         device_arch=device_arch,
-        CLEAR_SLIPS="".join(
-            f"walk.release.count.data[{_root_articulation(layout, r)}]=0;" for r, _, _ in _walk_roots(layout)
-        ),
-        KINEMATIC_FLAG=str(int(BodyFlags.KINEMATIC)),
-        **external,
-        # Passive springs act on no root coordinate.
-        SPRING_GUARD=f"i>={layout.root_dofs if layout.free_root else 0}"
-        if not layout.forest
-        else "plan.dof_passive.data[i]!=0",
-        PASSIVE=_FORCE.passive("plan.q_index.data[group*$DOFS+i]", "dof"),
+        **_force_fragments(layout, classes),
     )
 
 
@@ -2211,24 +2217,22 @@ _WALK_SOLVE = r"""    const int group = tid / $ROOT_COUNT, r = tid - group * $RO
 $ROOTS
     }
 """
+"""The walk's solve in its own launch (:func:`get_walk_solve_kernel`): a thread a tree root."""
 
 
 def walk_solves(layout: TreeLayout) -> bool:
-    """Whether a group's predictor launches the walk's solve (:func:`get_walk_solve_kernel`): a root it walks, not only
-    diagonal and prescribed roots."""
+    """Whether a group's predictor solves on the walk (:func:`_walk_cases`): a root it walks, not only diagonal and
+    prescribed roots."""
     return any(family > 0 for _, _, family in _walk_roots(layout))
 
 
-@functools.cache
-def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
-    """The walk's solve of the trial (Z4.2, WALK_MAPPING E5): a thread a tree root, the class's walk compiled into
+def _walk_cases(layout: TreeLayout, classes: tuple) -> str:
+    """The walk's solve of the trial (Z4.2, WALK_MAPPING E5), a case a tree root: the class's walk compiled into
     straight-line code (:meth:`.tree_scan.WalkClass.walk` up to :data:`.tree_scan.WALK_UNROLL` coordinates), the
     walk up of ``trial.force`` into registers and the walk down into ``trial.response``, ``P^T L^-T L^-1 P f`` on the
     all-``K`` walk (:func:`.tree_scan.walk_texts`). A diagonal root holds no walk (the response half's division,
     :data:`_DIAGONAL_TRIAL`), nor a prescribed root (the response half's zero, :func:`_trial_response`), so a group of
-    such roots alone launches none (:func:`walk_solves`)."""
-    from .tree_scan import WALK_UNROLL  # noqa: PLC0415
-
+    such roots alone has none (:func:`walk_solves`)."""
     sizes = {"coordinate": WALK_COORDINATE, "link": WALK_LINK}
     # The walk up of the force x into u, then the walk down of u into the trial's response (no prior).
     up = ts.walk_texts(ts.WHITEN, source="$X.u", sink="u[$c] = z;", value="x[$c]", prior="0.0f", **sizes)
@@ -2242,14 +2246,13 @@ def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
         **sizes,
     )
     hand = "WALK_HAND($X, u[$c], 0.0f)"
-    walked = {r: k for r, _, k in _walked(layout, classes)}
+    walked = {r for r, _, _ in _walked(layout, classes)}
     cases = []
     for r, _, _ in _walk_roots(layout):
-        if r not in walked:
-            # A diagonal or prescribed root holds no walk: the response half divides its force by its mass, or reads
-            # a prescribed root's zero.
-            body = ""
-        else:
+        # A diagonal or prescribed root holds no walk: the response half divides its force by its mass, or reads a
+        # prescribed root's zero.
+        body = ""
+        if r in walked:
             cls = classes[r]
             body = (
                 f"const int a = {_root_articulation(layout, r)};\n"
@@ -2265,18 +2268,61 @@ def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
                 + "\n"
             )
         cases.append(f"    case {r}: {{\n{body}\n        break;\n    }}")
+    return "\n".join(cases)
+
+
+@functools.cache
+def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
+    """The walk's solve (:func:`_walk_cases`) in its own launch, a thread a tree root (:data:`_WALK_SOLVE`)."""
     walked_classes = tuple(cls for cls in classes if cls is not None)
     return KernelTemplate(
         _predictor_name("tree_kinetic_walk", layout, None, "sparse", classes),
         (("groups", int), ("p", GroupTrees), ("plan", HeldPlan), ("walk", WalkTrees), ("trial", TrialWords)),
         substitute(
-            _WALK_SOLVE, ROOT_COUNT=len(_walk_roots(layout)), ROOTS="\n".join(cases), REST_EXIT=rest_exit(layout)
+            _WALK_SOLVE,
+            ROOT_COUNT=len(_walk_roots(layout)),
+            ROOTS=_walk_cases(layout, classes),
+            REST_EXIT=rest_exit(layout),
         ),
         items("tid", flat=True),
-        preludes=(walk_down_prelude(walked_classes, WALK_UNROLL),) if walked_classes else (),
+        preludes=(walk_down_prelude(walked_classes, ts.WALK_UNROLL),) if walked_classes else (),
         dual=True,
         native_name="tree_kinetic_walk_native",
     ).kernel()
+
+
+def _response_fragments(layout: TreeLayout, clocked: bool, twists: bool, classes: tuple, slips: int, side: bool):
+    """The response half's fragments (:data:`_RESPONSE_HALF`): the trial's response read back into the block, ``qdd``
+    and ``v_hat``, the drives' saturation decision, and a world whose drives moved takes its decided step by the border
+    on the walk (:func:`border_solve`), from the trial's force plus the decision's change of it. ``clocked`` adds the
+    predictor stage counters (see :func:`get_helpers`); ``twists`` holds the twist publication
+    (:func:`publishes_twists`), which only CUDA builds; ``slips`` is the classes' slip capacity, the border's build
+    lanes (:func:`held_lambdas`); ``side`` the factor's :attr:`.tree_factor.TreeFactor.walk_side`."""
+    if len(classes) != len(_walk_roots(layout)):
+        raise ValueError("The predictor needs a walking class (or None) for each root")
+    clocks = _native_clocks(clocked, "f", stages=5, column=8)
+    velocity = _FORCE.velocity("dof", "f.qdd.data[dof]")
+
+    def stage(action, start="", decide=""):
+        return substitute(
+            _RESPONSE_STAGE, layout.sizes(), START=start, TRANSPOSE_ACTION=action, VELOCITY=velocity, DECIDE=decide
+        )
+
+    # The decided step's response: the border's words, on the roots it changed.
+    changed = f"if(!(moved&(2<<{_root(layout).replace('[i]', '[col]')})))continue;"
+    return {
+        "TRIAL": held_lambdas(layout, slips, ts.record_half(side))
+        + stage("float value=s[$WHITE+col];", clocks["CLOCK2"] + clocks["CLOCK3"], QUIET_DRIVE),
+        # A group without a force half (forces) reads no force: nothing of it reads the words.
+        "FORCE": "trial.force.data[ds+i]" if forces(layout) else "0.0f",
+        "RESPONSE": _trial_response(layout),
+        "SATURATE": substitute(SATURATE_DRIVES, layout.sizes(), ROOT=_root(layout)),
+        "BORDER": border_solve(layout, classes),
+        "SECOND_RESPONSE": stage(changed + "float value=s[$WHITE+col];"),
+        "TRANSPORT_BLOCK": _transport_block(layout),
+        "TWIST_BLOCK": _twist_block() if twists else "",
+        **{name: text for name, text in clocks.items() if name not in ("CLOCK2", "CLOCK3")},
+    }
 
 
 @functools.cache
@@ -2292,30 +2338,13 @@ def get_predictor_kernel(
     side: bool = True,
     device_arch,
 ):
-    """The predictor's response half (Z4.2, :data:`_RESPONSE_HALF`), after the force half (:func:`get_force_kernel`) and
-    the walk's solve (:func:`get_walk_solve_kernel`): the trial's response read back into the block, ``qdd`` and
-    ``v_hat``, the drives' saturation decision, and a world whose drives moved takes its decided step by the border on
-    the walk (:func:`border_solve`), from the trial's force plus the decision's change of it.
+    """The predictor's response half (Z4.2, :data:`_RESPONSE_HALF`, :func:`_response_fragments`) in its own launch,
+    after the force half (:func:`get_force_kernel`) and the walk's solve (:func:`get_walk_solve_kernel`).
 
-    ``schedules`` are the scans' schedules; ``clocked`` adds the predictor stage counters (see :func:`get_helpers`);
-    ``twists`` holds the twist publication (:func:`publishes_twists`), which only CUDA builds; ``classes`` holds each
-    root's walking class (:class:`.tree_scan.WalkClass`, ``None`` for a prescribed root); ``slips`` the classes'
-    slip capacity, the border's build lanes (:func:`held_lambdas`); ``side`` the factor's
-    :attr:`.tree_factor.TreeFactor.walk_side`. ``response`` names the group's kind in the kernel's name only.
+    ``schedules`` are the scans' schedules; ``classes`` holds each root's walking class
+    (:class:`.tree_scan.WalkClass`, ``None`` for a prescribed root). ``response`` names the group's kind in the
+    kernel's name only.
     """
-
-    if len(classes) != len(_walk_roots(layout)):
-        raise ValueError("The predictor needs a walking class (or None) for each root")
-    clocks = _native_clocks(clocked, "f", stages=5, column=8)
-    velocity = _FORCE.velocity("dof", "f.qdd.data[dof]")
-
-    def stage(action, start="", decide=""):
-        return substitute(
-            _RESPONSE_STAGE, layout.sizes(), START=start, TRANSPOSE_ACTION=action, VELOCITY=velocity, DECIDE=decide
-        )
-
-    # The decided step's response: the border's words, on the roots it changed.
-    changed = f"if(!(moved&(2<<{_root(layout).replace('[i]', '[col]')})))continue;"
     return _half_kernel(
         "tree_kinetic_predict",
         schedules,
@@ -2326,15 +2355,88 @@ def get_predictor_kernel(
         _RESPONSE_HALF,
         (walk_loads_prelude("LDG", "LD"), HELD),
         device_arch=device_arch,
-        TRIAL=held_lambdas(layout, slips, ts.record_half(side))
-        + stage("float value=s[$WHITE+col];", clocks["CLOCK2"] + clocks["CLOCK3"], QUIET_DRIVE),
-        # A group without a force half (forces) reads no force: nothing of it reads the words.
-        FORCE="trial.force.data[ds+i]" if forces(layout) else "0.0f",
-        RESPONSE=_trial_response(layout),
-        SATURATE=substitute(SATURATE_DRIVES, layout.sizes(), ROOT=_root(layout)),
-        BORDER=border_solve(layout, classes),
-        SECOND_RESPONSE=stage(changed + "float value=s[$WHITE+col];"),
-        TRANSPORT_BLOCK=_transport_block(layout),
-        TWIST_BLOCK=_twist_block() if twists else "",
-        **{name: text for name, text in clocks.items() if name not in ("CLOCK2", "CLOCK3")},
+        **_response_fragments(layout, clocked, twists, classes, slips, side),
     )
+
+
+_ONE_PREDICTOR = r"""    int& nonzero=flag;
+    int& moved=flag;
+$FORCE_HALF$WALK_SOLVE$RESPONSE_HALF"""
+"""The predictor in one launch (:func:`get_one_predictor_kernel`), after the halves' head (:data:`_HALF`, its one flag
+word ``flag``): the force half (its flag ``nonzero``), the walk's solve a lane a tree root and the response half (its
+flag ``moved``, set after the force half's last read), each tree's lanes meeting between them."""
+
+_ONE_WALK = r"""    for(int r=lane;r<$ROOT_COUNT;r+=stride) {
+        switch (r) {
+$ROOTS
+        }
+    }
+    SYNC();
+"""
+
+
+@functools.cache
+def get_one_predictor_kernel(
+    schedules: HeldSchedules,
+    *,
+    layout: TreeLayout = REFERENCE_LAYOUT,
+    response="sparse",
+    clocked: bool = False,
+    twists: bool,
+    classes: tuple,
+    slips: int,
+    side: bool = True,
+):
+    """The predictor in one launch a held group (Z4.2, :data:`_ONE_PREDICTOR`), a packed group of trees a block: the
+    force half (:func:`_force_fragments`), the walk's solve (:func:`_walk_cases`, a lane a tree root), then the response
+    half (:func:`_response_fragments`), the same fragments the three launches hold, in their order. The arguments are
+    :func:`get_predictor_kernel`'s.
+
+    The launch has no register bound, as the walk's solve has none: under the halves' line
+    (:data:`PREDICTOR_REGISTERS`) the walk's straight-line chain spills (EXEC61: stack 8-224 B to 250-1,600 B on sm_120
+    and sm_103). A group takes it where it fits the device as the three do
+    (:meth:`.tree_kinetic_owner.TreeKineticState.predictor_fit`).
+    """
+    walked = tuple(cls for cls in classes if cls is not None)
+    source = layout.native(
+        _HALF + _ONE_PREDICTOR,
+        REST_EXIT=rest_exit(layout),
+        preludes=(
+            *SPATIAL.preludes(),
+            STATUS_CLOCK,
+            SHARED_STORAGE,
+            # The walk's solve declares the walk down and its words (LD, TOUCH); the halves read by LDG and LD.
+            *((walk_loads_prelude("LDG"), walk_down_prelude(walked, ts.WALK_UNROLL)) if walked else ()),
+            *(() if walked else (walk_loads_prelude("LDG", "LD"),)),
+            HELD,
+        ),
+        SCRATCH=_placed_block(layout, "s", layout.sizes()["PRED_SCRATCH"]),
+        FLAG_STAGE=f"{_packed(layout, 'flag', 'int', 1)}int& flag=flag_all[SUB];",
+        FLAG="flag",
+        FORCE_HALF=layout.render(_FORCE_HALF, **_force_fragments(layout, classes)) + "    SYNC();\n"
+        if forces(layout)
+        else "",
+        WALK_SOLVE=substitute(_ONE_WALK, ROOT_COUNT=len(_walk_roots(layout)), ROOTS=_walk_cases(layout, classes))
+        if walk_solves(layout)
+        else "",
+        RESPONSE_HALF=layout.render(
+            _RESPONSE_HALF, **_response_fragments(layout, clocked, twists, classes, slips, side)
+        ),
+    )
+    params = (
+        ("p", GroupTrees),
+        ("d", HeldResponse),
+        ("plan", HeldPlan),
+        ("cache", KineticData),
+        ("f", ForceInput),
+        ("walk", WalkTrees),
+        ("trial", TrialWords),
+    )
+    return KernelTemplate(
+        _predictor_name("tree_kinetic_predictor", layout, schedules, response, classes),
+        params,
+        source,
+        # A packed group of trees per block: the block's group and this thread's tree in it.
+        items("group", groups=layout.pack, lanes=layout.lanes),
+        composed=True,
+    ).kernel()

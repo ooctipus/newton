@@ -196,7 +196,7 @@ class TestTreeKernelSwitches(unittest.TestCase):
         self.assertIsNotNone(getattr(solver, "_stage_clocks", None))
         for default, clocked in zip(owners[False].groups, owners[True].groups, strict=True):
             self.assertEqual(clocked.layout, default.layout)
-            for kernel in ("repair_kernel", "finish_kernel", "predictor_kernel"):
+            for kernel in ("repair_kernel", "finish_kernel", "predictor_kernel", "one_predictor_kernel"):
                 with self.subTest(layout=default.layout.root_families, kernel=kernel):
                     self.assertIsNot(getattr(clocked, kernel), getattr(default, kernel))
 

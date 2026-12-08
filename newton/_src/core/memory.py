@@ -65,6 +65,7 @@ __all__ = [
     "device",
     "fit_carveout",
     "granules",
+    "local_bytes",
     "read",
     "stage",
     "stage_budget",
@@ -290,6 +291,7 @@ def carveout_share(device: Device, step: int) -> int:
 
 
 _CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1
+_CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
 _CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
 _fitted: dict[tuple[wp.Kernel, int, int], int] = {}
 
@@ -330,6 +332,19 @@ def _occupancy(kernel: wp.Kernel, block: int, found, shared: int | None) -> tupl
             ctypes.c_size_t(dynamic),
         )
     return function, resident.value, static.value + dynamic
+
+
+def local_bytes(kernel: wp.Kernel, block: int, device=None) -> int:
+    """The local memory a thread of ``kernel``'s loaded code holds [B] (the driver's ``LOCAL_SIZE_BYTES``: its stack
+    and the registers ptxas spilled), launched in blocks of ``block`` threads; 0 on the CPU."""
+    found = wp.get_device(device)
+    if not found.is_cuda:
+        return 0
+    function = _occupancy(kernel, block, found, None)[0]
+    size = ctypes.c_int(0)
+    with wp.ScopedDevice(found):
+        _call("cuFuncGetAttribute", ctypes.byref(size), ctypes.c_int(_CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES), function)
+    return size.value
 
 
 def resident_blocks(kernel: wp.Kernel, block: int, device=None, shared: int | None = None) -> int:

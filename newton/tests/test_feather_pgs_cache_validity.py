@@ -24,6 +24,7 @@ from newton._src.solvers.feather_pgs import (
 from newton._src.solvers.feather_pgs.factor.kernels import Clock
 from newton._src.solvers.feather_pgs.held_tree import HeldTree
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
+from newton._src.solvers.feather_pgs.tree_kinetic_owner import TreeKineticState
 from newton.tests.test_feather_pgs_mixed_tree_free_body import _build
 from newton.tests.test_feather_pgs_sparse_solver import STATE_FIELDS, _build_model, _make_solver
 
@@ -826,14 +827,25 @@ class TestFeatherPGSColdCapture(unittest.TestCase):
                     np.testing.assert_allclose(finals[1][field], finals[0][field], rtol=0.0, atol=2e-6, err_msg=field)
 
 
+def _predicting(one):
+    """Every held group's predictor in one launch (``one``) or in its three launches, whatever its fit chooses."""
+    return patch.object(TreeKineticState, "predicts_in_one", lambda self: one)
+
+
 class TestFeatherPGSRepairLaunches(unittest.TestCase):
     def check_owner_launches(self, device):
         """Run every launch form of an owner; each must match its kernel's parameters.
 
-        An owner of a two-world scene takes two steps and a copy-back begin (the repair that compares banks). Every
-        held-tree launch, those at construction included, is checked before it runs, and every kernel each group bound
-        must have run in a launch of that group's cache. These groups are per-size trees on kinetic plans.
+        An owner of a two-world scene takes two steps and a copy-back begin (the repair that compares banks), its
+        predictors in one launch and in three. Every held-tree launch, those at construction included, is checked
+        before it runs, and every kernel each group bound must have run in a launch of that group's cache. These groups
+        are per-size trees on kinetic plans.
         """
+        for one in (True, False):
+            with self.subTest(one=one), _predicting(one):
+                self._check_owner_launches(device, one)
+
+    def _check_owner_launches(self, device, one):
         device = wp.get_device(device)
         launched = []
 
@@ -855,11 +867,13 @@ class TestFeatherPGSRepairLaunches(unittest.TestCase):
             groups = []
             for group in owner.groups:
                 self.assertTrue(group.bank_compare)
-                kernels = {
-                    group.repair_kernel: "repair",
-                    group.finish_kernel: "finish",
-                    group.predictor_kernel: "predict",
-                }
+                kernels = {group.repair_kernel: "repair", group.finish_kernel: "finish"}
+                if one:
+                    kernels[group.one_predictor_kernel] = "predict"
+                else:
+                    # The walk's solve passes the owner's plan, not its cache: the halves are checked per group.
+                    kernels.update({group.force_kernel: "force", group.predictor_kernel: "predict"})
+                    kernels.pop(None, None)
                 groups.append((group, kernels))
             states, control = [model.state(), model.state()], model.control()
             for source, refresh in ((0, True), (1, False)):
@@ -895,6 +909,37 @@ class TestFeatherPGSRepairLaunches(unittest.TestCase):
     def test_cuda_owner_launches_match_their_kernels(self):
         """Launch every held-tree kernel a CUDA owner binds, construction's lane timing included, with matching inputs."""
         self.check_owner_launches("cuda:0")
+
+
+class TestFeatherPGSPredictorLaunches(unittest.TestCase):
+    def check_one_launch_is_three(self, device):
+        """Roll each held-tree owner kind out with its predictors in one launch and in three: the same fragments in
+        the same order, so the states agree bitwise; each group records the waves that choose its shape."""
+        device = wp.get_device(device)
+        # The sparse tree's fixture is a CUDA scene.
+        for name in ("mixed", "forest", "sparse")[: 3 if device.is_cuda else 2]:
+            with self.subTest(owner=name):
+                finals = {}
+                for one in (True, False):
+                    with _predicting(one):
+                        model, solver = _owned_case(name, device)
+                        rollout = _Rollout(model, solver)
+                        for _ in range(6):
+                            rollout.step()
+                    finals[one] = {field: getattr(rollout.states[0], field).numpy() for field in STATE_FIELDS}
+                for field in STATE_FIELDS:
+                    np.testing.assert_array_equal(finals[True][field], finals[False][field], err_msg=field)
+                for group in _groups(solver.factor.held):
+                    fit = group.predictor_fit()
+                    if fit is not None:
+                        self.assertGreaterEqual(min(shape["waves"] for shape in fit.values()), 1)
+
+    def test_one_launch_is_three(self):
+        self.check_one_launch_is_three("cpu")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "Held-tree owners are a CUDA path")
+    def test_cuda_one_launch_is_three(self):
+        self.check_one_launch_is_three("cuda:0")
 
 
 if __name__ == "__main__":

@@ -53,6 +53,7 @@ from .memory import (
     carveout,
     fit_carveout,
     granules,
+    resident_blocks,
     stage,
 )
 
@@ -70,6 +71,7 @@ __all__ = [
     "launch",
     "shape",
     "staged_launch",
+    "waves",
 ]
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -426,6 +428,16 @@ def shape(work: Work, device: Device) -> Shape:
     step = carveout(device, per_sm, work.shared)
     bounds = (block, per_sm) if line else None
     return Shape(lanes, groups, block, per_sm, bounds, registers, grid, step, device.unified_kb - step, staging)
+
+
+def waves(kernel: wp.Kernel, grid: int, block: int, device=None) -> int:
+    """The waves a launch of ``grid`` blocks of ``block`` threads of ``kernel`` takes on ``device``: its grid over the
+    blocks the device keeps resident at once (each multiprocessor's of the kernel's loaded code, the driver's occupancy
+    of its registers and shared memory, :func:`~.memory.resident_blocks`), rounded up; the CPU runs a block at a time.
+    A launch runs at least one."""
+    found = wp.get_device(device)
+    resident = resident_blocks(kernel, block, found) * (found.sm_count if found.is_cuda else 1)
+    return max(-(-int(grid) // resident), 1)
 
 
 def launch(

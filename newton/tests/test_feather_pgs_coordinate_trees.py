@@ -538,10 +538,11 @@ def check_owner_launches(test, device):
                 }
             else:
                 test.assertTrue(group.bank_compare)
+                # The predictor's shape its fit chooses (both: the cache-validity launch check).
                 kernels = {
                     group.repair_kernel: "repair",
                     group.finish_kernel: "finish",
-                    group.predictor_kernel: "predict",
+                    group.one_predictor_kernel if group.predicts_in_one() else group.predictor_kernel: "predict",
                 }
             groups.append((group, kernels))
         test.assertEqual(sum(group is owner.coordinate_trees for group, _ in groups), 1)

@@ -287,7 +287,12 @@ class TreeKineticState:
                 "repair": kernel_key(self.repair_kernel),
                 "finish": kernel_key(self.finish_kernel),
                 "predict": kernel_key(self.predictor_kernel),
+                "predict_one": kernel_key(self.one_predictor_kernel),
             },
+            # How the predictor fits the device in one launch and in three, and the shape it takes (predicts_in_one).
+            "predictor": None
+            if self.one_predictor_kernel is None
+            else {"fit": self.predictor_fit(), "launches": "one" if self.predicts_in_one() else "split"},
         }
 
     def _rest_slots(self):
@@ -343,11 +348,20 @@ class TreeKineticState:
             two_half=self.two_half,
         )
         # A rest tree (no coordinates) predicts nothing: no force, solve or response launch.
-        self.force_kernel = self.walk_solve_kernel = self.predictor_kernel = None
+        self.force_kernel = self.walk_solve_kernel = self.predictor_kernel = self.one_predictor_kernel = None
+        self._predictor_fit = None
         if not layout.dofs:
             return
         classes = self._walk_classes()
         arch = self.solver.model.device.arch
+        response = {
+            "response": self._response,
+            "clocked": self.clocked,
+            "twists": self.publishes_twists,
+            "classes": classes,
+            "slips": self.solver.factor.walk_slip_capacity,
+            "side": self.solver.factor.walk_side,
+        }
         self.force_kernel = (
             native.get_force_kernel(
                 self.schedules, layout=layout, response=self._response, classes=classes, device_arch=arch
@@ -358,17 +372,9 @@ class TreeKineticState:
         self.walk_solve_kernel = (
             native.get_walk_solve_kernel(layout=layout, classes=classes) if native.walk_solves(layout) else None
         )
-        self.predictor_kernel = native.get_predictor_kernel(
-            self.schedules,
-            layout=layout,
-            response=self._response,
-            clocked=self.clocked,
-            twists=self.publishes_twists,
-            classes=classes,
-            slips=self.solver.factor.walk_slip_capacity,
-            side=self.solver.factor.walk_side,
-            device_arch=arch,
-        )
+        self.predictor_kernel = native.get_predictor_kernel(self.schedules, layout=layout, device_arch=arch, **response)
+        # The same three in one launch, which the group takes where it fits the device as they do (predictor_fit).
+        self.one_predictor_kernel = native.get_one_predictor_kernel(self.schedules, layout=layout, **response)
         # The trial's words between the predictor's halves and the walk's solve, at their global coordinates.
         if getattr(self, "trial", None) is None:
             dofs = max(int(self.solver.model.joint_dof_count), 1)
@@ -378,9 +384,54 @@ class TreeKineticState:
 
     def launch_variants(self):
         """Each kernel the group launches with its threads per block (:func:`~newton._src.core.execution.compile_ahead`)."""
-        for kernel in (self.repair_kernel, self.finish_kernel, self.force_kernel, self.predictor_kernel):
+        for kernel in (
+            self.repair_kernel,
+            self.finish_kernel,
+            self.force_kernel,
+            self.predictor_kernel,
+            self.one_predictor_kernel,
+        ):
             yield kernel, self.block_dim
         yield self.walk_solve_kernel, self._walk_solve.block
+
+    def predictor_fit(self) -> dict[str, dict[str, int]] | None:
+        """How the group's predictor fits the device, read once from the compiled code: in one launch (``one``) and in
+        its three launches (``split``, the largest of the three), the waves (:func:`~newton._src.core.execution.waves`:
+        a launch's grid over the blocks its registers, block and shared memory keep resident on the device's
+        multiprocessors) and the local memory a thread holds (:func:`~newton._src.core.memory.local_bytes`); ``None``
+        for a rest tree. The group predicts in one launch (:meth:`predicts_in_one`) where each of its three launches
+        holds the group's trees at once (one wave each: its phases are latency-bound, and joining them in the block
+        loses no throughput) and the one launch holds no more local memory than the largest of them."""
+        if self.one_predictor_kernel is None:
+            return None
+        if self._predictor_fit is None:
+            device = self.solver.model.device
+            walk = self.group_count * len(self.layout.roots)
+            split = [
+                (kernel, grid, block)
+                for kernel, grid, block in (
+                    (self.force_kernel, self.launch_count, self.block_dim),
+                    (self.walk_solve_kernel, -(-walk // self._walk_solve.block), self._walk_solve.block),
+                    (self.predictor_kernel, self.launch_count, self.block_dim),
+                )
+                if kernel is not None
+            ]
+            self._predictor_fit = {
+                "one": {
+                    "waves": execution.waves(self.one_predictor_kernel, self.launch_count, self.block_dim, device),
+                    "local": memory.local_bytes(self.one_predictor_kernel, self.block_dim, device),
+                },
+                "split": {
+                    "waves": max(execution.waves(kernel, grid, block, device) for kernel, grid, block in split),
+                    "local": max(memory.local_bytes(kernel, block, device) for kernel, _, block in split),
+                },
+            }
+        return self._predictor_fit
+
+    def predicts_in_one(self) -> bool:
+        """Whether the group's predictor runs in one launch (:meth:`predictor_fit`)."""
+        fit = self.predictor_fit()
+        return fit is not None and fit["split"]["waves"] == 1 and fit["one"]["local"] <= fit["split"]["local"]
 
     def _walk_classes(self):
         """Each root's walking class (:class:`.tree_scan.WalkClass`, its path table in the walk the predictor solves
@@ -571,8 +622,17 @@ class TreeKineticState:
         walk = solver.factor.walk_view()
         inputs = [self.sparse.plan, self.sparse.data, self.plan, self.data, force, walk, self.trial]
         device = solver.model.device
-        # The force half (none where every root is prescribed), the walk's solve (a thread a tree root; none where no
-        # root is walked), the response half (Z4.2).
+        # In one launch where it fits as the three do (predicts_in_one), else the force half (none where every root is
+        # prescribed), the walk's solve (a thread a tree root; none where no root is walked), the response half (Z4.2).
+        if self.predicts_in_one():
+            wp.launch_tiled(
+                self.one_predictor_kernel,
+                dim=[self.launch_count],
+                inputs=inputs,
+                block_dim=self.block_dim,
+                device=device,
+            )
+            return
         if self.force_kernel is not None:
             wp.launch_tiled(
                 self.force_kernel, dim=[self.launch_count], inputs=inputs, block_dim=self.block_dim, device=device

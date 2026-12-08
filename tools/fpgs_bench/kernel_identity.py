@@ -347,6 +347,7 @@ def held_tree_calls():
 
     state = _unwrapped(native.get_state_kernel)
     predictor = _unwrapped(native.get_predictor_kernel)
+    one_predictor = _unwrapped(native.get_one_predictor_kernel)
     switched = ("chain_free13", "kinetic_fixed11_l16", "forest13_l16", "forest32")
     for layout_name, (tree, chain, response, repair_options) in held_tree_layouts().items():
         layout = {"layout": Named(layout_name, tree)}
@@ -375,6 +376,8 @@ def held_tree_calls():
                     **options,
                 }
                 yield "tree_kinetic_state.get_predictor_kernel", predictor, (schedules,), kwargs
+                kwargs = {key: value for key, value in kwargs.items() if key != "device_arch"}
+                yield "tree_kinetic_state.get_one_predictor_kernel", one_predictor, (schedules,), kwargs
         # A group's coordinates: a free root's quaternion takes one more than its three rotation velocities.
         coordinates = tree.dofs + tree.free_root_count
         schedules = _schedules(tree, chain)
@@ -465,6 +468,7 @@ def walk_calls():
     solve = _unwrapped(native.get_walk_solve_kernel)
     force = _unwrapped(native.get_force_kernel)
     predictor = _unwrapped(native.get_predictor_kernel)
+    one_predictor = _unwrapped(native.get_one_predictor_kernel)
     roots = {"g1": 6, "franka": 1, "kuka": 1, "chain106": 1, "d6": 6}
     for name, root in roots.items():
         tree = layout(name, root)
@@ -479,6 +483,8 @@ def walk_calls():
         yield "tree_kinetic_state.get_predictor_kernel", predictor, (schedules,), kwargs
         if name == "g1":
             yield "tree_kinetic_state.get_predictor_kernel", predictor, (schedules,), {**kwargs, "side": False}
+        kwargs = {key: value for key, value in kwargs.items() if key != "device_arch"}
+        yield "tree_kinetic_state.get_one_predictor_kernel", one_predictor, (schedules,), kwargs
     support, arch = _unwrapped(walk_rows.support_rows_kernel), {"device_arch": ARCH}
     for name in ("g1", "kuka"):
         cls = classes[name]
