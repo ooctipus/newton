@@ -1107,6 +1107,7 @@ class SolverFeatherPGS(SolverBase):
                             first=k == 0,
                             last=k == substeps - 1,
                             ahead=ahead,
+                            step_in=state_in,
                         )
                     )
                     break

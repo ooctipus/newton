@@ -337,6 +337,71 @@ def test_substeps_pass_a_body_no_tree_holds(test, device):
         np.testing.assert_array_equal(actual["body_q"][ground], pose, err_msg=f"frame {frame}")
 
 
+def _swinging_loop(device):
+    """A swinging pendulum on a revolute joint carrying a free box on a ball joint: the solver cuts the ball into a
+    loop, whose link holds a shadow of the box in the pendulum's tree."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    pendulum = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5)))
+    builder.add_shape_box(pendulum, hx=0.05, hy=0.05, hz=0.1)
+    hinge = builder.add_joint_revolute(
+        parent=-1,
+        child=pendulum,
+        axis=newton.Axis.Y,
+        parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.6)),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1)),
+    )
+    builder.add_articulation([hinge])
+    box = builder.add_body(xform=wp.transform(wp.vec3(0.2, 0.0, 0.5)))
+    builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.1)
+    builder.add_joint_ball(
+        parent=pendulum,
+        child=box,
+        parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0)),
+        child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0)),
+    )
+    builder.joint_qd[0] = 2.0
+    return builder.finalize(device=device)
+
+
+def test_substeps_publish_into_the_step_input(test, device):
+    """Step a model with loop shadows in steps of three substeps after a caller wrote its coordinates only (a reset):
+    the step publishes into its input, the input's bodies at its coordinates and, in the input's mirror, the shadows
+    the output holds. So a caller that copies each step's output over its input and steps that runs the frames of one
+    that swaps them, bitwise."""
+    model = _swinging_loop(device)
+    published = {}
+    for caller in ("swap", "copy"):
+        solver = SolverFeatherPGS(model, enable_joint_limits=True, pgs_iterations=16, substeps=SUBSTEPS)
+        cut = solver.cut
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        # The reset: the hinge turned, the bodies left where the model holds them.
+        joint_q = state_0.joint_q.numpy()
+        joint_q[0] = 0.2
+        state_0.joint_q.assign(joint_q)
+        expected = model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, expected)
+        frames = []
+        for frame in range(6):
+            solver.step(state_0, state_1, control, None, DT * SUBSTEPS)
+            if frame == 0:
+                np.testing.assert_allclose(state_0.body_q.numpy(), expected.body_q.numpy(), rtol=0.0, atol=1.0e-6)
+            shadows = slice(model.body_count, None)
+            np.testing.assert_array_equal(
+                cut.mirror(state_0).body_q.numpy()[shadows], cut.mirror(state_1).body_q.numpy()[shadows]
+            )
+            if caller == "swap":
+                state_0, state_1 = state_1, state_0
+            else:
+                state_0.assign(state_1)
+            frames.append({name: getattr(state_0, name).numpy().copy() for name in STATE_FIELDS})
+        published[caller] = frames
+        test.assertGreater(cut.shadow.size, 0)
+    for frame, (expected, actual) in enumerate(zip(published["swap"], published["copy"], strict=True)):
+        test.assertGreater(float(np.abs(expected["joint_qd"]).max()), 0.1)
+        for name, values in expected.items():
+            np.testing.assert_array_equal(actual[name], values, err_msg=f"frame {frame} {name}")
+
+
 class TestFeatherPGSSubsteps(unittest.TestCase):
     def test_substeps_must_be_positive(self):
         """Refuse a step of no substeps."""
@@ -354,6 +419,12 @@ add_function_test(
     TestFeatherPGSSubsteps,
     test_substeps_pass_a_body_no_tree_holds.__name__,
     test_substeps_pass_a_body_no_tree_holds,
+    devices=devices,
+)
+add_function_test(
+    TestFeatherPGSSubsteps,
+    test_substeps_publish_into_the_step_input.__name__,
+    test_substeps_publish_into_the_step_input,
     devices=devices,
 )
 

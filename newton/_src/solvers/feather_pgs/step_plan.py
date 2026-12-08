@@ -358,10 +358,13 @@ class Step:
         first: bool = True,
         last: bool = True,
         ahead: tuple = (),
+        *,
+        step_in,
     ):
-        # The caller's states, which the leave publishes; the forest's states and control (body_cut), the caller's
-        # on a pure forest, from the enter on.
-        self.source_in, self.source_out = state_in, state_out
+        # The caller's states, which the leave publishes: the step's input (``step_in``, the first substep's) and this
+        # substep's output; the forest's states and control (body_cut), the caller's on a pure forest, from the enter
+        # on.
+        self.source_in, self.source_out = step_in, state_out
         self.state_in, self.state_out, self.control = state_in, state_out, control
         self.contacts, self.dt, self.index = contacts, dt, index
         # The collision pass's event, waited on once, before the first stage that reads what it produced.
