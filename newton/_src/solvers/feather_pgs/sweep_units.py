@@ -384,7 +384,10 @@ SLOT_PLACES = FieldGroup(
     # a slot whose world is no candidate or takes no units; and their exclusive scan in slot order, the slot's first
     # entry (:func:`count_units`, :func:`place_slots`).
     Field("slot_need", wp.int32, ("slot",)),
-    Field("slot_first", wp.int32, ("slot",)),
+    # Row 0: each slot's first entry (``slot_first``); rows 1 and 2 (``slot_staged``): whether the stage wrote the
+    # slot's fixed words at an earlier step of the collision pass and at this step (the stage's): :func:`stage_slots`,
+    # :func:`clear_need`. One allocation, its rows the two fields (:class:`ColoredUnits`).
+    Field("slot_first", wp.int32, (3, "slot")),
 )
 """Where each slot's world keeps its units in the pool: chosen once a world at every pack, from its counted units."""
 
@@ -507,10 +510,11 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
         layout_rows: int,
         slot_data: wp.array[float],
         slot_words: wp.array[wp.int32],
+        kept: bool,
     ):
         # The unit at place p of its world: its color slot at the world's first entry plus p; field f of the world's
         # block at data (words_at for the words) + f * need + p. The line's free rows from its body base, their records
-        # after its dense rows'.
+        # after its dense rows'. Where the slot ``kept`` its collision pass's fixed words, only the moving ones.
         body_base = body_bases[mf_line]
         free_records = body_base * dense_record_words
         row = color_slot[first + p, 0]
@@ -522,21 +526,26 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
                 record = free_records + (row + r) * wp.static(free_words)
                 slot_words[words_at + (r * 3) * need + p] = row_record[mf_line, record + 1]
                 slot_words[words_at + (r * 3 + 1) * need + p] = row_record[mf_line, record + 2]
-                slot_words[words_at + (r * 3 + 2) * need + p] = row_record[mf_line, record + 3]
-            elif r == 3 and rows == 3 and layout_rows > 3:
+                if not kept:
+                    slot_words[words_at + (r * 3 + 2) * need + p] = row_record[mf_line, record + 3]
+            elif r == 3 and rows == 3 and layout_rows > 3 and not kept:
                 # A friction contact without a spin row in a layout with spin rows: a zero row, whose terms and
                 # couplings are zero (:func:`.sweep.spin_row`).
                 for k in range(12):
                     slot_data[data + (r * 12 + k) * need + p] = 0.0
         entries = layout_rows * 12
+        # The normal row's weight moves with its gap where the laws are weighted; it is 1 elsewhere.
+        weight = float(1.0)
+        if wp.static(weighted):
+            weight = mf_row_w[mf_line, body_base + row]
+        if wp.static(weighted) or not kept:
+            slot_data[data + (entries + 1) * need + p] = weight
+        if kept:
+            return
         mu = float(0.0)
         if rows >= 3:
             mu = mf_row_mu[mf_line, body_base + row + 1]
         slot_data[data + (entries) * need + p] = mu
-        weight = float(1.0)
-        if wp.static(weighted):
-            weight = mf_row_w[mf_line, body_base + row]
-        slot_data[data + (entries + 1) * need + p] = weight
         if layout_rows > 3:
             # The spin row's torsional coefficient (contact torsion).
             spin_mu = float(0.0)
@@ -589,6 +598,7 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
         fields: int,
         words: int,
         stride: int,
+        slot_staged: wp.array2d[wp.int32],
         slot_data: wp.array[float],
         slot_words: wp.array[wp.int32],
     ):
@@ -605,6 +615,11 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
         ``i``; a
         row's twelve entries in the sides layout (:func:`.sweep_routes.free_body_rows`): a capable world holds two
         free bodies, so its line holds twelve (:func:`capable_worlds`, asserted at the plan by :class:`ColoredUnits`).
+
+        A unit's type and parent words, coefficients, weight where the laws are not weighted, zero spin row and patch
+        ring are its collision pass's: a slot staged at an earlier step of the pass (``slot_staged[0]``) keeps them and
+        takes each row's moving words alone (its entries, inverse diagonal and right-hand side, and its weight where
+        weighted); a slot staged anew records it (``slot_staged[1]``).
         """
         item, p = wp.tid()
         if item >= colored_count[0]:
@@ -615,6 +630,9 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
         need = slot_need[slot]
         mf_line = mf_first[world]
         units = unit_count[world]
+        kept = slot_staged[0, slot] != 0
+        if p == 0 and not kept:
+            slot_staged[1, slot] = 1
         while p < units:
             stage_unit(
                 p,
@@ -633,6 +651,7 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
                 layout_rows,
                 slot_data,
                 slot_words,
+                kept,
             )
             p += stride
 
@@ -1732,11 +1751,16 @@ def count_units(
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def clear_need(pass_words: wp.array[wp.int32], slot_need: wp.array[wp.int32]):
+def clear_need(pass_words: wp.array[wp.int32], slot_need: wp.array[wp.int32], slot_staged: wp.array2d[wp.int32]):
     """Zero each slot's entries before a collision pass's first step counts them (:func:`count_units`); a later step
-    of the pass keeps them, which the sweeps read."""
-    if pass_words[0] == 0:
-        slot_need[wp.tid()] = 0
+    of the pass keeps them, which the sweeps read, and the fixed words of a slot staged at an earlier step of the pass
+    (:func:`stage_slots`)."""
+    slot = wp.tid()
+    held = pass_words[0] != 0
+    slot_staged[0, slot] = wp.where(held, slot_staged[0, slot] | slot_staged[1, slot], 0)
+    slot_staged[1, slot] = 0
+    if not held:
+        slot_need[slot] = 0
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -1844,6 +1868,8 @@ class ColoredUnits:
             field.name: wp.zeros(field.shape(sizes), dtype=field.dtype, device=device)
             for field in (*WORLD_FIELDS, *SLOT_PLACES)
         }
+        places = self.units["slot_first"]
+        self.units["slot_first"], self.units["slot_staged"] = places[0], places[1:]
         world_slot = np.full(self.world_count, -1, dtype=np.int32)
         world_slot[slot_world] = np.arange(self.slot_count, dtype=np.int32)
         self.units["world_slot"] = wp.array(world_slot, dtype=wp.int32, device=device)
@@ -1928,7 +1954,11 @@ class ColoredUnits:
         colored, colored_worlds = claims.bucket(self.colored)
         # Each candidate world's entries of the pool, then each slot's first entry (in slot order: the worlds').
         wp.launch(
-            clear_need, dim=self.slot_count, inputs=[pass_words], outputs=[units["slot_need"]], device=self.device
+            clear_need,
+            dim=self.slot_count,
+            inputs=[pass_words],
+            outputs=[units["slot_need"], units["slot_staged"]],
+            device=self.device,
         )
         wp.launch_tiled(
             count_units,
@@ -2030,7 +2060,7 @@ class ColoredUnits:
                 self.layout.words,
                 self.unit_capacity,
             ],
-            outputs=[self.slots["slot_data"].flatten(), self.slots["slot_words"].flatten()],
+            outputs=[units["slot_staged"], self.slots["slot_data"].flatten(), self.slots["slot_words"].flatten()],
             device=self.device,
         )
 

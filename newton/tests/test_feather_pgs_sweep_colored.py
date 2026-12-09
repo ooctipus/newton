@@ -182,9 +182,9 @@ class TestStageSlots(unittest.TestCase):
         full = 4 if torsion else 3
         return (((0, full), (full, 1)), ((0, 1), (1, full), (1 + full, 1)))
 
-    def _stage(self, device, weights, weighted: bool, torsion: bool) -> tuple:
-        """Stage :meth:`units` with the row weights ``weights``: the staged units, their slot fields in the layout,
-        and the rows' coefficients."""
+    def _stage(self, device, weights, weighted: bool, torsion: bool, kept: bool = False) -> tuple:
+        """Stage :meth:`units` with the row weights ``weights``, into empty slots that ``kept`` their collision pass's
+        fixed words or not: the staged units, their slot fields in the layout, and the rows' coefficients."""
         rng = np.random.default_rng(7)
         layout, units = sweep_units.slot_layout(torsion), self.units(torsion)
         # The free rows' records (row_metadata.pack_row_header): their kind and parent words.
@@ -235,7 +235,14 @@ class TestStageSlots(unittest.TestCase):
                 layout.words,
                 1,
             ],
-            outputs=[slot_data, slot_words],
+            outputs=[
+                # Whether each slot was staged at an earlier step of its collision pass, then at this step.
+                wp.array(
+                    np.outer((int(kept), 0), np.ones(self.WORLDS)).astype(np.int32), dtype=wp.int32, device=device
+                ),
+                slot_data,
+                slot_words,
+            ],
             device=device,
         )
         staged = [
@@ -280,6 +287,26 @@ class TestStageSlots(unittest.TestCase):
                     )
                     for world, p, row, _ in staged:
                         self.assertEqual(data[world, layout.weight, p], weights[world, row])
+
+    def test_kept_slots_take_moving_words_alone(self):
+        """A slot staged at an earlier step of its collision pass keeps the pass's fixed words and takes each row's
+        moving words alone: into empty slots, its rows' entries as a full stage's and its weight where weighted, its
+        coefficients and its unweighted weight not written."""
+        for device in ("cpu", *(("cuda:0",) if wp.is_cuda_available() else ())):
+            for torsion, weighted in ((False, False), (True, False), (False, True)):
+                with self.subTest(device=device, torsion=torsion, weighted=weighted):
+                    weights = np.random.default_rng(3).uniform(0.2, 0.9, (self.WORLDS, self.ROWS)).astype(np.float32)
+                    weights = wp.array(weights, dtype=float, device=device)
+                    staged, full, layout, _ = self._stage(device, weights, weighted, torsion)
+                    _, kept, _, _ = self._stage(device, weights, weighted, torsion, kept=True)
+                    for world, p, _row, rows in staged:
+                        for r in range(rows):
+                            for k in range(12):
+                                self.assertEqual(kept[world, r * 12 + k, p], full[world, r * 12 + k, p])
+                        self.assertEqual(kept[world, layout.mu, p], 0.0)
+                        self.assertEqual(
+                            kept[world, layout.weight, p], full[world, layout.weight, p] if weighted else 0.0
+                        )
 
 
 @functools.cache
