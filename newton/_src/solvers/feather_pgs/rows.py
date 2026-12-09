@@ -824,11 +824,13 @@ class RowLaws:
         :attr:`.step_plan.Capacities.free_contact_rows`)."""
         wp.copy(solver.placement.mf_contact_rows_end, solver.placement.mf_slot_counter)
 
-    def write_free_bodies(self, solver, state_in: State, contacts: Contacts | None, dt: float) -> None:
+    def write_free_bodies(self, solver, state_in: State, contacts: Contacts | None, dt: float, rows_held: bool) -> None:
         """The free bodies' contact rows in their run, once their slots are reserved (staged with the run where their
         contacts are not regions, whose fill writes them): one writer over their contacts' rows
         (:func:`.walk_rows.write_free_body_rows`), on its threads at its own line (:data:`.walk_rows.WRITERS`); the
-        pass's close finalizes their counts (:meth:`.placement.Placement.close_rows`)."""
+        pass's close finalizes their counts (:meth:`.placement.Placement.close_rows`). A substep that holds the rows
+        (``rows_held``, the ``contact_row_life`` option) re-forms each row's rhs alone where its world keeps its
+        contacts' slots."""
         placement, model = solver.placement, solver.model
         if not _holds_contact_rows(contacts):
             return
@@ -846,6 +848,8 @@ class RowLaws:
                 threads,
                 self.bias(solver.options, dt),
                 bind_row_records(placement),
+                int(rows_held),
+                placement.world_held,
             ],
             block_dim=walk_rows.WRITERS["free_body"].block,
             device=model.device,

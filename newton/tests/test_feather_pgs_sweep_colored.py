@@ -182,9 +182,10 @@ class TestStageSlots(unittest.TestCase):
         full = 4 if torsion else 3
         return (((0, full), (full, 1)), ((0, 1), (1, full), (1 + full, 1)))
 
-    def _stage(self, device, weights, weighted: bool, torsion: bool, kept: bool = False) -> tuple:
-        """Stage :meth:`units` with the row weights ``weights``, into empty slots that ``kept`` their collision pass's
-        fixed words or not: the staged units, their slot fields in the layout, and the rows' coefficients."""
+    def _stage(self, device, weights, weighted: bool, torsion: bool, keep: int = 0) -> tuple:
+        """Stage :meth:`units` with the row weights ``weights``, into empty slots that keep (``keep``) nothing (0),
+        their collision pass's fixed words (1), or those and their rows' entries on a substep that holds its rows (2):
+        the staged units, their slot fields in the layout, and the rows' coefficients."""
         rng = np.random.default_rng(7)
         layout, units = sweep_units.slot_layout(torsion), self.units(torsion)
         # The free rows' records (row_metadata.pack_row_header): their kind and parent words.
@@ -234,11 +235,15 @@ class TestStageSlots(unittest.TestCase):
                 layout.fields,
                 layout.words,
                 1,
+                int(keep == 2),
+                wp.ones(self.WORLDS, dtype=int, device=device),
             ],
             outputs=[
-                # Whether each slot was staged at an earlier step of its collision pass, then at this step.
+                # Whether each slot was staged at an earlier step of its collision pass, at the last step, at this one.
                 wp.array(
-                    np.outer((int(kept), 0), np.ones(self.WORLDS)).astype(np.int32), dtype=wp.int32, device=device
+                    np.outer((int(keep > 0), int(keep == 2), 0), np.ones(self.WORLDS)).astype(np.int32),
+                    dtype=wp.int32,
+                    device=device,
                 ),
                 slot_data,
                 slot_words,
@@ -291,19 +296,26 @@ class TestStageSlots(unittest.TestCase):
     def test_kept_slots_take_moving_words_alone(self):
         """A slot staged at an earlier step of its collision pass keeps the pass's fixed words and takes each row's
         moving words alone: into empty slots, its rows' entries as a full stage's and its weight where weighted, its
-        coefficients and its unweighted weight not written."""
+        coefficients and its unweighted weight not written. On a substep that holds its rows (``contact_row_life``)
+        a slot staged at the last step keeps its rows' entries too."""
         for device in ("cpu", *(("cuda:0",) if wp.is_cuda_available() else ())):
             for torsion, weighted in ((False, False), (True, False), (False, True)):
                 with self.subTest(device=device, torsion=torsion, weighted=weighted):
                     weights = np.random.default_rng(3).uniform(0.2, 0.9, (self.WORLDS, self.ROWS)).astype(np.float32)
                     weights = wp.array(weights, dtype=float, device=device)
                     staged, full, layout, _ = self._stage(device, weights, weighted, torsion)
-                    _, kept, _, _ = self._stage(device, weights, weighted, torsion, kept=True)
+                    _, kept, _, _ = self._stage(device, weights, weighted, torsion, keep=1)
+                    _, held, _, _ = self._stage(device, weights, weighted, torsion, keep=2)
                     for world, p, _row, rows in staged:
                         for r in range(rows):
                             for k in range(12):
                                 self.assertEqual(kept[world, r * 12 + k, p], full[world, r * 12 + k, p])
+                                self.assertEqual(held[world, r * 12 + k, p], 0.0)
                         self.assertEqual(kept[world, layout.mu, p], 0.0)
+                        self.assertEqual(held[world, layout.mu, p], 0.0)
+                        self.assertEqual(
+                            held[world, layout.weight, p], full[world, layout.weight, p] if weighted else 0.0
+                        )
                         self.assertEqual(
                             kept[world, layout.weight, p], full[world, layout.weight, p] if weighted else 0.0
                         )
@@ -754,6 +766,29 @@ class TestColoredSweep(unittest.TestCase):
             for name, held, built in zip(("body_q", "body_qd"), *runs, strict=True):
                 np.testing.assert_array_equal(held, built, err_msg=f"{name} limits={limits}")
             self.assertTrue(np.isfinite(runs[0][0]).all())
+
+    def test_held_rows_settle_the_tray_as_formed_rows(self):
+        """The tray's free bodies' contact rows, colored, held two substeps of three (``contact_row_life=3``) re-form
+        their rhs on the held substeps at the bodies' poses and predicted velocities: the boxes settle within 0.2 mm of
+        where rows formed every substep settle them, after 40 frames of six substeps."""
+        model = tray().build(self.device)
+        settled = []
+        for life in (1, 3):
+            with colored(1):
+                solver = SolverFeatherPGS(model, substeps=6, contact_row_life=life, pgs_iterations=8)
+            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            control = model.control()
+            for frame in range(40):
+                src, dst = states[frame % 2], states[(frame + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 6.0 / 240.0)
+            self.assertTrue(solver.sweep.colored_units.stats()[0]["colored"])
+            settled.append(states[0].body_q.numpy())
+        self.assertTrue(np.isfinite(settled[1]).all())
+        np.testing.assert_allclose(settled[1][:, :3], settled[0][:, :3], rtol=0.0, atol=2.0e-4)
 
     def test_wide_dense_runs_take_the_colored_form_without_units(self):
         """A world whose free bodies touch nothing (the boxes aloft, as asleep ones) has no units, but its trees' dense

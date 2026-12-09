@@ -54,6 +54,7 @@ CONTACT_INPUT = (
     Field("shape_body", wp.int32, ("shape",), owner="model"),
     Field("body_q", wp.transform, ("body",), owner="state_in"),
     Field("body_v", wp.spatial_vector, ("body",), owner="state_aug", attr="body_v_s"),
+    Field("body_mask", wp.uint32, ("body",), owner="forest", attr="body_response_dof_mask"),
     Field("response_dofs", wp.int32, ("articulation",), owner="forest", attr="articulation_response_dof_count"),
     Field("dof_start", wp.int32, ("articulation",), owner="forest", attr="articulation_dof_start"),
     Field("origin", wp.vec3, ("articulation",), owner="factor", attr="articulation_origin"),

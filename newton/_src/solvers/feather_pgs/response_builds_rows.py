@@ -106,6 +106,19 @@ store_moving_words = wp.func_native(
 (:func:`.row_metadata.pack_moving_words`), in place in the packed and the split record alike."""
 
 
+def _store_rhs_word(record: wp.array2d[wp.int32], line: int, at: int, rhs: float): ...
+
+
+store_rhs_word = wp.func_native(
+    dual_native(
+        pack_moving_words(f"(&record.data[(size_t)line * {line_size('record')} + at])", ("rhs",)),
+        preludes=(CPU_MATH, CPU_WORDS),
+    )
+)(_store_rhs_word)
+"""Store a row's record's rhs word alone at word ``at`` of line ``line``'s records (:func:`.row_metadata.pack_moving_words`):
+a free row's header word that a substep holding the row re-forms."""
+
+
 @wp.func
 def record_firsts(records: RowRecords, sides: wp.vec2i) -> wp.vec2i:
     """The first world coordinates of a row's ``sides`` as its record holds them (-1 for no side)."""
@@ -132,10 +145,10 @@ def row_idle_key(kind: int, rhs: float, diagonal: float) -> float:
 
 
 @functools.cache
-def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function]:
+def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Function]:
     """The records' writers of a line whose records are packed or ``split`` (:func:`.row_metadata.split_records`, fixed
-    where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record`` and
-    ``write_world_records``."""
+    where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record``,
+    ``write_world_records`` and ``write_row_rhs``."""
     store = _record_store(split)
     header, dense = record_words(True, split), record_words(False, split)
 
@@ -217,7 +230,19 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function]:
             for slot in range(lane, wp.min(count, records.base[line]), lanes):
                 write_row_record(records, rows, incident[line, slot], line, slot, False)
 
-    return write_row_record, wp.func(_name(write_world_records, split))
+    def write_row_rhs(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int):
+        """Store row ``slot``'s record's rhs alone (its rhs plus ``incident``, a contact normal's re-tagged with its
+        law's verdict, :func:`.row_metadata.rhs_tag`; :func:`store_rhs_word`): a free row that a substep holds keeps
+        the rest of its record (``contact_row_life``, :func:`.walk_rows.free_body_contact_rows`)."""
+        at = record_at(records, line, slot)
+        if at >= 0:
+            law_rhs = rows.rhs[line, slot]
+            rhs = law_rhs + incident
+            if rows.row_type[line, slot] == ROW_CONTACT:
+                rhs = rhs_tag(rhs, rhs_soft(law_rhs))
+            store_rhs_word(records.record, line, at, rhs)
+
+    return write_row_record, wp.func(_name(write_world_records, split)), wp.func(_name(write_row_rhs, split))
 
 
 def bind_row_records(placement) -> RowRecords:

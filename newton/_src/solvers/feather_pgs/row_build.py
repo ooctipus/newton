@@ -21,6 +21,7 @@ from .contact_laws import (
     contact_authored,
     contact_friction,
     contact_materials,
+    contact_row_entry,
     contact_row_frame,
     prescribed_spin_target,
     prescribed_target,
@@ -40,6 +41,34 @@ from .row_laws import (
     contact_rhs_rate,
 )
 from .row_records import row_sides
+
+
+@wp.func
+def endpoint_projection(
+    data: ContactInput, body: int, art: int, size: int, dof: int, row: int, point: wp.vec3, direction: wp.vec3
+):
+    """Read current response masks and current world-origin motion columns: contact row ``row``'s entry at
+    coordinate ``dof`` (:func:`.contact_laws.contact_row_entry`)."""
+    value = float(0.0)
+    if body >= 0 and art >= 0 and data.response_dofs[art] == size:
+        if (data.body_mask[body] & (wp.uint32(1) << wp.uint32(dof))) != wp.uint32(0):
+            value = contact_row_entry(row, data.motion[data.dof_start[art] + dof], direction, point, data.origin[art])
+    return value
+
+
+@wp.func
+def incident_projection(data: ContactInput, body: int, art: int, row: int, point: wp.vec3, direction: wp.vec3):
+    """Contact row ``row``'s projection of ``body``'s frozen incident velocity (the predictor, not the live output
+    velocity) at ``point`` along ``direction``: its current motion columns at the point (:func:`endpoint_projection`)."""
+    result = float(0.0)
+    if art >= 0 and body >= 0:
+        size = data.response_dofs[art]
+        for dof in range(size):
+            result += (
+                endpoint_projection(data, body, art, size, dof, row, point, direction)
+                * data.incident[data.dof_start[art] + dof]
+            )
+    return result
 
 
 @wp.func

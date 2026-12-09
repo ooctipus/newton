@@ -49,7 +49,7 @@ from ...core.memory import (
 )
 from . import field_group
 from .contact_input import ContactFrame, ContactInput, contact_frame
-from .contact_laws import CONTACT_SPIN_ROW, contact_row_entry, contact_seed, spin_seed
+from .contact_laws import CONTACT_SPIN_ROW, contact_row_entry, contact_row_frame, contact_seed, spin_seed
 from .device_preludes import dual_native, lane_group, memory_words, substitute
 from .factor.closure import CLOSURE_ROWS, close_world, closure_lanes, closure_staging
 from .factor.fields import Preelim
@@ -70,8 +70,8 @@ from .kernel_template import python_kernel
 from .packed_rows import RowClasses, class_rank
 from .projection_laws import friction_record
 from .response_builds_rows import RowRecords, record_writers
-from .row_build import contact_row_kind, contact_row_law, write_contact_row
-from .row_kernels import RowBias, row_bias
+from .row_build import contact_row_kind, contact_row_law, incident_projection, member_row_law, write_contact_row
+from .row_kernels import RowBias, row_bias, row_bias_words
 from .row_laws import LINK_ROWS
 from .row_records import (
     UNIT_CONTACT,
@@ -479,7 +479,7 @@ def walked_rows_kernel(
     ``stage``: the packed rows' entries where the writer stages each row in its block's shared memory and each lane
     group stores its consecutive rows as one block (:func:`row_stage_place`): the group's lanes then take the world's
     rows in turns, every lane at every turn (0: each lane its rows, each entry stored in place)."""
-    write_row_record, write_world_records = record_writers(split)
+    write_row_record, write_world_records, _ = record_writers(split)
     has_blocks = blocks > 0
     if has_blocks:
         close = close_world(blocks, entries, mimic_blocks, WRITERS["packed_blocks"].block, closure)
@@ -2127,8 +2127,15 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     records by the contact law and the row as its own unit
     (:func:`contact_row_unit`), walked by the one unit walker into the free bodies' rows (:data:`walk_body_row`; the
     spin row a torque), with its diagonal ``|z|^2 + cfm``, its incident velocity and its rhs by the row law
-    (:func:`.row_kernels.row_bias`), as every writer's, then its streamed record."""
-    write_row_record = record_writers(split)[0]
+    (:func:`.row_kernels.row_bias`), as every writer's, then its streamed record.
+
+    A substep that holds the rows (``hold``, the ``contact_row_life`` option) of a world that keeps its contacts' slots
+    (``world_held``, :data:`.placement.CONTACT_PASS`) re-forms each row's rhs alone: its law's words at the current
+    poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' current motion columns at the
+    row's point (:func:`.row_build.incident_projection`, stored as the walk's), its rhs by the row law
+    (:func:`.row_kernels.row_bias_words`) and its record's rhs word; its entries, diagonal and the rest of its record
+    stay the substep's that formed them."""
+    write_row_record, _, write_row_rhs = record_writers(split)
 
     def free_body_contact_rows(
         sink: RowSink,
@@ -2140,11 +2147,14 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
         c: int,
         first: int,
         lanes: int,
+        hold: int,
+        world_held: wp.array[int],
     ):
         slot = data.slot[c]
         if data.path[c] != 1 or slot < 0:
             return
-        line = sink.layout.first[data.world[c]]
+        world = data.world[c]
+        line = sink.layout.first[world]
         # The allocation's extent: recomputing eligibility can cross a floating-point threshold.
         count = int(1)
         if data.slots_needed[c] >= 3:
@@ -2152,6 +2162,18 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
         if first >= count:
             return
         frame = contact_frame(data, law, c)
+        if hold != 0 and world_held[world] != 0:
+            for row in range(first, count, lanes):
+                phi, beta, target, restitution = member_row_law(data, law, frame, c, row)
+                direction, point = contact_row_frame(
+                    row, frame.normal, frame.tangent0, frame.tangent1, frame.point, frame.friction_point
+                )
+                incident = incident_projection(data, frame.body_a, data.art0[c], row, point, direction)
+                incident -= incident_projection(data, frame.body_b, data.art1[c], row, point, direction)
+                sink.row_incident[line, slot + row] = incident
+                row_bias_words(rows, bias, line, slot + row, incident, phi, beta, target, restitution)
+                write_row_rhs(records, rows, incident, line, slot + row)
+            return
         for row in range(first, count, lanes):
             walk_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
             incident = sink.row_incident[line, slot + row]
@@ -2181,6 +2203,8 @@ def write_free_body_rows(device_arch, split: bool = False) -> wp.Kernel:
         threads: int,
         bias: RowBias,
         records: RowRecords,
+        hold: int,
+        world_held: wp.array[int],
     ):
         contacts = data.count[0]
         # A contact's lanes: as many of its rows as the threads leave each contact (a row a lane at a few contacts,
@@ -2188,7 +2212,7 @@ def write_free_body_rows(device_arch, split: bool = False) -> wp.Kernel:
         lanes = wp.clamp(threads // wp.max(contacts, 1), 1, CONTACT_ROW_LANES)
         for item in range(wp.tid(), lanes * contacts, threads):
             part = item // contacts
-            contact_rows(sink, rows, data, law, bias, records, item - part * contacts, part, lanes)
+            contact_rows(sink, rows, data, law, bias, records, item - part * contacts, part, lanes, hold, world_held)
 
     name = "write_free_body_rows" + ("_split" if split else "")
     return python_kernel(kernel, name, launch_bounds=WRITERS["free_body"].bounds(device_arch))

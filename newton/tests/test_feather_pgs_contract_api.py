@@ -408,6 +408,11 @@ class TestFeatherPGSSubsteps(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "substeps"):
             SolverFeatherPGS(_scene("cpu"), substeps=0)
 
+    def test_contact_row_life_must_be_positive(self):
+        """Refuse a contact row that lives no substep."""
+        with self.assertRaisesRegex(ValueError, "contact_row_life"):
+            SolverFeatherPGS(_scene("cpu"), contact_row_life=0)
+
 
 add_function_test(
     TestFeatherPGSSubsteps,

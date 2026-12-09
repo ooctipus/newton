@@ -164,6 +164,9 @@ class SweepLaunch:
     stage: int = 0
     """The launch's dynamic shared memory [B] where it stages less than its kernel declares (a two-head sweep's first
     launch, :attr:`.sweep_routes.RowPlaces.wide_slots`); 0: the kernel's own."""
+    formed: bool = False
+    """The launch forms records from the rows' entries alone (the colored units' friction records ahead of their sweep,
+    :meth:`Sweep._block_records`): a substep that holds its rows (``contact_row_life``) keeps the forming substep's."""
 
 
 class Sweep:
@@ -910,7 +913,10 @@ class Sweep:
                 if "colored" in self.block_records:
                     # In line with the sweep, on its stream: the records it reads, then the sweep.
                     config, kernel, ranks = self.block_records["colored"]
-                    mapped += self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
+                    mapped += tuple(
+                        dataclasses.replace(launch, formed=True)
+                        for launch in self._claim_launch(config, kernel, slots, self.claim_colored, ranks=ranks)
+                    )
                 # Where the units have a group form, the three forms over the colored worlds, each world returning from
                 # the ones that are not its own.
                 forms = ((self.colored_sweep, self.mf_colored_kernel, self.world_blocks),)
@@ -1527,8 +1533,11 @@ class Sweep:
         for launch in self.launches:
             yield launch.kernel, launch.block, launch.stage
 
-    def _launch(self, launch: SweepLaunch, operands: dict, stream=None) -> None:
-        """Launch a sweep with each of its parameters read by name: its own operands first, then the step's."""
+    def _launch(self, launch: SweepLaunch, operands: dict, rows_held: bool, stream=None) -> None:
+        """Launch a sweep with each of its parameters read by name: its own operands first, then the step's; none that
+        forms records from the rows' entries alone on a substep that holds its rows (``rows_held``)."""
+        if rows_held and launch.formed:
+            return
         kernel, named = launch.kernel, launch.named()
         named.update(zip(("readout",), self.readout.operands(kernel), strict=False))
         staged_launch(
@@ -1545,9 +1554,11 @@ class Sweep:
         """Whether a step sweeps (:meth:`solve`): with iterations, or from the seeds or the carry alone."""
         return self.options.pgs_iterations > 0 or self.seeded or self.carried
 
-    def solve(self, v_hat: wp.array, v_out: wp.array) -> None:
+    def solve(self, v_hat: wp.array, v_out: wp.array, rows_held: bool) -> None:
         """Launch the step's sweeps from the predictor ``v_hat`` into ``v_out``: each claim's sweep over its worlds,
-        in line, or on the claims' streams where they are open (:meth:`open_streams`), then the step's one leave."""
+        in line, or on the claims' streams where they are open (:meth:`open_streams`), then the step's one leave. A
+        substep that holds its rows (``rows_held``) skips the launches that form records from their entries alone
+        (:attr:`SweepLaunch.formed`)."""
         self.join_claims()
         if not self.sweeps():
             return
@@ -1580,17 +1591,17 @@ class Sweep:
         streams = self.claim_streams
         if not streams:
             for launch in self.launches:
-                self._launch(launch, operands)
+                self._launch(launch, operands, rows_held)
         else:
             main.record_event(self.claims_ready)
             first, *beside = self.claim_groups
             for launch in first:
-                self._launch(launch, operands)
+                self._launch(launch, operands, rows_held)
             for stream, group, done in zip(streams, beside, self.claims_done, strict=True):
                 stream.wait_event(self.claims_ready)
                 with wp.ScopedStream(stream, sync_enter=False):
                     for launch in group:
-                        self._launch(launch, operands)
+                        self._launch(launch, operands, rows_held)
                 stream.record_event(done)
                 main.wait_event(done)
         if self.regions is not None:

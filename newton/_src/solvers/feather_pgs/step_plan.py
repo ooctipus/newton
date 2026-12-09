@@ -339,6 +339,7 @@ class Step:
         "last",
         "later",
         "qd",
+        "rows_held",
         "source_in",
         "source_out",
         "state_in",
@@ -360,6 +361,7 @@ class Step:
         ahead: tuple = (),
         *,
         step_in,
+        rows_held: bool = False,
     ):
         # The caller's states, which the leave publishes: the step's input (``step_in``, the first substep's) and this
         # substep's output; the forest's states and control (body_cut), the caller's on a pure forest, from the enter
@@ -371,6 +373,10 @@ class Step:
         self.event = event
         # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
         self.held = held
+        # A substep that holds its collision pass's free-body contact rows (the ``contact_row_life`` option): it re-forms
+        # each row's rhs alone (.walk_rows.free_body_contact_rows), the colored slots take only the rhs, and the colored
+        # friction records ahead of the sweep stay the forming substep's.
+        self.rows_held = rows_held
         # The substep's place in the step (the stages only some substeps run, :data:`WHEN`); on the first, the other
         # caller's states the step's later substeps write, which the enter passes the bodies no tree holds into.
         self.first, self.later, self.early, self.last = first, not first, not last, last
@@ -442,7 +448,7 @@ class Read(NamedTuple):
     name: str | None = None
 
 
-STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, QD, SOURCE_IN, SOURCE_OUT = (
+STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, ROWS_HELD, QD, SOURCE_IN, SOURCE_OUT = (
     Read(name)
     for name in (
         None,
@@ -452,6 +458,7 @@ STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, QD, SOURCE_IN, SOURCE_OU
         "contacts",
         "dt",
         "held",
+        "rows_held",
         "state_in.joint_qd",
         "source_in",
         "source_out",
@@ -591,7 +598,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         "mf_constraint_count dense_first mf_contact_rows_end row_record dense_record_words packed_Z row_mu row_w body_base "
         "world_acts pass_words constraint_count row_sides world_held"
     )
-    build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement))
+    build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement), ROWS_HELD)
 
     # Each row a stage: (group, name, predicate, *calls), a group its NVTX name (or none) and its predicate.
     call, dynamics = (None, True), (None, articulated)
@@ -652,7 +659,12 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s4, "write_contacts", True, (laws, "write_contacts", solver, STATE_IN, factor, CONTACTS, DT, route.producer)),
         # The free bodies' run (their contacts) where a colored world holds one.
         (s4, "bound_free_body_contacts", run, (laws, "bound_free_body_contacts", solver)),
-        (s4, "write_free_bodies", run and not regions, (laws, "write_free_bodies", solver, STATE_IN, CONTACTS, DT)),
+        (
+            s4,
+            "write_free_bodies",
+            run and not regions,
+            (laws, "write_free_bodies", solver, STATE_IN, CONTACTS, DT, ROWS_HELD),
+        ),
         # Outside capture, a world that asked past a capacity ends the step before the close latches a status or the
         # step writes anything it keeps: the solver grows the capacity and repeats it (SolverFeatherPGS.step).
         (call, "check_rows", True, (placement, "check_rows", 2 if run else 1)),
@@ -689,7 +701,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s5j, "seed_blocks", preelimination, seeds),
         (s5j, "start_velocity", True, (wp, "copy", v_out, v_hat)),
         (s5j, "build_colored_units", colored is not None, (sweep, "join_claims"), build),
-        (s6, "solve", True, (sweep, "solve", v_hat, v_out)),
+        (s6, "solve", True, (sweep, "solve", v_hat, v_out, ROWS_HELD)),
         # The rest law (sleep.py): an asleep tree's solved velocity is zero.
         (s6, "hold_asleep", rest is not None, (rest, "hold", v_out)),
         (dynamics, "audit_step", "audit" in diagnostics, (solver._audit, "launch")),

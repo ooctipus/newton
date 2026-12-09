@@ -176,13 +176,15 @@ its idle key and its idle root, at their places in the packed and the split reco
 kind, parent, widths, friction coefficient and patch ring words) are fixed by the pass's first step."""
 
 
-def pack_moving_words(record: str) -> str:
-    """Store a dense row's record's :data:`MOVING_WORDS` at the ``int`` pointer ``record`` from the locals ``diagonal``,
-    ``rhs``, ``key`` and ``root``: what a step that holds its collision pass's rows stores, its other words kept from
-    the pass's first step."""
+def pack_moving_words(record: str, values: tuple[str, ...] = ("diagonal", "rhs", "key", "root")) -> str:
+    """Store a row's record's :data:`MOVING_WORDS` named in ``values`` at the ``int`` pointer ``record`` from the locals
+    of their names (``diagonal``, ``rhs``, ``key``, ``root``): what a step that holds its collision pass's rows stores
+    of a dense row, its other words kept from the pass's first step; a substep that holds a free row stores its ``rhs``
+    alone (its header's word)."""
     return "\n".join(
         f"    {record}[{word}] = __float_as_int({value});"
         for word, value in zip(MOVING_WORDS, ("diagonal", "rhs", "key", "root"), strict=True)
+        if value in values
     )
 
 
