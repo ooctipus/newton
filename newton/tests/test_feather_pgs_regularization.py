@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the FeatherPGS contact regularizer (``pgs_contact_regularization``)."""
+"""Tests for FeatherPGS's soft contact law (:data:`~newton._src.solvers.feather_pgs.row_laws.CONTACT_SOFT_W`): a closed
+gap steps by the soft weight, its verdict in the contact row's rhs word; speculative rows and rebounds stay rigid."""
 
 import unittest
 
@@ -10,7 +11,13 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs import field_group
-from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT
+from newton._src.solvers.feather_pgs.row_laws import (
+    CONTACT_MAX_PUSH_SPEED,
+    CONTACT_PUSH_OUT,
+    CONTACT_SOFT_G,
+    CONTACT_SOFT_W,
+    ROW_CONTACT,
+)
 from newton._src.solvers.feather_pgs.row_records import DenseRows
 from newton.tests.feather_pgs_free_body_rows import sweep_free_body_rows
 from newton.tests.feather_pgs_law_harness import bias_rows, row_bias, row_lines
@@ -74,9 +81,9 @@ def _contact_rows(solver, path_id: int, contact_count: int) -> dict[int, int]:
     return out
 
 
-def _solve_rows(device, n_rows, g, iterations=300):
+def _solve_rows(device, n_rows, soft, iterations=300):
     """Solve ``n_rows`` identical unit contact rows on one 6-DOF body with unit mass and rhs = -1 through the general
-    sweep's free-body rows, regularized with the weight ``1 / (1 + g)``."""
+    sweep's free-body rows, each ``soft`` (its rhs word's verdict) or rigid."""
     Z = np.zeros((n_rows, 6))
     Z[:, 2] = 1.0
     return sweep_free_body_rows(
@@ -86,57 +93,30 @@ def _solve_rows(device, n_rows, g, iterations=300):
         np.full(n_rows, ROW_CONTACT),
         np.full(n_rows, -1),
         np.zeros(n_rows),
-        weights=np.full(n_rows, 1.0 / (1.0 + g)),
-        regularize=True,
+        soft=np.full(n_rows, soft),
         iterations=iterations,
     )
 
 
 def test_regularization_fixed_points(test: unittest.TestCase, device):
-    """Analytic contracts of the regularized update on unit rows:
+    """Analytic contracts of the soft step on unit rows, ``g = 1 / (pi (pi + 2))``:
 
-    - one determined row converges to ``1/(1+g)`` of the rigid impulse (the
-      documented load deficit);
-    - two redundant identical rows converge to the unique symmetric split
-      ``lambda_1 = lambda_2 = 1/(2+g)``;
-    - ``g = 0`` reproduces the exact rigid law (total impulse 1).
+    - one determined soft row converges to ``1/(1+g)`` of the rigid impulse (the law's load deficit);
+    - two redundant identical soft rows converge to the unique symmetric split ``lambda_1 = lambda_2 = 1/(2+g)``;
+    - rigid rows (their verdict) take the exact rigid law (total impulse 1), so a rigid row's step equals the hard step.
     """
+    g = float(CONTACT_SOFT_G)
+    test.assertAlmostEqual(float(CONTACT_SOFT_W), 1.0 / (1.0 + g), places=6)
+    test.assertAlmostEqual(float(CONTACT_PUSH_OUT), np.pi / (np.pi + 2.0), places=6)
     with wp.ScopedDevice(device):
-        g = 0.5
-        lam = _solve_rows(device, 1, g)
+        lam = _solve_rows(device, 1, True)
         test.assertAlmostEqual(float(lam[0]), 1.0 / (1.0 + g), places=5)
-        lam = _solve_rows(device, 2, g)
-        test.assertAlmostEqual(float(lam[0]), 1.0 / (2.0 + g), places=5)
-        test.assertAlmostEqual(float(lam[1]), 1.0 / (2.0 + g), places=5)
-        lam = _solve_rows(device, 2, 0.0)
+        # The split's odd mode contracts by w^2 a sweep; the sweep's exit law stops it inside 1e-4.
+        lam = _solve_rows(device, 2, True)
+        test.assertAlmostEqual(float(lam[0]), 1.0 / (2.0 + g), places=4)
+        test.assertAlmostEqual(float(lam[1]), 1.0 / (2.0 + g), places=4)
+        lam = _solve_rows(device, 2, False)
         test.assertAlmostEqual(float(lam.sum()), 1.0, places=5)
-
-
-def _stack_scene(device, g):
-    builder = newton.ModelBuilder()
-    builder.rigid_gap = 0.003
-    cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7)
-    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.7))
-    bodies = []
-    for k in range(3):
-        b = builder.add_body(xform=wp.transform(wp.vec3(0.002 * k, 0.0, 0.0505 + 0.101 * k), wp.quat_identity()))
-        builder.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
-        bodies.append(b)
-    model = builder.finalize()
-    pipeline = newton.CollisionPipeline(
-        model,
-        reduce_contacts=True,
-        rigid_contact_max=128,
-        broad_phase="nxn",
-        contact_matching="latest",
-        growable_contacts=True,
-    )
-    solver = newton.solvers.SolverFeatherPGS(
-        model,
-        pgs_iterations=8,
-        pgs_contact_regularization=g,
-    )
-    return model, pipeline, solver, bodies
 
 
 def _run(model, pipeline, solver, frames, dt=DT):
@@ -154,7 +134,7 @@ def _run(model, pipeline, solver, frames, dt=DT):
     return s0.body_q.numpy(), zs
 
 
-def _resting_box(device, g, rate, frames, **solver_kwargs):
+def _resting_box(device, rate, frames, **solver_kwargs):
     builder = newton.ModelBuilder()
     builder.rigid_gap = 0.01
     cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7)
@@ -173,41 +153,39 @@ def _resting_box(device, g, rate, frames, **solver_kwargs):
     solver = newton.solvers.SolverFeatherPGS(
         model,
         pgs_iterations=12,
-        pgs_contact_regularization=g,
         **solver_kwargs,
     )
     _, zs = _run(model, pipeline, solver, frames, dt=1.0 / rate)
     return 0.05 - zs[-1]
 
 
-def _sag_formula(g, rate):
-    """Resting sag of a body under gravity: ``g * a * dt^2 / pgs_beta`` with the default beta."""
-    return g * 9.81 / (rate * rate) / 0.2
+def _sag_formula(rate):
+    """Resting sag of a body under gravity: ``g * a * dt^2 / beta``, the soft law's ``g`` and push-out ``beta``
+    (0.28 mm at 60 Hz)."""
+    return float(CONTACT_SOFT_G) * 9.81 / (rate * rate) / float(CONTACT_PUSH_OUT)
 
 
 def test_regularization_documented_sag(test: unittest.TestCase, device):
-    """The regularizer is a numerical damped compliance: a resting box sags by
-    ``g * a * dt^2 / beta`` (6.8 mm at g = 0.5 and 60 Hz, 0.43 mm at 240 Hz), on the
-    matrix-free route."""
+    """The soft law is a damped compliance: a resting box sags by ``g * a * dt^2 / beta`` on the matrix-free route."""
     with wp.ScopedDevice(device):
-        for rate in (60, 240):
-            sag = _resting_box(device, 0.5, rate, 3 * rate)
-            expected = _sag_formula(0.5, rate)
-            test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"{rate} Hz: sag {sag * 1000:.2f} mm")
+        for rate in (60, 120):
+            sag = _resting_box(device, rate, 3 * rate)
+            expected = _sag_formula(rate)
+            test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"{rate} Hz: sag {sag * 1000:.3f} mm")
 
 
 def test_regularization_cpu_route_documented_sag(test: unittest.TestCase, device):
     """The CPU's free-body loop sweep carries the same law as the CUDA sweeps, so its
     resting box sags by the same formula."""
     with wp.ScopedDevice(device):
-        sag = _resting_box(device, 0.5, 60, 180)
-        expected = _sag_formula(0.5, 60)
-        test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"split sag {sag * 1000:.2f} mm")
+        sag = _resting_box(device, 60, 180)
+        expected = _sag_formula(60)
+        test.assertAlmostEqual(sag, expected, delta=0.15 * expected, msg=f"split sag {sag * 1000:.3f} mm")
 
 
 def test_regularization_indeterminate_split(test: unittest.TestCase, device):
     """A plank on three identical supports has no unique rigid force split;
-    the regularizer must select the symmetric one (outer supports equal)."""
+    the soft law must select the symmetric one (outer supports equal)."""
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder()
         builder.rigid_gap = 0.003
@@ -232,7 +210,6 @@ def test_regularization_indeterminate_split(test: unittest.TestCase, device):
         solver = newton.solvers.SolverFeatherPGS(
             model,
             pgs_iterations=8,
-            pgs_contact_regularization=0.02,
         )
         contacts = pipeline.contacts()
         s0, s1 = model.state(), model.state()
@@ -267,58 +244,63 @@ def test_regularization_indeterminate_split(test: unittest.TestCase, device):
 
 
 def test_regularization_validation(test: unittest.TestCase, device):
-    """Parameter contract: finite non-negative values only."""
+    """The depenetration cap is data: ``rigid_body_max_depenetration_velocity`` defaults to the law's 2 m/s, and a
+    model that declares none takes it too."""
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder()
+        newton.solvers.SolverFeatherPGS.register_custom_attributes(builder)
         builder.add_ground_plane()
         b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
         builder.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         model = builder.finalize()
-        for bad in (-0.1, float("nan"), float("inf"), 1.0e7):
-            with test.assertRaises(ValueError):
-                newton.solvers.SolverFeatherPGS(model, pgs_contact_regularization=bad)
-        newton.solvers.SolverFeatherPGS(model, pgs_contact_regularization=0.0)
-        newton.solvers.SolverFeatherPGS(model, pgs_contact_regularization=1.0e6)
+        test.assertEqual(float(model.rigid_body_max_depenetration_velocity.numpy()[0]), CONTACT_MAX_PUSH_SPEED)
+        plain = newton.ModelBuilder()
+        plain.add_ground_plane()
+        b = plain.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+        plain.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        solver = newton.solvers.SolverFeatherPGS(plain.finalize())
+        caps = solver.laws.rigid_body_max_depenetration_velocity.numpy()
+        test.assertTrue(np.all(caps == CONTACT_MAX_PUSH_SPEED))
 
 
 def test_exact_surface_contact_is_regularized(test: unittest.TestCase, device):
-    """A zero-gap contact is active; only a strictly positive gap is speculative."""
+    """A zero-gap contact is closed (soft: its rhs word's lowest bit set); only a strictly positive gap is speculative
+    (rigid)."""
     with wp.ScopedDevice(device):
-        row_w = wp.zeros((1, 1), dtype=wp.float32, device=device)
-        rows = field_group.upload(
-            DenseRows,
-            device,
-            phi=[[0.0]],
-            row_beta=[[0.2]],
-            row_type=[[ROW_CONTACT]],
-            target=[[0.0]],
-            restitution=[[0.0]],
-            rhs=[[0.0]],
-            row_w=row_w,
-            first=row_lines(device),
-        )
-        wp.launch(
-            bias_rows,
-            dim=(1, 1),
-            inputs=[
-                rows,
-                wp.zeros_like(row_w),
-                wp.array([1], dtype=wp.int32, device=device),
-                1,
-                1,
-                row_bias(DT, 1.0, 0.5, 0.0, 1, 0),
-            ],
-            device=device,
-        )
-        test.assertEqual(float(row_w.numpy()[0, 0]), 0.5)
+        for phi, soft in ((0.0, 1), (-1.0e-3, 1), (1.0e-3, 0)):
+            rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
+            rows = field_group.upload(
+                DenseRows,
+                device,
+                phi=[[phi]],
+                row_beta=[[0.2]],
+                row_type=[[ROW_CONTACT]],
+                target=[[0.0]],
+                restitution=[[0.0]],
+                rhs=rhs,
+                first=row_lines(device),
+            )
+            wp.launch(
+                bias_rows,
+                dim=(1, 1),
+                inputs=[
+                    rows,
+                    wp.zeros_like(rhs),
+                    wp.array([1], dtype=wp.int32, device=device),
+                    1,
+                    1,
+                    row_bias(DT, 1.0, 0.0, 0),
+                ],
+                device=device,
+            )
+            test.assertEqual(int(rhs.numpy().view(np.int32)[0, 0] & 1), soft, msg=f"phi {phi}")
 
 
 def test_restitution_rows_stay_rigid(test: unittest.TestCase, device):
-    """A row whose rebound target fires is solved rigid, so the rebound is
-    e * v_in whatever the regularizer. Without the exemption the regularized
-    fixed point would be (e - g)/(1 + g) * v_in and vanish at g = e."""
+    """A row whose rebound target fires is solved rigid, so a sphere (an isolated row) leaves the ground at ``e`` of
+    its incident speed. Under the soft weight the rebound would be ``(e - g)/(1 + g)`` of it (0.69 at e = 0.8)."""
 
-    def rebound(g):
+    def rebound():
         builder = newton.ModelBuilder()
         builder.rigid_gap = 0.003
         cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7, restitution=0.8)
@@ -338,26 +320,29 @@ def test_restitution_rows_stay_rigid(test: unittest.TestCase, device):
         solver = newton.solvers.SolverFeatherPGS(
             model,
             pgs_iterations=16,
-            pgs_contact_regularization=g,
         )
         s0, s1 = model.state(), model.state()
         control = model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
         max_up = 0.0
+        max_down = 0.0
         for _k in range(90):
             pipeline.collide(s0, contacts)
             s0.clear_forces()
             solver.step(s0, s1, control, contacts, DT)
             s0, s1 = s1, s0
-            max_up = max(max_up, float(s0.body_qd.numpy()[b][2]))
-        return max_up
+            vz = float(s0.body_qd.numpy()[b][2])
+            if max_up == 0.0:
+                max_down = min(max_down, vz)
+            max_up = max(max_up, vz)
+        return max_up, -max_down
 
     with wp.ScopedDevice(device):
-        v_ref = rebound(0.0)
-        test.assertGreater(v_ref, 1.0, "no bounce measured")
-        for g in (0.02, 0.5):
-            ratio = rebound(g) / v_ref
-            test.assertAlmostEqual(ratio, 1.0, delta=0.05, msg=f"g={g}: rebound ratio {ratio:.3f}")
+        up, down = rebound()
+        test.assertGreater(up, 1.0, "no bounce measured")
+        # The rebound fires on the incident velocity, the landing speed plus the step's gravity.
+        ratio = up / (0.8 * (down + 9.81 * DT))
+        test.assertAlmostEqual(ratio, 1.0, delta=0.05, msg=f"rebound ratio {ratio:.3f}")
 
 
 class TestFeatherPGSRegularization(unittest.TestCase):

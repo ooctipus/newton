@@ -32,6 +32,7 @@ from .law_source import law_preludes
 from .response_operator import Lanes, TransposedResponse, WalkedRows
 from .row_inputs import RowArgument
 from .row_laws import ROW_CONTACT, ROW_JOINT_LIMIT, ROW_LAW
+from .row_metadata import rigid_rhs
 from .row_records import line_size
 from .solve_policy import block_argmax
 from .sweep import SPLIT, JacobiRows, SweepConfig, dense_tier_world, jacobi_scale, jacobi_sweeps
@@ -105,12 +106,12 @@ def _stored_row(dofs: int) -> str:
     )
 
 
-def _seeded_row(weighted: bool, material: bool, stored: str, release: str) -> str:
+def _seeded_row(material: bool, stored: str, release: str, rigid: str = "") -> str:
     """The lane's row as the one writer stored it below a few topology rows' bound (``stored``), else walked from its
     EMIT seed (:class:`.walk_rows.RowSeeds`: a covector, or each body's wrench at its frame, the second's negated),
-    its trees' ``release`` applied, a bouncing contact's rebound (:func:`.row_laws.contact_restitution_rhs`)."""
+    its trees' ``release`` applied, a bouncing contact's rebound (:func:`.row_laws.contact_restitution_rhs`): its rhs
+    tagged rigid (:func:`.row_metadata.rigid_rhs`), then the statement ``rigid``."""
     eps = " && world_row_eps.data[at] <= 0.0f" if material else ""
-    weight = " world_row_w.data[at] = 1.0f;" if weighted else ""
     return f"""        const int topology = topology_rows.data[world];
         if (i < topology && topology <= {TOPOLOGY_BESIDE}) {{
 {stored}
@@ -148,7 +149,7 @@ def _seeded_row(weighted: bool, material: bool, stored: str, release: str) -> st
                 const auto bounce = RowLaw::contact_restitution_rhs(row_seeds.rows.phi.data[at], incident - target,
                                                                     target, restitution, row_seeds.dt,
                                                                     row_seeds.threshold);
-                if (bounce.v0) {{ s_rhs[i] = bounce.v1;{weight} }}
+                if (bounce.v0) {{ s_rhs[i] = {rigid_rhs("bounce.v1")};{rigid} }}
             }}
         }}
 {release}
@@ -169,9 +170,9 @@ def parallel_source(tier: TierSweep) -> tuple[str, Staging]:
     ``F`` included (the leave ``F^T``). They form the matrix-free response (:class:`.TransposedResponse`: ``Z`` in
     registers and staged transposed, its step scale bounded by the column sums). It runs at most ``sweeps`` Jacobi
     sweeps (:func:`.sweep.jacobi_sweeps`: Nesterov momentum, pairs projected on their patch ring's pooled load with
-    ``linked_rows``, a world stopped under ``solve_policy``), then publishes the velocity by the walk down and the impulses. With ``weighted`` contact rows step by their
-    weights (the relative regularization's; ``material``: a material contact's ``d / (d + eps)`` from the diagonal the
-    tier forms). Seeded rows walk their trees by the walking ``classes``' path tables in constant memory
+    ``linked_rows``, a world stopped under ``solve_policy``), then publishes the velocity by the walk down and the impulses. A soft contact row steps by the soft
+    law's weight (``material``: a material contact's ``d / (d + eps)`` from the diagonal the tier forms, an authored
+    one's stored weight). Seeded rows walk their trees by the walking ``classes``' path tables in constant memory
     (:func:`.factor.walk.walk_prelude`, the half their records share, :func:`.tree_scan.classes_half`).
 
     Returns the body and its staging.
@@ -183,13 +184,13 @@ def parallel_source(tier: TierSweep) -> tuple[str, Staging]:
     torsion, solve_policy, linked_rows = tier.torsion, tier.solve_policy, tier.linked_rows
     serial = device_lanes(tier.device_arch) == 1
     laws = tier.laws
-    store = JacobiRows(AM, types=solve_policy.traces, weighted=tier.weighted, torsion=torsion)
+    store = JacobiRows(AM, types=solve_policy.traces, material=tier.material, torsion=torsion)
     row_lanes = Lanes(NT)
     stored, frame = _stored_row(D), tuple(int(cap) for cap in frame)
     walked = WalkedRows(NA, NB, OA, OB, D, AM + 4, row_lanes, stored, emit, frame, len(classes))
     if emit:
         release = walked.seed_walk("        ")[1]
-        walked = dataclasses.replace(walked, read=_seeded_row(tier.weighted, tier.material, stored, release))
+        walked = dataclasses.replace(walked, read=_seeded_row(tier.material, stored, release, " row_contact = 0;"))
     op = TransposedResponse.of(D, AM, walked, row_lanes)
     # Each lane's row registers; on the CPU arrays over the virtual lanes.
     group = VirtualLanes(NT, serial, (*op.lane_registers(), *store.registers()))
@@ -292,8 +293,6 @@ class TierSweep(SweepConfig):
     LABEL: ClassVar[str] = "the parallel tier"
 
     def __post_init__(self):
-        if self.material and not self.weighted:
-            raise ValueError("material contacts step by their weights: their tiers are weighted")
         if self.levels.law != SPLIT:
             raise ValueError("a tier steps its world's rows by the split level law")
         M_D, D, AM = self.max_constraints, self.max_world_dofs, int(self.rows)
@@ -326,7 +325,6 @@ class TierSweep(SweepConfig):
             + (f"_frame{int(frame[0])}_{int(frame[1])}" if any(frame) else "")
             + ("" if walk_half == WALK_BOTH else f"_half{walk_half}")
             + ("_linked" if self.linked_rows else "")
-            + ("_weighted" if self.weighted else "")
             + ("_material" if self.material else "")
             + ("_torsion" if self.torsion else "")
             + self.solve_policy.suffix

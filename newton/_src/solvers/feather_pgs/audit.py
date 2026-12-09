@@ -47,6 +47,7 @@ from .law_source import law_preludes
 from .packed_rows import CLASS_SIDES, PACKED_SIDES, WIDE
 from .response_operator import Lanes, SparseFactor, Velocity, WalkedRows
 from .row_laws import (
+    CONTACT_SOFT_W,
     ROW_CONTACT,
     ROW_FRICTION,
     ROW_LAW,
@@ -54,6 +55,7 @@ from .row_laws import (
     ROW_MIMIC,
     ROW_TORSION,
 )
+from .row_metadata import rhs_soft
 from .row_records import DenseRows, line_size
 from .row_records import bind as bind_dense_rows
 from .sweep_routes import free_body_rows, packed_operator
@@ -88,7 +90,6 @@ AuditRows = struct(
         Field("impulses", float, ("line", "row"), owner="placement"),
         Field("counts", int, ("line",), owner="placement", attr="constraint_count"),
         Field("mf_counts", int, ("line",), owner="placement", attr="mf_constraint_count"),
-        Field("weighted", int, owner="step"),
         Field("material", int, owner="step"),
         Field("capacity", int, owner="placement", attr="dense_max_constraints"),
         Field("acts", int, ("line",), owner="placement", attr="world_acts"),
@@ -102,7 +103,7 @@ world's acts word (:data:`.placement.WORLD_ACTS`)."""
 @wp.func
 def contact_compliance(weight: float, eps: float, diagonal: float) -> float:
     """A contact normal's ``eps_i``: a material contact's (positive), an authored one's ``rho d`` (stored ``-rho``),
-    else ``g d`` from its weight ``1 / (1 + g)``."""
+    else ``g d`` from its weight ``1 / (1 + g)`` (a soft row's, :data:`.row_laws.CONTACT_SOFT_W`; 0 for a rigid one)."""
     if eps > 0.0:
         return eps
     if eps < 0.0:
@@ -340,7 +341,7 @@ def seeded_class(dofs: int, response: tuple, frame: tuple, classes: tuple, mater
     from ``J_i v_hat``) and diagonal ``|Z_i|^2 + cfm`` as the tier forms them, into ``rhs`` and ``diag``."""
     NA, NB, OA, OB = response
     walk, release = WalkedRows(NA, NB, OA, OB, dofs, 1, ONE, "", True, frame, len(classes)).seed_walk("        ")
-    read = _seeded_row(False, material, _stored_row(dofs), release)
+    read = _seeded_row(material, _stored_row(dofs), release)
     tables = walk_tables(classes)
     return RowClass(
         f"seeded{dofs}_{NA}_{NB}_{OA}_{OB}_f{frame[0]}_{frame[1]}_{abs(hash(tables)) % (1 << 32):08x}"
@@ -436,9 +437,7 @@ def audit_store(
         if walked:
             diagonal = diag[world, i]
         if kind == ROW_CONTACT and diagonal > 0.0:
-            weight = float(1.0)
-            if a.weighted != 0:
-                weight = rows.row_w[line, r]
+            weight = wp.where(rhs_soft(bias), CONTACT_SOFT_W, 1.0)
             eps = float(0.0)
             if a.material != 0:
                 eps = rows.row_eps[line, r]
@@ -529,9 +528,7 @@ class Audit:
         solver, placement = self.solver, self.solver.placement
         owners = {"placement": placement, "classes": solver.spec.classes, "options": solver.options}
         laws = solver.laws.set
-        return bind(
-            AuditRows, rows=bind_dense_rows(placement), weighted=laws.weighted, material=laws.material, **owners
-        )
+        return bind(AuditRows, rows=bind_dense_rows(placement), material=laws.material, **owners)
 
     def _walk_coordinates(self, velocity: wp.array, coordinates: wp.array) -> None:
         """The walked trees' walk coordinates of ``velocity`` (:func:`.factor.walk.walk_enter_kernel`)."""

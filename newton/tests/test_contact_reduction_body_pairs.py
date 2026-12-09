@@ -2611,7 +2611,6 @@ class TestBodyPairReductionTouchingFootprint(unittest.TestCase):
                 model,
                 pgs_iterations=16,
                 pgs_beta=0.2,
-                pgs_contact_regularization=0.01,
                 friction_anchor_beta=0.2,
                 contact_friction_gap_threshold=0.001,
             )

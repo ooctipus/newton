@@ -51,7 +51,7 @@ class TestSparseContacts(unittest.TestCase):
                     count,
                     row_count,
                     row_count,
-                    row_bias(0.01, 1.0, 1.0, 0.1, 0, 0),
+                    row_bias(0.01, 1.0, 0.1, 0),
                 ],
                 device="cpu",
             )

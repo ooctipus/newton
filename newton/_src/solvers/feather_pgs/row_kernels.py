@@ -24,6 +24,7 @@ from .row_laws import (
     limit_rhs,
     row_rhs,
 )
+from .row_metadata import rhs_tag
 from .row_records import UNIT_LINK, DenseRows, RowSupport, row_sides, unit_source
 
 # FeatherPGS takes no gradients: its kernels compile no adjoints.
@@ -185,23 +186,21 @@ def write_link_rows(
 @wp.struct
 class RowBias:
     """The rows' law's step parameters (:func:`row_bias`): the step ``dt``, a positive gap's speculative scale, the
-    contacts' weight ``contact_w``, the restitution threshold, whether rows store their regularization weight
-    (``weighted``), and whether contacts carry a material (``material``: their writer stored their rhs and compliance).
+    restitution threshold, and whether contacts carry a material (``material``: their writer stored their rhs and
+    compliance).
     """
 
     dt: float
     speculative_scale: float
-    contact_w: float
     restitution_threshold: float
-    weighted: int
     material: int
 
 
 def _row_bias(stored: bool) -> wp.Function:
     """Row ``i``'s rhs by its row law (:func:`.row_laws.row_rhs`, its parameters ``bias``), and a bouncing contact's
-    rebound from its incident velocity ``J v_hat`` (:func:`.row_laws.contact_restitution_rhs`, weight 1); a material
-    contact (its writer stored its rhs and compliance) keeps its rhs. ``weighted`` rows store their regularization
-    weight. Its law words (``phi``, ``beta``, ``target``, ``restitution``) are its records' where ``stored``
+    rebound from its incident velocity ``J v_hat`` (:func:`.row_laws.contact_restitution_rhs`, rigid); a contact
+    normal's rhs word carries the law's verdict (:func:`.row_metadata.rhs_tag`), a material contact (its writer stored
+    its rhs and compliance) keeps its rhs. Its law words (``phi``, ``beta``, ``target``, ``restitution``) are its records' where ``stored``
     (:data:`row_bias`, which takes none), else given by its writer (:data:`row_bias_words`: a region member's row,
     whose words no later kernel reads, :func:`.row_build.contact_row_writer`)."""
 
@@ -225,7 +224,7 @@ def _row_bias(stored: bool) -> wp.Function:
             phi = rows.phi[line, i]
             target = rows.target[line, i]
             beta = rows.row_beta[line, i]
-        rhs, row_w = row_rhs(kind, phi, beta, target, inv_dt, 1.0, bias.speculative_scale, 1.0, bias.contact_w)
+        rhs, soft = row_rhs(kind, phi, beta, target, inv_dt, 1.0, bias.speculative_scale, 1.0)
         if kind == ROW_CONTACT:
             if wp.static(stored):
                 restitution = rows.restitution[line, i]
@@ -235,10 +234,9 @@ def _row_bias(stored: bool) -> wp.Function:
                 )
                 if fires:
                     rhs = bounce
-                    row_w = 1.0
+                    soft = False
+            rhs = rhs_tag(rhs, soft)
         rows.rhs[line, i] = rhs
-        if bias.weighted != 0:
-            rows.row_w[line, i] = row_w
 
     bias_row.__name__ = bias_row.__qualname__ = "row_bias" if stored else "row_bias_words"
     return wp.func(bias_row)

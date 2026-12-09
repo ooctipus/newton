@@ -13,7 +13,7 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.feather_pgs import field_group, row_kernels, row_laws
+from newton._src.solvers.feather_pgs import field_group, row_kernels, row_laws, row_metadata
 from newton._src.solvers.feather_pgs.row_records import DenseRows
 from newton.tests.feather_pgs_law_harness import (
     bias_rows,
@@ -42,13 +42,12 @@ def _law_world_bias(
     bias_scale: float,
     contact_speculative_scale: float,
     limit_speculative_scale: float,
-    contact_w: float,
     rhs: wp.array2d[float],
-    row_w: wp.array2d[float],
+    soft: wp.array2d[int],
 ):
     world, i = wp.tid()
     inv_dt = 1.0 / dt
-    value, w = row_laws.row_rhs(
+    value, verdict = row_laws.row_rhs(
         kind[world, i],
         phi[world, i],
         beta[world, i],
@@ -57,10 +56,11 @@ def _law_world_bias(
         bias_scale,
         contact_speculative_scale,
         limit_speculative_scale,
-        contact_w,
     )
+    if kind[world, i] == row_laws.ROW_CONTACT:
+        value = row_metadata.rhs_tag(value, verdict)
     rhs[world, i] = value
-    row_w[world, i] = w
+    soft[world, i] = wp.where(verdict, 1, 0)
 
 
 def _rows(rng, worlds, rows):
@@ -74,12 +74,12 @@ def _rows(rng, worlds, rows):
 
 def test_row_rhs_matches_bias_rows(test, device):
     """Equal the row law over a store's rows (``row_kernels.row_bias``, :func:`bias_rows`) bitwise for every row kind and
-    setting."""
+    setting, a contact normal's rhs word carrying its verdict (soft where its gap is closed) in its lowest bit."""
     rng = np.random.default_rng(11)
     worlds, rows = 16, 64
     phi, kind, beta, target = _rows(rng, worlds, rows)
-    for dt, contact_spec, contact_w in ((1.0 / 60.0, 1.0, 1.0), (1.0 / 120.0, 0.0, 0.5), (7.0e-3, 0.3, 0.98)):
-        with test.subTest(dt=dt, contact_spec=contact_spec, contact_w=contact_w):
+    for dt, contact_spec in ((1.0 / 60.0, 1.0), (1.0 / 120.0, 0.0), (7.0e-3, 0.3)):
+        with test.subTest(dt=dt, contact_spec=contact_spec):
             out = call(
                 bias_rows,
                 (worlds, rows),
@@ -93,11 +93,10 @@ def test_row_rhs_matches_bias_rows(test, device):
                 world_target_velocity=target,
                 world_row_restitution=np.zeros((worlds, rows), dtype=np.float32),
                 row_incident=np.zeros((worlds, rows), dtype=np.float32),
-                bias=row_bias(dt, contact_spec, contact_w, 0.0, contact_w < 1.0, 0),
+                bias=row_bias(dt, contact_spec, 0.0, 0),
                 mf_constraint_count=np.zeros(worlds, dtype=np.int32),
                 owned_rows_le=0,
                 world_rhs=np.zeros((worlds, rows), dtype=np.float32),
-                world_row_w=np.ones((worlds, rows), dtype=np.float32),
             )
             law = call(
                 _law_world_bias,
@@ -111,13 +110,15 @@ def test_row_rhs_matches_bias_rows(test, device):
                 bias_scale=1.0,
                 contact_speculative_scale=contact_spec,
                 limit_speculative_scale=1.0,
-                contact_w=contact_w,
                 rhs=np.zeros((worlds, rows), dtype=np.float32),
-                row_w=np.zeros((worlds, rows), dtype=np.float32),
+                soft=np.zeros((worlds, rows), dtype=np.int32),
             )
-            test.assertFalse(mismatches(out["world_rhs"].numpy(), law["rhs"].numpy()).any())
-            if contact_w < 1.0:
-                test.assertFalse(mismatches(out["world_row_w"].numpy(), law["row_w"].numpy()).any())
+            stored = out["world_rhs"].numpy()
+            test.assertFalse(mismatches(stored, law["rhs"].numpy()).any())
+            contact = kind == 0
+            bits = stored.view(np.int32) & 1
+            test.assertTrue(np.array_equal(bits[contact], law["soft"].numpy()[contact]))
+            test.assertTrue(np.array_equal(law["soft"].numpy()[contact], (phi[contact] <= 0.0).astype(np.int32)))
 
 
 @wp.kernel
@@ -214,12 +215,11 @@ def _law_mf_position_rhs(
     incident_velocity: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
     pgs_beta: float,
-    contact_w: float,
     dt: float,
     contact_speculative_scale: float,
     restitution_velocity_threshold: float,
     rhs: wp.array2d[float],
-    row_w: wp.array2d[float],
+    soft: wp.array2d[int],
 ):
     world, i = wp.tid()
     ba = mf_body_a[world, i]
@@ -231,11 +231,11 @@ def _law_mf_position_rhs(
     kind = mf_row_type[world, i]
     inv_dt = 1.0 / dt
     value = float(0.0)
-    w = float(1.0)
+    verdict = False
     if kind == row_laws.ROW_CONTACT:
         cap = row_laws.contact_depenetration_cap(ba, bb, rigid_body_max_depenetration_velocity)
         beta = row_laws.contact_capped_beta(phi, pgs_beta, cap, dt)
-        value, w = row_laws.contact_rhs(phi, beta, target, inv_dt, 1.0, contact_speculative_scale, contact_w)
+        value, verdict = row_laws.contact_rhs(phi, beta, target, inv_dt, 1.0, contact_speculative_scale)
         restitution = mf_row_restitution[world, i]
         if restitution > 0.0:
             relative_incident = float(0.0)
@@ -253,12 +253,13 @@ def _law_mf_position_rhs(
             )
             if fires:
                 value = bounce
-                w = 1.0
+                verdict = False
+        value = row_metadata.rhs_tag(value, verdict)
     elif kind == row_laws.ROW_FRICTION:
         # The scene's friction rows carry a unit beta: phi is the anchor's gain times its displacement.
-        value, w = row_laws.row_rhs(kind, phi, 1.0, target, inv_dt, 1.0, 0.0, 0.0, 1.0)
+        value, verdict = row_laws.row_rhs(kind, phi, 1.0, target, inv_dt, 1.0, 0.0, 0.0)
     rhs[world, i] = value
-    row_w[world, i] = w
+    soft[world, i] = wp.where(verdict, 1, 0)
 
 
 @wp.kernel
@@ -289,7 +290,7 @@ def _law_row_beta(
 
 def test_contact_rhs_matches_mf_effective_mass_rhs(test, device):
     """Equal the free-body rows' rhs (``row_kernels.row_bias`` on their records, as their writers apply it): the contact law with its
-    bodies' depenetration cap and weights, from the incident velocity the walk summed."""
+    bodies' depenetration cap and verdicts, from the incident velocity the walk summed."""
     rng = np.random.default_rng(13)
     worlds, rows = 8, 48
     layout = _mf_layout(rng, worlds, rows)
@@ -305,7 +306,6 @@ def test_contact_rhs_matches_mf_effective_mass_rhs(test, device):
         "mf_row_restitution": restitution,
         "has_target_velocity": 1,
         "pgs_beta": 0.2,
-        "contact_w": 0.8,
         "dt": 1.0 / 60.0,
         "contact_speculative_scale": 0.9,
         "restitution_velocity_threshold": 0.2,
@@ -333,7 +333,6 @@ def test_contact_rhs_matches_mf_effective_mass_rhs(test, device):
         target=target,
         restitution=restitution,
         rhs=np.zeros((worlds, rows), dtype=np.float32),
-        row_w=np.ones((worlds, rows), dtype=np.float32),
         first=row_lines(device),
     )
     call(
@@ -345,14 +344,7 @@ def test_contact_rhs_matches_mf_effective_mass_rhs(test, device):
         world_constraint_count=np.full(worlds, rows, dtype=np.int32),
         max_constraints=rows,
         lanes=rows,
-        bias=row_bias(
-            shared["dt"],
-            shared["contact_speculative_scale"],
-            shared["contact_w"],
-            shared["restitution_velocity_threshold"],
-            1,
-            0,
-        ),
+        bias=row_bias(shared["dt"], shared["contact_speculative_scale"], shared["restitution_velocity_threshold"], 0),
         **shared,
     )
     law = call(
@@ -360,13 +352,14 @@ def test_contact_rhs_matches_mf_effective_mass_rhs(test, device):
         (worlds, rows),
         device,
         rhs=np.zeros((worlds, rows), dtype=np.float32),
-        row_w=np.zeros((worlds, rows), dtype=np.float32),
+        soft=np.zeros((worlds, rows), dtype=np.int32),
         mf_J_a=shared["mf_Z_a"],
         mf_J_b=shared["mf_Z_b"],
         **shared,
     )
     reference_rhs, law_rhs = records.rhs.numpy(), law["rhs"].numpy()
-    np.testing.assert_array_equal(records.row_w.numpy(), law["row_w"].numpy())
+    contact = kind == 0
+    np.testing.assert_array_equal(reference_rhs.view(np.int32)[contact] & 1, law["soft"].numpy()[contact])
     magnitude = np.abs(phi) * 60.0 + np.abs(target)
     test.assertLessEqual(
         unified("mf rhs (row_bias)", reference_rhs.ravel(), law_rhs.ravel(), magnitude.ravel(), 2.0),
@@ -384,7 +377,7 @@ def _law_restitution_matrix_free(
     dt: float,
     restitution_velocity_threshold: float,
     rhs: wp.array2d[float],
-    row_w: wp.array2d[float],
+    soft: wp.array2d[int],
 ):
     world, i = wp.tid()
     if world_row_type[world, i] != row_laws.ROW_CONTACT:
@@ -400,12 +393,13 @@ def _law_restitution_matrix_free(
         restitution_velocity_threshold,
     )
     if fires:
-        rhs[world, i] = bounce
-        row_w[world, i] = 1.0
+        rhs[world, i] = row_metadata.rhs_tag(bounce, False)
+        soft[world, i] = 2
 
 
 def test_restitution_matches_matrix_free_restitution(test, device):
-    """Rebound exactly the rows the restitution law selects, with the same rhs bits, and leave the rest their bias."""
+    """Rebound exactly the rows the restitution law selects, with the same rhs bits (tagged rigid), and leave the rest
+    their bias."""
     rng = np.random.default_rng(16)
     worlds, rows = 8, 32
     phi, kind, beta, target = _rows(rng, worlds, rows)
@@ -426,11 +420,10 @@ def test_restitution_matches_matrix_free_restitution(test, device):
         max_constraints=rows,
         lanes=rows,
         world_row_beta=beta,
-        bias=row_bias(common["dt"], 1.0, 0.5, common["restitution_velocity_threshold"], 1, 0),
+        bias=row_bias(common["dt"], 1.0, common["restitution_velocity_threshold"], 0),
         mf_constraint_count=np.zeros(worlds, dtype=np.int32),
         owned_rows_le=0,
         world_rhs=np.zeros((worlds, rows), dtype=np.float32),
-        world_row_w=np.zeros((worlds, rows), dtype=np.float32),
         **common,
     )
     bias = call(
@@ -445,14 +438,14 @@ def test_restitution_matches_matrix_free_restitution(test, device):
         bias_scale=1.0,
         contact_speculative_scale=1.0,
         limit_speculative_scale=1.0,
-        contact_w=0.5,
         rhs=np.zeros((worlds, rows), dtype=np.float32),
-        row_w=np.zeros((worlds, rows), dtype=np.float32),
+        soft=np.zeros((worlds, rows), dtype=np.int32),
     )
-    law = call(_law_restitution_matrix_free, (worlds, rows), device, rhs=bias["rhs"], row_w=bias["row_w"], **common)
+    law = call(_law_restitution_matrix_free, (worlds, rows), device, rhs=bias["rhs"], soft=bias["soft"], **common)
     test.assertFalse(mismatches(out["world_rhs"].numpy(), law["rhs"].numpy()).any())
-    test.assertFalse(mismatches(out["world_row_w"].numpy(), law["row_w"].numpy()).any())
-    test.assertTrue((out["world_row_w"].numpy() == 1.0).any())
+    fired = law["soft"].numpy() == 2
+    test.assertTrue(fired.any())
+    test.assertFalse((out["world_rhs"].numpy().view(np.int32)[fired] & 1).any())
 
 
 @wp.kernel

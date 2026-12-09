@@ -12,9 +12,10 @@ from functools import cache
 import warp as wp
 
 from ....core.memory import Buffer, Place, Staging
-from ..device_preludes import SHARED_STORAGE, dual_native, lane_group, substitute
+from ..device_preludes import CPU_MATH, SHARED_STORAGE, dual_native, lane_group, substitute
 from ..row_laws import LINK_ROWS
-from ..row_records import UNIT_LINK, UNIT_MIMIC, UNIT_SHIFT
+from ..row_metadata import keep_verdict
+from ..row_records import UNIT_CONTACT, UNIT_LINK, UNIT_MIMIC, UNIT_SHIFT
 from .fields import Preelim
 
 # The bilateral rows of a linked component of trees (:mod:`.body_cut`), its mimics and its links, form a block ``B``:
@@ -192,7 +193,8 @@ $stage
                     ri -= along * q[keep[k]];
                 }
             }
-            r[i] = ri;
+            // A contact row's corrected rhs keeps its law's verdict (row_metadata.rhs_tag).
+            r[i] = kind == $contact ? $retag : ri;
             float norm = 0.0f;
             for (int e = 0; e < S; ++e) norm += zi[e] * zi[e];
             d[i] = norm + cfm;
@@ -220,10 +222,10 @@ def close_world(
     line of global memory in ``lines``, with the same arithmetic in the same order."""
     staging = closure_staging(capacity, entries, block)
     if place is Place.SHARED:
-        stage, preludes = staging.declarations(), (lane_group("lanes"), SHARED_STORAGE)
+        stage, preludes = staging.declarations(), (lane_group("lanes"), SHARED_STORAGE, CPU_MATH)
     else:
         stage = f"    float* const {CLOSURE_ROWS} = lines.data + (size_t)world * lines.shape[1];"
-        preludes = (lane_group("lanes"),)
+        preludes = (lane_group("lanes"), CPU_MATH)
     source = substitute(
         _CLOSE,
         capacity=int(capacity),
@@ -234,6 +236,8 @@ def close_world(
         shift=int(UNIT_SHIFT),
         link=int(UNIT_LINK),
         mimic=int(UNIT_MIMIC),
+        contact=int(UNIT_CONTACT),
+        retag=keep_verdict("ri", "r[i]"),
         mimics=int(bool(mimic_blocks)),
         least=int(closure_lanes(entries)),
     )

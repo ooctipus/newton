@@ -26,11 +26,9 @@ from .contact_laws import (
     jacobian_entry,
 )
 from .device_preludes import (
-    lane_any,
     lane_ballot,
     lane_below,
     lane_count,
-    lane_first,
     lane_index,
     lane_last,
     lane_match,
@@ -43,6 +41,7 @@ from .device_preludes import (
 )
 from .friction_patches import FrictionPatches, patch_spin_rows, region_normal
 from .row_laws import (
+    CONTACT_PUSH_OUT,
     authored_contact_law,
     contact_capped_beta,
     contact_depenetration_cap,
@@ -196,8 +195,8 @@ def _admit_contact(
             cap = contact_depenetration_cap(
                 wp.where(responds_a, body_a, -1), wp.where(responds_b, body_b, -1), data.max_depenetration_velocity
             )
-            beta = contact_capped_beta(phi, data.beta, cap, data.dt)
-            bias, _row_w = contact_rhs(phi, beta, 0.0, 1.0 / data.dt, 1.0, data.speculative_scale, 1.0)
+            beta = contact_capped_beta(phi, CONTACT_PUSH_OUT, cap, data.dt)
+            bias, _soft = contact_rhs(phi, beta, 0.0, 1.0 / data.dt, 1.0, data.speculative_scale)
             mu, restitution = contact_materials(
                 data.shape0[c], data.shape1[c], data.material_mu, data.material_restitution
             )

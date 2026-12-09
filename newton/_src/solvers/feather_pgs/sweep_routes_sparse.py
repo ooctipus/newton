@@ -188,7 +188,6 @@ class SparseSweep(SweepConfig):
             "local_factors": bool(self.local_factors),
             "carried": bool(self.carried),
             "torsion": bool(self.torsion),
-            "weighted": bool(self.weighted),
             "material": bool(self.material),
         }
         for field, value in resolved.items():
@@ -218,7 +217,6 @@ class SparseSweep(SweepConfig):
         suffix += f"_lanes{self.lanes}" if self.lanes != 32 else ""
         suffix += "_local_factors" if self.local_factors else ""
         suffix += "_carried" if self.carried else ""
-        suffix += "_weighted" if self.weighted else ""
         suffix += "_material" if self.material else ""
         suffix += "_torsion" if self.torsion else ""
         rows, dofs, support = self.max_constraints, self.max_world_dofs, self.max_row_dofs

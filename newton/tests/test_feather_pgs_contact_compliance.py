@@ -156,7 +156,6 @@ def run_native_hydro_fixture(*, articulated=True):
                 contact_compliance=enabled,
                 enable_restitution=False,
                 pgs_iterations=128,
-                pgs_contact_regularization=0.0,
                 dense_max_constraints=2048,
                 mf_max_constraints=32 if articulated else 2048,
                 pgs_beta=0.05,

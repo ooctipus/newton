@@ -476,8 +476,8 @@ its entries."""
 
 
 @cache
-def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
-    """The slot staging kernel of the laws (``weighted``: contact rows step by their weights, a constant of the plan
+def stage_slots(material: bool, split: bool = False) -> wp.Kernel:
+    """The slot staging kernel of the laws (``material``: an authored contact row steps by its stored weight, a constant of the plan
     that every sweep compiles in, :class:`.sweep.RowLaws`) and of the line's record form (``split``,
     :func:`.row_metadata.split_records`: a free row's record holds its parent in a word of its last quad)."""
     free_words = record_words(True, split)
@@ -534,11 +534,11 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
                 for k in range(12):
                     slot_data[data + (r * 12 + k) * need + p] = 0.0
         entries = layout_rows * 12
-        # The normal row's weight moves with its gap where the laws are weighted; it is 1 elsewhere.
+        # The normal row's stored weight (an authored material's) where the laws have material contacts; 1 elsewhere.
         weight = float(1.0)
-        if wp.static(weighted):
+        if wp.static(material):
             weight = mf_row_w[mf_line, body_base + row]
-        if wp.static(weighted) or not kept:
+        if wp.static(material) or not kept:
             slot_data[data + (entries + 1) * need + p] = weight
         if kept:
             return
@@ -609,17 +609,17 @@ def stage_slots(weighted: bool, split: bool = False) -> wp.Kernel:
         the :class:`SlotLayout` of units of at most ``layout_rows`` rows.
 
         A unit stages only what its rows hold: its pair's friction coefficient when it has a friction pair, its spin row's
-        when it has one, and its normal row's weight from ``mf_row_w`` only where the laws are weighted; otherwise the
+        when it has one, and its normal row's weight from ``mf_row_w`` only where the laws have material contacts; otherwise the
         solver binds a one-element stand-in for the weights, and the row's weight is 1.
         The coefficients, weights and packed rows are the line's, the free bodies' row ``i`` at its body base plus
         ``i``; a
         row's twelve entries in the sides layout (:func:`.sweep_routes.free_body_rows`): a capable world holds two
         free bodies, so its line holds twelve (:func:`capable_worlds`, asserted at the plan by :class:`ColoredUnits`).
 
-        A unit's type and parent words, coefficients, weight where the laws are not weighted, zero spin row and patch
+        A unit's type and parent words, coefficients, weight where the laws have no material contacts, zero spin row and patch
         ring are its collision pass's: a slot staged at an earlier step of the pass (``slot_staged[0]``) keeps them and
         takes each row's moving words alone (its entries, inverse diagonal and right-hand side, and its weight where
-        weighted); a slot staged anew records it (``slot_staged[1]``).
+        the laws have material contacts); a slot staged anew records it (``slot_staged[1]``).
         """
         item, p = wp.tid()
         if item >= colored_count[0]:
@@ -1812,7 +1812,7 @@ class ColoredUnits:
         worlds: The capable worlds, in world order: slot ``k`` holds world ``worlds[k]``.
         rule: Which of them take the colored mapping at a pack (:class:`ColoredRule`).
         torsion: Contact torsion: a unit's spin row follows its friction pair (:func:`slot_layout`).
-        weighted: The laws' weighted rows: a unit stages its normal row's weight (:func:`stage_slots`).
+        material: The laws have material contacts: a unit stages its normal row's stored weight (:func:`stage_slots`).
         claims: The step's claims (:attr:`.sweep_plan.Sweep.claims`).
         buckets: Its candidate and colored buckets and the general sweep's first cost class.
         world_cost: The bits of each world's own cycles in the general sweep's last call (its cost class).
@@ -1838,7 +1838,7 @@ class ColoredUnits:
         worlds,
         rule: ColoredRule = COLORED_RULE,
         torsion: bool = False,
-        weighted: bool = False,
+        material: bool = False,
         claims: Queue,
         buckets: tuple[int, int, int],
         world_cost: wp.array,
@@ -1911,7 +1911,7 @@ class ColoredUnits:
         # The free rows' records, packed or split (row_metadata.split_records): the builder, the count and the stage
         # read either.
         self.free_words = record_words(True, bool(split))
-        self.stage_kernel = stage_slots(bool(weighted), bool(split))
+        self.stage_kernel = stage_slots(bool(material), bool(split))
         self.build_kernel = build_units_kernel(
             self.mf_rows,
             int(dofs),
@@ -1944,7 +1944,7 @@ class ColoredUnits:
     ) -> None:
         """Build each candidate world's units and colors, claim it for the colored mapping or the general one where a
         row of it can act (``world_acts``), and stage the colored worlds' rows by color slot (the row weights
-        ``mf_row_w`` only where the laws are weighted: :func:`stage_slots`). Both launches walk their bucket on a grid
+        ``mf_row_w`` only where the laws have material contacts: :func:`stage_slots`). Both launches walk their bucket on a grid
         of its capacity, the slots. The units and colors are a function of the contact set, a collision pass's: a later
         step of the pass (``pass_words[0]``, :data:`.placement.CONTACT_PASS`) keeps them and their form and only claims,
         stages and builds the colored worlds' dense rows' runs (``constraint_count`` rows a world, their ``row_sides``),

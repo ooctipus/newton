@@ -17,6 +17,7 @@ import warp as wp
 from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import sweep_routes
 from newton._src.solvers.feather_pgs.factor.walk import unpack_walk_records
+from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT
 from newton._src.solvers.feather_pgs.row_metadata import HEADER_WORDS, record_layout
 from newton._src.solvers.feather_pgs.sweep import sweep_kernel
 from newton.tests.feather_pgs_law_harness import chain_walk, free_body_Z, free_rows, one_world
@@ -61,22 +62,26 @@ def _pack(dof_a: int, inverse: float, rhs: float, kind: int, parent: int) -> tup
     return (dof_a << 16) | 0xFFFF, int(as_int[0]), int(as_int[1]), int(word)
 
 
-def sweep_free_body_rows(
-    device, Z, rhs, types, parents, mu, *, impulses=None, weights=None, regularize=False, iterations=300
-):
+def sweep_free_body_rows(device, Z, rhs, types, parents, mu, *, impulses=None, soft=None, iterations=300):
     """Sweep one world's free-body rows on one free body through the general sweep and return their impulses.
 
     The body has a unit mass factor, so its rows' whitened entries ``Z`` (``[row, 6]``) act on its velocity directly
     and the rows' Delassus block is ``Z Z^T``; each row stores the inverse of its diagonal ``|Z_i|^2`` (zero for an
     empty row). The sweep starts from ``impulses`` (zero by default) and their velocity change ``Z^T impulses`` in the
-    walk's ``du``, as the warm start's seed pass leaves it (``carried``), so a row's residual is ``(Z Z^T impulses)_i + rhs_i``. ``weights`` are the rows' regularization weights,
-    which a ``regularize`` sweep (weighted laws) steps by. Contact rows have no parent; a friction row's parent is its normal row.
+    walk's ``du``, as the warm start's seed pass leaves it (``carried``), so a row's residual is ``(Z Z^T impulses)_i + rhs_i``. A contact row's rhs word carries its verdict
+    (:func:`.row_metadata.rhs_tag`): ``soft`` (rigid by default) steps it by the soft law's weight. Contact rows have no parent; a friction row's parent is its normal row.
     """
     Z = np.asarray(Z, np.float32)
     # The row store's line: 8 dense rows (none live), then the free bodies' from row 8.
     rows, capacity, dense = len(Z), 8, 8
     impulses = np.zeros(rows, np.float32) if impulses is None else np.asarray(impulses, np.float32)
     diag = np.sum(Z.astype(np.float64) ** 2, axis=1)
+    # Each contact row's rhs word tagged with its verdict (its lowest bit: 1 soft).
+    bits = np.asarray(rhs, np.float32).view(np.int32).copy()
+    verdict = np.zeros(rows, bool) if soft is None else np.asarray(soft, bool)
+    contact = np.asarray(types) == ROW_CONTACT
+    bits[contact] = (bits[contact] & ~1) | verdict[contact].astype(np.int32)
+    rhs = bits.view(np.float32)
     inverse = np.where(diag > 0.0, 1.0 / np.where(diag > 0.0, diag, 1.0), 0.0)
     # The line's records from row 0 (the dense rows' metadata streams), the free bodies' from the dense capacity.
     free, words = record_layout(0, dense, dense + capacity)
@@ -107,7 +112,6 @@ def sweep_free_body_rows(
         "body_base": wp.array((dense,), dtype=wp.int32, device=device),
         "packed_Z": wp.array(packed, device=device),
         "world_row_mu": per_row(mu),
-        "world_row_w": per_row(np.ones(rows) if weights is None else weights),
         # The body's unit factor as a walk: the sweep starts from walk.du, the impulses' change, and adds its own.
         "walk": walk,
         "iterations": int(iterations),
@@ -121,7 +125,6 @@ def sweep_free_body_rows(
             str(wp.get_device(device).arch),
             places=sweep_routes.RowPlaces(Place.STREAMED),
             carried=True,
-            weighted=regularize,
         )
     )
     arguments = {arg.label: arg for arg in kernel.adj.args}

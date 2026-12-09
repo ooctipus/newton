@@ -223,7 +223,7 @@ def parent_wrenches(solver, state_in, state_out, contacts, body_parent_f: wp.arr
         from .contact_input import bind as bind_contact_input  # noqa: PLC0415
         from .friction_patches import patch_row_law  # noqa: PLC0415
 
-        data = bind_contact_input(solver, forest_in, solver.factor, contacts, dt, 1.0)
+        data = bind_contact_input(solver, forest_in, solver.factor, contacts, dt)
         wp.launch(
             contact_row_wrenches,
             dim=contacts.rigid_contact_max,

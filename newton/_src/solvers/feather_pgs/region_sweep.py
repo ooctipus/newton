@@ -96,7 +96,8 @@ from .region_laws import (
 )
 from .row_build import contact_gap_rate, member_contact_row, member_row_law
 from .row_kernels import RowBias, row_bias_words
-from .row_laws import ROW_CONTACT, ROW_TORSION, contact_restitution_rhs
+from .row_laws import CONTACT_SOFT_G, ROW_CONTACT, ROW_TORSION, contact_restitution_rhs
+from .row_metadata import rhs_soft
 from .row_records import DenseRows, row_sides
 from .sweep_levels import level_pass
 from .tree_scan import indent_text
@@ -1063,9 +1064,9 @@ def member_laws(rows: DenseRows, bias: RowBias, data: ContactInput, law: PatchRo
     # A step that holds its collision pass's rows and regions holds their kinds (.placement.CONTACT_PASS).
     if data.writes[0, data.world[c]] == 0:
         rows.row_type[line, slot] = ROW_CONTACT
-    phi, beta, target, restitution = member_row_law(data, law, frame, c, 0, False)
+    phi, beta, target, restitution = member_row_law(data, law, frame, c, 0)
     for row in range(1, count):
-        row_phi, row_beta, row_target, row_restitution = member_contact_row(data, law, frame, c, row, False)
+        row_phi, row_beta, row_target, row_restitution = member_contact_row(data, law, frame, c, row)
         row_bias_words(rows, bias, line, slot + row, 0.0, row_phi, row_beta, row_target, row_restitution)
     return phi, beta, target, restitution
 
@@ -1270,10 +1271,9 @@ def fill_region_member(
     eps = float(0.0)
     if bias.material != 0:
         eps = rows.row_eps[line, j]
-    if eps == 0.0 and bias.weighted != 0:
-        weight = rows.row_w[line, j]
-        if weight < 1.0:
-            eps = -(1.0 / weight - 1.0)
+    if eps == 0.0 and rhs_soft(rows.rhs[line, j]):
+        # A soft candidate (its rhs word's verdict, :func:`.row_metadata.rhs_soft`) takes the relative compliance g.
+        eps = -CONTACT_SOFT_G
     if eps < 0.0:
         row = wp.vec3(1.0, a1, a2)
         eps = -eps * wp.dot(row, reg_wnn[g] * row)
@@ -2761,7 +2761,7 @@ class Regions:
             device=device,
         )
         rows, bias = bind_dense_rows(placement), solver.laws.bias(self.options, dt)
-        data = bind_contact_input(solver, state_in, self.factor, contacts, dt, 1.0)
+        data = bind_contact_input(solver, state_in, self.factor, contacts, dt)
         mf_max, pitch = int(placement.mf_max_constraints), int(placement.line_rows)
         # Sized for the pool's launch rows: a capture's replays run them at the live count (ContactPool.launch).
         threads = min(pool.launch_rows(), _THREAD_CAP)

@@ -12,9 +12,6 @@ from typing import Any, Literal
 
 from .solve_policy import SOLVE_READOUTS
 
-MAX_CONTACT_REGULARIZATION = 1.0e6
-"""The largest ``pgs_contact_regularization``: larger values are not numerically useful in the float32 solve."""
-
 
 def _finite_nonnegative(value: float) -> bool:
     return math.isfinite(value) and value >= 0.0
@@ -27,7 +24,6 @@ _NUMBER_RULES = (
     ("same_articulation_contact_gap_gate", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("articulation_pair_contact_gap_gate", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("joint_limit_activation_gap", float, lambda value: value >= 0.0, "must be non-negative or inf", False),
-    ("pgs_contact_regularization", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("restitution_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("sleep_velocity_threshold", float, _finite_nonnegative, "must be finite and non-negative", False),
     ("substeps", int, lambda value: value >= 1, "must be positive", False),
@@ -138,8 +134,7 @@ def check_options(init, options: Mapping[str, Any], *, contact_identity: bool):
         contact_identity: Whether the steps' contacts carry identity.
 
     Raises:
-        ValueError: naming the first option, in table order, that is not admissible, or a regularization above
-            :data:`MAX_CONTACT_REGULARIZATION`.
+        ValueError: naming the first option, in table order, that is not admissible.
         TypeError: for ``diagnostics`` that is neither ``None`` nor a :class:`Diagnostics`.
     """
     checked = {}
@@ -152,11 +147,6 @@ def check_options(init, options: Mapping[str, Any], *, contact_identity: bool):
             raise ValueError(message) from exc
         if not admits(checked[name]):
             raise ValueError(message)
-    if checked["pgs_contact_regularization"] > MAX_CONTACT_REGULARIZATION:
-        raise ValueError(
-            f"pgs_contact_regularization must be at most {MAX_CONTACT_REGULARIZATION:g}; "
-            "larger values are not numerically useful in the float32 solve"
-        )
     checked.update({name: bool(options[name]) for name in _BOOLEANS})
     diagnostics = options["diagnostics"]
     if diagnostics is None:

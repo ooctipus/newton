@@ -49,7 +49,7 @@ from .law_source import law_preludes
 from .projection_laws import CONE_LAW, PROJECTION_LAW, RECORD_LAW
 from .response_operator import Lanes, ResponseOperator, Velocity
 from .row_inputs import RowArgument
-from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
+from .row_laws import CONTACT_SOFT_W, ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
 from .row_metadata import (
     RECORDS,
     load_row_record,
@@ -57,7 +57,9 @@ from .row_metadata import (
     record_parent,
     record_word,
     record_words,
+    soft_bit,
     split_word,
+    staged_rhs,
     unpack_mf_header,
     validate_record_rows,
 )
@@ -487,7 +489,7 @@ class WorldRows:
             kind = record_kind(f"world_row_type.data[{at}]", "-1" if self.split else parent)
             words = {
                 1: f"__float_as_int(world_diag.data[{at}])",
-                2: f"__float_as_int(rhs_bias.data[{at}] + row_incident.data[{at}])",
+                2: staged_rhs(f"rhs_bias.data[{at}]", f"row_incident.data[{at}]", f"world_row_type.data[{at}]"),
                 3: kind,
                 5: f"__float_as_int(world_row_mu.data[{at}])",
             }
@@ -720,7 +722,7 @@ class StagedRows:
             (f"{pad}bool staged_triples = false;\n" if self.triples else "")
             + f"{pad}for (int i = {lane}; i < {count}; i += {width}) {{\n"
             f"{pad}    s_impulse[i] = world_impulses.data[{line} + i];\n"
-            f"{pad}    s_rhs[i] = rhs_bias.data[{line} + i] + row_incident.data[{line} + i];\n"
+            f"{pad}    s_rhs[i] = __int_as_float({staged_rhs(f'rhs_bias.data[{line} + i]', f'row_incident.data[{line} + i]', f'world_row_type.data[{line} + i]')});\n"
             f"{diagonal}{triple}{pad}    s_type[i] = {kind};\n"
             f"{pad}}}{present}"
         )
@@ -741,10 +743,10 @@ class RowLaws:
     """The physics a sweep's rows obey, beyond each row kind's projection.
 
     Args:
-        regularize: Contact rows take their regularization weight (the laws are weighted): a constant of the step's
-            laws, compiled into every sweep.
+        regularize: Contact rows step by their weights (:func:`soft_weight`, :func:`row_weight`): every sweep's but the
+            joint limits' alone.
         material: Material contacts exist: a contact row of compliance ``eps > 0`` takes the weight ``d / (d + eps)``
-            from the diagonal the placement forms (:func:`row_weight`), its stored one otherwise.
+            from the diagonal the placement forms, an authored one its stored weight (:func:`row_weight`).
         torsion: Spin rows may follow friction pairs (:func:`spin_row`): the row loops skip the spin rows, and a
             pair's visit solves the friction triple, the pair and its contact's spin row (if any) on their elliptic
             cone (:func:`friction_pair`).
@@ -757,20 +759,32 @@ class RowLaws:
     policy: SolvePolicy = DEFAULT_POLICY
 
 
-def row_weight(weight: str, eps: str, diagonal: str) -> str:
-    """A contact row's regularization weight: ``d / (d + eps)`` for a material row of compliance ``eps > 0`` and
-    diagonal ``d``, else its stored ``weight`` (the relative option's ``1 / (1 + g)``, or 1).
+SOFT_WEIGHT = f"{float(CONTACT_SOFT_W)!r}f"
+"""A soft contact row's weight (:data:`.row_laws.CONTACT_SOFT_W`), a native literal."""
+
+
+def soft_weight(rhs: str) -> str:
+    """A contact normal's weight from the verdict its rhs word ``rhs`` carries (:func:`.row_metadata.rhs_soft`): the
+    soft law's (:data:`SOFT_WEIGHT`), or 1 for a rigid row."""
+    return f"({soft_bit(rhs)} ? {SOFT_WEIGHT} : 1.0f)"
+
+
+def row_weight(law: str, eps: str, diagonal: str, stored: str) -> str:
+    """A contact row's weight where the laws have material contacts: ``d / (d + eps)`` for a material row of
+    compliance ``eps > 0`` and diagonal ``d``, an authored one's ``stored`` weight (``eps < 0``), else its law's
+    weight ``law`` (:func:`soft_weight`).
 
     The regularized step (:func:`.projection_laws.regularized_delta`) with ``d / (d + eps)`` is the material row's
     exact Gauss-Seidel step, ``-(r + eps lambda) / (d + eps)``, whichever diagonal the placement forms. Emitted only
     where the laws have material contacts, so no other sweep's text changes.
     """
-    return f"({eps} > 0.0f ? ({diagonal}) / (({diagonal}) + {eps}) : {weight})"
+    return f"({eps} > 0.0f ? ({diagonal}) / (({diagonal}) + {eps}) : ({eps} < 0.0f ? {stored} : {law}))"
 
 
-def weight_arguments(weighted: bool) -> tuple[RowArgument, ...]:
-    """The operands a sweep whose ABI holds no row weights takes once its laws are weighted: the rows' weights."""
-    return (RowArgument("world_row_w", wp.array2d[float]),) if weighted else ()
+def weight_arguments(material: bool) -> tuple[RowArgument, ...]:
+    """The operands a sweep whose ABI holds no row weights takes once its laws have material contacts: the rows'
+    stored weights (an authored material's)."""
+    return (RowArgument("world_row_w", wp.array2d[float]),) if material else ()
 
 
 def material_arguments(material: bool) -> tuple[RowArgument, ...]:
@@ -831,7 +845,7 @@ class RowContext:
 
     The expressions are native code at the row index ``row``; ``kind`` is a
     local the block has already declared, or a known kind. Only friction rows read a row's friction coefficient,
-    parent and patch ring (``mu``, ``parent``, ``ring_load``), and only weighted laws its weight.
+    parent and patch ring (``mu``, ``parent``, ``ring_load``), and only laws with material contacts its stored weight.
     """
 
     row: str
@@ -998,9 +1012,9 @@ def row_update(ctx: RowContext, laws: RowLaws, *, residual: str, pad: str) -> st
     ]
     step = diag.step("residual", row)
     if laws.regularize:
-        weight = ctx.weight(row)
+        weight = soft_weight(ctx.rhs(row))
         if laws.material:
-            weight = row_weight(weight, ctx.eps(row), diag.value(row))
+            weight = row_weight(weight, ctx.eps(row), diag.value(row), ctx.weight(row))
         lines += [
             f"float delta = {step};",
             f"if ({kind} == {ROW_CONTACT})",
@@ -1778,9 +1792,9 @@ def ring_visit(rows: WorldRows, op, laws: RowLaws, *, end: str, pad: str) -> str
     step = diagonal.step("residual", "row")
     regularized = []
     if laws.regularize:
-        weight = rows.weight("row")
+        weight = soft_weight(rows.rhs_of("row"))
         if laws.material:
-            weight = row_weight(weight, rows.eps("row"), "rdenom")
+            weight = row_weight(weight, rows.eps("row"), "rdenom", rows.weight("row"))
         regularized = [f"const float delta = ProjectionLaw::regularized_delta({step}, {weight}, old_impulse);"]
         step = "delta"
     change = diagonal.change("c", "row_bound", str(ROW_CONTACT), "row")
@@ -3286,15 +3300,16 @@ class JacobiRows:
     and a row whose formed diagonal is not positive is frozen once every lane has read the staged kinds (its lane's
     ``frozen``). The lane keeps its row's diagonal in a register (``row_diag``), which the exit law scales the row's
     impulse by; with ``types`` each row's constraint type is staged (``s_type``), which the trace names its change by.
-    With ``weighted`` the lane also keeps whether its row is a contact (``row_contact``), whose weight the weighted
-    Jacobi law reads (:func:`jacobi_sweeps`). Under ``torsion`` a contact's friction block is its pair and its spin
+    The lane also keeps whether its row steps by a weight (``row_contact``): a soft contact, its verdict decoded from
+    its staged rhs word (:func:`.row_metadata.rhs_soft`; a rebound the tier fires clears it), or with ``material`` a
+    material contact; the Jacobi law reads its weight (:func:`jacobi_sweeps`). Under ``torsion`` a contact's friction block is its pair and its spin
     row after it (contact torsion), else its pair.
     """
 
     capacity: int
     rows: str = "n_rows"
     types: bool = False
-    weighted: bool = False
+    material: bool = False
     torsion: bool = False
     group: VirtualLanes = BLOCK_THREADS
     """The block's lanes: CUDA's threads, or the CPU's virtual lanes (:meth:`registers`)."""
@@ -3340,7 +3355,6 @@ class JacobiRows:
     def registers(self) -> tuple[tuple[str, str], ...]:
         """Each lane's registers of its row: its diagonal, frozen flag and weight, its residual at zero impulse and
         step, and a sweep's update (:func:`jacobi_sweeps`)."""
-        weighted = (("int", "row_contact"), ("float", "row_w")) if self.weighted else ()
         floats = (
             "row_diag",
             "row_rhs",
@@ -3356,7 +3370,8 @@ class JacobiRows:
             *(("float", name) for name in floats),
             ("int", "frozen"),
             ("int", "row_joins"),
-            *weighted,
+            ("int", "row_contact"),
+            ("float", "row_w"),
         )
 
     @property
@@ -3388,6 +3403,7 @@ class JacobiRows:
         ``i``) and its kind, its diagonal formed later (:func:`jacobi_scale`). ``unilateral`` lists the row types that
         clamp at zero; under torsion a contact's spin row is of its friction pair's kind (stepped and projected with
         it)."""
+        material = " || world_row_eps.data[off_dense + i] != 0.0f" if self.material else ""
         friction = (
             f"row_type == {ROW_FRICTION} || row_type == {ROW_TORSION}"
             if self.torsion
@@ -3410,13 +3426,12 @@ class JacobiRows:
             "    s_kind[i] = kind;",
             "    s_step[i] = 1.0f;",
             "    s_type[i] = row_type;" if self.types else "",
-            f"    row_contact = row_type == {ROW_CONTACT};" if self.weighted else "",
+            f"    row_contact = row_type == {ROW_CONTACT} && ({soft_bit('s_rhs[i]')}{material});",
             "}",
         ]
         group = self.group
         lines.insert(0, group.declare("int", ("frozen", "0")))
-        if self.weighted:
-            lines.insert(0, group.declare("int", ("row_contact", "0")))
+        lines.insert(0, group.declare("int", ("row_contact", "0")))
         # The lane's own row's diagonal (a row each: the loop runs at most once per lane).
         lines.insert(0, group.declare("float", ("row_diag", "0.0f")))
         return indent("\n".join(line for line in lines if line), pad)
@@ -3775,19 +3790,17 @@ def jacobi_sweeps(rows: JacobiRows, op, laws: RowLaws, *, sweeps: int, pooled: b
     policy = laws.policy
     if policy.traces and not rows.types:
         raise ValueError("the trace names the Jacobi rows' changes by their staged types")
-    if laws.regularize and not rows.weighted:
-        raise ValueError("the weighted Jacobi law reads the weights of the contact rows its store marks")
     if laws.torsion != rows.torsion:
         raise ValueError("the Jacobi rows' friction blocks follow the laws' torsion")
     group = rows.group
     weight = ""
     if laws.regularize:
-        # The lane's row's weight, fixed through the sweeps: a contact's stored one, or a material contact's from the
-        # diagonal the tier formed (row_weight); 1 for every other row.
-        stored = rows.weight("lane")
+        # The lane's row's weight, fixed through the sweeps: a soft contact's, or a material contact's from the
+        # diagonal the tier formed or its stored one (row_weight); 1 for every other row.
+        law = SOFT_WEIGHT
         if laws.material:
-            stored = row_weight(stored, rows.eps("lane"), "row_diag")
-        weight = f"{pad}{group.declare('const float', ('row_w', f'row_contact ? {stored} : 1.0f'))}"
+            law = row_weight(law, rows.eps("lane"), "row_diag", rows.weight("lane"))
+        weight = f"{pad}{group.declare('const float', ('row_w', f'row_contact ? {law} : 1.0f'))}"
     inner = pad + "    "
     hot = inner + "    "
     change = Change("x_new - x_from", "row_bound", "s_type[i]" if rows.types else "-1", "row_inv_step")
@@ -3862,8 +3875,8 @@ class SweepConfig:
     """A sweep kernel's configuration: the switches a class's sweep is built from, frozen, so equal configurations
     are one kernel (:func:`sweep_kernel`).
 
-    Every configuration carries the row laws in force (:attr:`laws`: the solve policy, weighted rows, material
-    contacts and spin rows, from the options and the model, never from a route); each class's configuration adds
+    Every configuration carries the row laws in force (:attr:`laws`: the solve policy, material contacts and spin
+    rows, from the options and the model, never from a route); each class's configuration adds
     its own switches. A configuration declares what the factory reads of it: its native ABI (:attr:`ABI`, its
     first parameters the dispatch's), its native function's name (:attr:`NATIVE`), the kernel's name rendered from
     its fields (:attr:`name`), its body and working set (:meth:`source`), the wrapper's dispatch (:meth:`dispatch`),
@@ -3871,15 +3884,13 @@ class SweepConfig:
 
     Args:
         solve_policy: The solve policy: the readout beside the exit law.
-        weighted: Contact rows step by their regularization weights.
-        material: Material contacts step by their compliance's weights (they are weighted).
+        material: Material contacts step by their compliance's weights, authored ones by their stored weights.
         torsion: Spin rows may follow friction pairs.
         levels: The law of the configuration's leveled rows (:class:`LevelLaw`).
         active_rows: The enumeration: every row in slot order, or those selected at sweep entry (:func:`active_scan`).
     """
 
     solve_policy: SolvePolicy = DEFAULT_POLICY
-    weighted: bool = False
     material: bool = False
     torsion: bool = False
     levels: LevelLaw = LevelLaw()
@@ -3895,7 +3906,7 @@ class SweepConfig:
     @property
     def laws(self) -> RowLaws:
         """The row laws the configuration compiles."""
-        return RowLaws(regularize=self.weighted, material=self.material, torsion=self.torsion, policy=self.solve_policy)
+        return RowLaws(material=self.material, torsion=self.torsion, policy=self.solve_policy)
 
     @property
     def name(self) -> str:
@@ -3943,11 +3954,11 @@ class SweepConfig:
         return group_native(body, preludes=preludes, lanes=lanes)
 
     def law_operands(self) -> tuple[RowArgument, ...]:
-        """The operands the row laws add beyond the ABI: the rows' weights where the laws are weighted and the ABI
-        holds none, material contacts' compliance, and the solve policy's readout."""
+        """The operands the row laws add beyond the ABI: the rows' stored weights where the laws have material contacts
+        and the ABI holds none, material contacts' compliance, and the solve policy's readout."""
         holds_weights = any(name == "world_row_w" for name, _ in self.ABI)
         return (
-            *weight_arguments(self.weighted and not holds_weights),
+            *weight_arguments(self.material and not holds_weights),
             *material_arguments(self.material),
             *self.solve_policy.arguments,
         )

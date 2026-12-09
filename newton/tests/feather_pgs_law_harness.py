@@ -543,7 +543,7 @@ def twin_inputs(name: str, rng, n: int, device) -> dict:
             values[param] = rng.choice([60.0, 120.0, 1.0 / 7.0e-3, 240.0], n).astype(np.float32)
         elif param in ("dt",):
             values[param] = rng.choice([1.0 / 60.0, 1.0 / 120.0, 7.0e-3], n).astype(np.float32)
-        elif param in ("contact_w", "w"):
+        elif param in ("w",):
             values[param] = rng.choice([1.0, 0.5, 0.98, 0.25], n).astype(np.float32)
         elif annotation is wp.vec2:
             values[param] = rng.normal(size=(n, 2)).astype(np.float32)
@@ -666,11 +666,11 @@ STRUCT_ARGUMENTS = {
 _ROW_LINES = {}
 
 
-def row_bias(dt, speculative_scale, contact_w, restitution_threshold, weighted, material) -> row_kernels.RowBias:
+def row_bias(dt, speculative_scale, restitution_threshold, material) -> row_kernels.RowBias:
     """The rows' law's step parameters (:class:`.row_kernels.RowBias`)."""
     bias = row_kernels.RowBias()
-    bias.dt, bias.speculative_scale, bias.contact_w = dt, speculative_scale, contact_w
-    bias.restitution_threshold, bias.weighted, bias.material = restitution_threshold, int(weighted), int(material)
+    bias.dt, bias.speculative_scale = dt, speculative_scale
+    bias.restitution_threshold, bias.material = restitution_threshold, int(material)
     return bias
 
 
@@ -1423,7 +1423,6 @@ def plain_laws(**changes) -> Laws:
     """The row laws of a CUDA matrix-free solver with joint limits (the plain sweep), with
     ``changes``: the laws a stand-in solver of the admission tests carries."""
     laws = {
-        "regularized": False,
         "torsion": False,
         "compliance": False,
         "authored": False,

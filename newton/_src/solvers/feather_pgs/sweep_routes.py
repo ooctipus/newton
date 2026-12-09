@@ -3280,8 +3280,6 @@ class GeneralSweep(SweepConfig):
             raise ValueError("the general sweep's free bodies step in order or by exact levels (colored)")
         if self.colored and not self.free_rows:
             raise ValueError("the colored mapping sweeps the free bodies' run: it needs free_rows")
-        if self.material and not self.weighted:
-            raise ValueError("material contacts step by their weights: their sweeps are weighted")
         if self.formed not in ("inline", "ahead", "stage"):
             raise ValueError(
                 f"a sweep's dense friction records are formed inline, ahead or as the stage, got {self.formed}"
@@ -3379,7 +3377,6 @@ class GeneralSweep(SweepConfig):
             f"_s{self.max_row_dofs}"
             + self.places.suffix
             + ("_torsion" if self.torsion else "")
-            + ("_weighted" if self.weighted else "")
             + ("_material" if self.material else "")
             + ("_seeded" if self.seeded else "")
             + ("_carried" if self.carried else "")

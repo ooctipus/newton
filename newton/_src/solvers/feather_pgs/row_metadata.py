@@ -3,7 +3,10 @@
 
 """Shared packed dense and matrix-free row metadata contracts, and the row record the sweeps stream."""
 
-from .row_laws import ROW_KINDS
+import warp as wp
+
+from .device_preludes import CPU_MATH, dual_native
+from .row_laws import ROW_CONTACT, ROW_KINDS
 
 _RECORD_MAX_ROWS = 65535  # Parent values 0..65534; 0xffff encodes no parent.
 
@@ -181,6 +184,51 @@ def pack_moving_words(record: str) -> str:
         f"    {record}[{word}] = __float_as_int({value});"
         for word, value in zip(MOVING_WORDS, ("diagonal", "rhs", "key", "root"), strict=True)
     )
+
+
+# The soft verdict (:func:`.row_laws.contact_rhs`): a contact normal row's rhs word carries its row law's verdict in
+# its lowest bit (1: soft, a closed gap that does not rebound; 0: rigid). Every writer rewrites the rhs every substep
+# and every route reads it; the bit moves the value by at most one ulp, below its own rounding. Every store of a
+# contact's rhs at ``du = 0`` (its law's rhs plus its incident ``J v_hat``) re-tags it from its law's word.
+
+
+@wp.func_native(
+    dual_native(
+        "    const int b = __float_as_int(rhs);\n    return __int_as_float(soft ? (b | 1) : (b & ~1));\n",
+        preludes=(CPU_MATH,),
+    )
+)
+def rhs_tag(rhs: float, soft: bool) -> float:
+    """A contact normal's rhs word ``rhs`` with its verdict ``soft`` in its lowest bit."""
+    ...
+
+
+@wp.func_native(dual_native("    return (__float_as_int(rhs) & 1) != 0;\n", preludes=(CPU_MATH,)))
+def rhs_soft(rhs: float) -> bool:
+    """The verdict a contact normal's rhs word carries: whether it is soft."""
+    ...
+
+
+def soft_bit(rhs: str) -> str:
+    """The native verdict (``int``, 1: soft) a contact normal's rhs word ``rhs`` carries (:func:`rhs_soft`)."""
+    return f"(__float_as_int({rhs}) & 1)"
+
+
+def rigid_rhs(rhs: str) -> str:
+    """A contact normal's native rhs value ``rhs`` tagged rigid (:func:`rhs_tag`): a rebound a sweep fires."""
+    return f"__int_as_float(__float_as_int({rhs}) & ~1)"
+
+
+def keep_verdict(value: str, law: str) -> str:
+    """A native rhs ``value`` formed from a contact row's rhs word ``law``, re-tagged with that word's verdict."""
+    return f"__int_as_float((__float_as_int({value}) & ~1) | {soft_bit(law)})"
+
+
+def staged_rhs(law: str, incident: str, kind: str) -> str:
+    """The native bits of a row's rhs at ``du = 0``, its law's rhs word ``law`` plus its ``incident``; a contact
+    normal's (``kind``) re-tagged with its law word's verdict (:func:`rhs_tag`), every other row's as summed."""
+    plain = f"__float_as_int({law} + {incident})"
+    return f"({kind} == {ROW_CONTACT} ? (({plain} & ~1) | {soft_bit(law)}) : {plain})"
 
 
 RECORDS = "row_record.data"

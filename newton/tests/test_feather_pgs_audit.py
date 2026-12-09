@@ -12,6 +12,12 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs.audit import AUDIT_SLOTS
+from newton._src.solvers.feather_pgs.row_laws import (
+    CONTACT_MAX_PUSH_SPEED,
+    CONTACT_PUSH_OUT,
+    CONTACT_SOFT_G,
+    CONTACT_SOFT_W,
+)
 from newton.solvers import SolverFeatherPGS
 from newton.tests import feather_pgs_scenes as scenes
 from newton.tests import test_feather_pgs_conformance as conformance
@@ -240,9 +246,10 @@ class TestAudit(unittest.TestCase):
         scene = scenes.stewart_platform()
         with wp.ScopedDevice(self.device):
             model = scene.build(self.device)
+            # The soft law's push-out (pi / (pi + 2) of a gap a substep) converges in 64 sweeps here.
             solver = SolverFeatherPGS(
                 model,
-                pgs_iterations=16,
+                pgs_iterations=64,
                 pgs_beta=0.1,
                 dense_max_constraints=128,
                 enable_bilateral_preelimination=True,
@@ -265,17 +272,15 @@ class TestAudit(unittest.TestCase):
         self.assertLess(worst, 1.0e-4)
 
     def test_regularized_rows_carry_their_compliance(self):
-        """A regularized contact settles at ``r = 0`` only with its ``eps``; without it the gap would be the
+        """A soft contact settles at ``r = 0`` only with its ``eps``; without it the gap would be the
         ``sum eps lambda^2`` this asserts it is far below."""
-        solver, _state = _rollout(
-            _box_model(self.device), steps=240, pgs_contact_regularization=0.1, pgs_iterations=128
-        )
+        solver, _state = _rollout(_box_model(self.device), steps=240, pgs_iterations=128)
         audit = solver.read_audit()
         rows = line_rows(solver, 0)
         lam = solver.placement.impulses.numpy()[0, rows]
         normal = solver.placement.row_type.numpy()[0, rows] == 0
         diagonal = solver.placement.diag.numpy()[0, rows]
-        compliance = np.sum(0.1 * diagonal[normal] * lam[normal] ** 2)
+        compliance = np.sum(CONTACT_SOFT_G * diagonal[normal] * lam[normal] ** 2)
         self.assertGreater(compliance, 1.0e-6)
         self.assertLess(abs(float(audit["gap"][0])), 0.02 * compliance)
 
@@ -288,12 +293,15 @@ class TestAudit(unittest.TestCase):
                 self.assertLess(abs(float(audit["gap"][0])), 1.0e-5)
 
     def test_injected_work_prices_baumgarte(self):
-        """A 5 cm overlap at ``beta = 0.2``: the rows push at ``beta phi / h`` = 2.4 m/s, and ``W`` is the work."""
+        """A 5 cm overlap: the soft law's push-out ``beta phi / h`` is held to the 2 m/s cap, the soft rows take ``w`` of
+        it, and ``W`` is the work."""
         solver, _state = _rollout(_box_model(self.device, height=0.05, gap=0.1), steps=1, pgs_iterations=256)
         velocity = float(solver.v_out.numpy()[2])
         audit = solver.read_audit()
-        self.assertAlmostEqual(velocity, 0.2 * 0.05 / H, delta=0.05)
-        self.assertAlmostEqual(float(audit["work"][0]), velocity * velocity, delta=0.1)
+        self.assertGreater(CONTACT_PUSH_OUT * 0.05 / H, CONTACT_MAX_PUSH_SPEED)
+        self.assertAlmostEqual(velocity, CONTACT_SOFT_W * CONTACT_MAX_PUSH_SPEED, delta=0.05)
+        # The work the rows inject: their impulse (the velocity per unit mass) times the push-out speed they target.
+        self.assertAlmostEqual(float(audit["work"][0]), velocity * CONTACT_MAX_PUSH_SPEED, delta=0.1)
 
     def test_walked_rows_read_as_stored(self):
         """A world whose tier walks its rows' seeds reads them by the tier's walk, as the stored rows read: the same

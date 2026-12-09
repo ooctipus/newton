@@ -705,7 +705,6 @@ class DiagonalSweep(SweepConfig):
             f"sweep_sparse_diagonal_{int(self.max_constraints)}_{int(self.max_world_dofs)}_{int(self.dense_dofs)}"
             + ("_speculative_batches" if self.speculative_contact_batches else "")
             + ("_units" if self.levels.law == EXACT else "")
-            + ("_weighted" if self.weighted else "")
             + ("_material" if self.material else "")
             + ("_torsion" if self.torsion else "")
             + (f"_d{self.dense_floor}to{self.dense_rows or 'all'}" if self.dense_rows or self.dense_floor else "")

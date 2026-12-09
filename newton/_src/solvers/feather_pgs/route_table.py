@@ -94,8 +94,6 @@ class Pins:
 class Laws:
     """Axis 2: the row laws, from the physics options and the model (never from a route)."""
 
-    regularized: bool
-    """Contact rows step toward the hard law with a float32 weight below one (``pgs_contact_regularization``)."""
     torsion: bool
     """Spin rows may follow friction pairs: on a patch region with a footprint (one wrench a region), or on every
     friction contact under ``contact_torsion``; the sweeps read each contact's rows from the data."""
@@ -124,28 +122,21 @@ class Laws:
     def separable(self) -> bool:
         """Every row starts at zero and keeps it at a positive predictor residual, the residual the contacts'
         admission forms: the hard contact law, an authored material's, their friction and spin rows, position limits;
-        no warm start, relatively regularized or per-contact compliant contact,
-        mimic or eliminated row. (A weighted step from zero at a positive residual stays at zero; the admission forms
-        an authored row's residual by its law, :func:`.row_slots.contact_separates`.)"""
-        return self.verdicts and not (self.regularized or self.mimic or self.preelimination)
+        no warm start or per-contact compliant contact, mimic or eliminated row. (A soft step from zero at a positive
+        residual stays at zero; the admission forms an authored row's residual by its law,
+        :func:`.row_slots.contact_separates`.)"""
+        return self.verdicts and not (self.mimic or self.preelimination)
 
     @property
     def material(self) -> bool:
         """Contact normals may carry a compliance: a per-contact stiffness's, or an authored material's."""
         return self.compliance or self.authored
 
-    @property
-    def weighted(self) -> bool:
-        """Contact rows step by their weights: the relative regularization's, or a material contact's from its
-        compliance (every placement's sweep reads them)."""
-        return self.regularized or self.material
-
     @classmethod
     def build(cls, laws, options, model, *, preelimination: bool) -> Laws:
-        """Read the laws from the row laws' tables (:class:`.rows.RowLaws`: friction, regularization, torsion, mimic
-        and link plans), the options and the model, with the bilateral pre-elimination decision."""
+        """Read the laws from the row laws' tables (:class:`.rows.RowLaws`: friction, torsion, mimic and link plans),
+        the options and the model, with the bilateral pre-elimination decision."""
         return cls(
-            regularized=bool(laws.regularization_enabled),
             torsion=bool(laws.spin_rows),
             compliance=bool(options.contact_compliance),
             authored=bool(laws.authored_materials),
@@ -157,7 +148,7 @@ class Laws:
 
     def record(self) -> dict:
         """The laws as a JSON-compliant record, with the derived ones."""
-        return {**asdict(self), "material": self.material, "weighted": self.weighted}
+        return {**asdict(self), "material": self.material}
 
 
 @dataclass(frozen=True)

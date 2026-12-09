@@ -9,11 +9,10 @@ target and its stabilization. Every row builder and sweep that forms a row's
 
 * :func:`row_rhs` is the position-level law of every row type, the canonical
   form of :func:`.row_kernels.row_bias`: ``x * inv_dt`` with
-  ``inv_dt = 1 / dt``, the bias scaled by ``bias_scale``, a contact row's
-  regularization weight ``contact_w`` on Baumgarte rows only;
-* :func:`contact_rhs` is a contact normal row's law: Baumgarte correction of a
-  penetrating row and the speculative bias of a separated row, at a ``beta``
-  :func:`contact_capped_beta` holds to its bodies' depenetration speed;
+  ``inv_dt = 1 / dt``, the bias scaled by ``bias_scale``, and a contact row's verdict, soft or rigid;
+* :func:`contact_rhs` is a contact normal row's law, PhoenX's soft contact (:data:`CONTACT_PUSH_OUT`): a closed gap
+  pushed out by ``beta phi / dt`` and stepped soft (:data:`CONTACT_SOFT_W`), a separated row's speculative bias rigid,
+  at a ``beta`` :func:`contact_capped_beta` holds to its bodies' depenetration speed;
 * :func:`contact_material_rhs` is a material (compliant) contact normal's law:
   its spring-dashpot bias and its compliance ``eps``; :func:`authored_contact_law`
   gives an authored material's spring and dashpot per unit mass (MuJoCo's rule);
@@ -24,6 +23,9 @@ target and its stabilization. Every row builder and sweep that forms a row's
 The row kinds are the solver's constraint types (:data:`ROW_CONTACT` ...).
 """
 
+import math
+
+import numpy as np
 import warp as wp
 
 from ...core.types import MAXVAL
@@ -60,6 +62,23 @@ LINK_ROWS = wp.constant(6)
 
 CONTACT_END_GAP_SLOP = wp.constant(1.0e-6)
 """Gap within which a contact counts as reached: absorbs float32 residuals of rows that land exactly at contact."""
+
+# The contact law: Box2D v3's soft contact (PhoenX's) at the substep's Nyquist frequency, critically damped. A spring
+# of angular frequency w = pi / dt and damping ratio 1 integrated implicitly over the substep dt gives the bias rate
+# w / (2 zeta + w dt) and the mass scale w dt (2 zeta + w dt) / (1 + w dt (2 zeta + w dt)): a closed gap is pushed out
+# by pi / (pi + 2) of itself a substep and its row steps by the weight 1 / (1 + g), g = 1 / (pi (pi + 2)), toward the
+# hard law (the regularized step, :func:`.projection_laws.regularized_delta`). A speculative row (an open gap) and a
+# firing rebound stay rigid: the row law's verdict, carried in the contact row's rhs word
+# (:func:`.row_metadata.rhs_tag`).
+CONTACT_PUSH_OUT = wp.constant(float(np.float32(math.pi / (math.pi + 2.0))))
+"""A closed contact gap's push-out a substep: the contact normal row's Baumgarte ``beta``."""
+CONTACT_SOFT_G = wp.constant(float(np.float32(1.0 / (math.pi * (math.pi + 2.0)))))
+"""A soft contact row's relative compliance ``g``: its compliance ``g d`` on its diagonal ``d``."""
+CONTACT_SOFT_W = wp.constant(float(np.float32(1.0 / (1.0 + 1.0 / (math.pi * (math.pi + 2.0))))))
+"""A soft contact row's step weight ``1 / (1 + g)``."""
+CONTACT_MAX_PUSH_SPEED = 2.0
+"""A body's depenetration speed cap [m/s] where it declares none (PhoenX's): the default of
+``rigid_body_max_depenetration_velocity``."""
 
 SEPARATION_MARGIN = wp.constant(1.0e-5)
 SEPARATION_SCALE = wp.constant(2.0**-20)
@@ -99,7 +118,7 @@ def contact_restitution_rhs(
 
     ``relative_incident`` is the row's frozen incident velocity less its target. A
     firing row solves ``J v = -e u``: its ``rhs`` is ``-target + e u`` and its
-    regularization weight 1 (an impact is impulsive, not a spring).
+    verdict rigid (an impact is impulsive, not a spring).
     """
     fires = restitution > 0.0 and contact_restitution_fires(phi, relative_incident, dt, threshold)
     return fires, -target + restitution * relative_incident
@@ -113,23 +132,20 @@ def contact_rhs(
     inv_dt: float,
     bias_scale: float,
     speculative_scale: float,
-    contact_w: float,
-) -> tuple[float, float]:
-    """Return a contact normal row's ``rhs`` and its regularization weight.
+) -> tuple[float, bool]:
+    """Return a contact normal row's ``rhs`` and its verdict, whether it is soft.
 
-    A penetrating row (``phi <= 0``) takes the Baumgarte bias
-    ``bias_scale * beta * phi / dt`` and the weight ``contact_w``.
-    A separated row may close its gap during the step: it takes
-    ``speculative_scale * phi / dt``. Separated rows stay rigid.
+    A closed gap (``phi <= 0``) takes the Baumgarte bias ``bias_scale * beta * phi / dt`` and is soft: it steps by
+    :data:`CONTACT_SOFT_W`. A separated row may close its gap during the step: it takes ``speculative_scale * phi /
+    dt`` and stays rigid.
     """
     rhs = -target
-    row_w = float(1.0)
-    if phi <= 0.0:
+    soft = phi <= 0.0
+    if soft:
         rhs += bias_scale * beta * phi * inv_dt
-        row_w = contact_w
     else:
         rhs += speculative_scale * phi * inv_dt
-    return rhs, row_w
+    return rhs, soft
 
 
 @ROW_LAW.law
@@ -275,9 +291,8 @@ def row_rhs(
     bias_scale: float,
     contact_speculative_scale: float,
     limit_speculative_scale: float,
-    contact_w: float,
-) -> tuple[float, float]:
-    """Return a row's position-level ``rhs`` and regularization weight, by row kind.
+) -> tuple[float, bool]:
+    """Return a row's position-level ``rhs`` and whether it is soft (a contact's verdict), by row kind.
 
     * contact: :func:`contact_rhs`, its ``beta`` already capped (:func:`contact_capped_beta`);
     * friction (the anchor's tangential displacement), a contact's spin row (its twist displacement), mimic and link
@@ -286,14 +301,14 @@ def row_rhs(
     * other rows: ``-target`` only.
     """
     rhs = -target
-    row_w = float(1.0)
+    soft = False
     if kind == ROW_CONTACT:
-        rhs, row_w = contact_rhs(phi, beta, target, inv_dt, bias_scale, contact_speculative_scale, contact_w)
+        rhs, soft = contact_rhs(phi, beta, target, inv_dt, bias_scale, contact_speculative_scale)
     elif kind == ROW_FRICTION or kind == ROW_TORSION or kind == ROW_MIMIC or kind == ROW_LINK:
         rhs += bias_scale * beta * phi * inv_dt
     elif kind == ROW_JOINT_LIMIT:
         rhs = limit_rhs(phi, beta, target, inv_dt, bias_scale, limit_speculative_scale)
-    return rhs, row_w
+    return rhs, soft
 
 
 @ROW_LAW.law

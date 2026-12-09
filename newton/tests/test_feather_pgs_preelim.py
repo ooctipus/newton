@@ -407,7 +407,9 @@ class TestFeatherPGSPreeliminationCPU(unittest.TestCase):
                     state_0, state_1 = state_1, state_0
                 slot = solver.get_path_selection()["measurements"]["solve_readout"]["slots"][0]
                 self.assertEqual(slot["exhausted"], 0)
-                self.assertLess(slot["mean_sweeps"], 16.0)
+                # The soft contact law's push-out (pi / (pi + 2) of a gap a substep) takes the Stewart platform's
+                # loaded legs about 65 sweeps a solve (the rigid law at beta 0.2: under 16).
+                self.assertLess(slot["mean_sweeps"], 96.0)
 
     def test_cpu_pre_eliminates_the_closure(self):
         """Pre-eliminate the four-bar's closure on the CPU, whose matrix-free sweeps carry it as CUDA's do.

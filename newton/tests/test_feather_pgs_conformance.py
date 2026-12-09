@@ -1702,9 +1702,9 @@ def cuda_groups() -> list:
     ):
         warm = MF_COMPLIANCE.but("mf_compliance_warm_start")
         groups.append(Group(_physics(scene, "patch", iterations, "compliance", contact_compliance=True), ref, (warm,)))
-    # Every placement takes a contact row by its weight: the articulated scenes on stiff material contacts, and on
-    # rigid contacts under the relative regularization, through the routes that serve their topologies (the
-    # specialized placements' row laws against the reference's).
+    # Every placement takes a contact row by its weight: the articulated scenes on stiff material contacts through the
+    # routes that serve their topologies (the specialized placements' row laws against the reference's); every other
+    # group's contacts take the soft law's.
     for scene, iterations, routes in (
         (scenes.legged(), 32, (SPARSE, MF_HELD, MF_PARALLEL, EMIT_PARALLEL)),
         (scenes.gripper(), 32, (MF_DEFAULT, MF_FOREST)),
@@ -1714,9 +1714,6 @@ def cuda_groups() -> list:
         material = _material(scene)
         groups.append(
             Group(_physics(material, "patch", iterations, "compliance", contact_compliance=True), ref, routes)
-        )
-        groups.append(
-            Group(_physics(scene, "patch", iterations, "regularized", pgs_contact_regularization=0.1), ref, routes)
         )
     return groups
 
@@ -2040,8 +2037,8 @@ _add_ownership_tests()
 
 CROSS_DEVICE_FLOOR = {
     # Upstream's #5185 forms contact witnesses relative to the body origins; the CUDA and CPU compilers round
-    # (fuse) that arithmetic differently, and the regularized hand grows the difference to 1.2e-5 m and 2.9e-3 m/s.
-    "hand_patch_regularized": Distance(
+    # (fuse) that arithmetic differently, and the soft law's hand grows the difference to 1.2e-5 m and 2.9e-3 m/s.
+    "hand_patch": Distance(
         position=2.0e-5,
         rotation=0.0,
         velocity=5.0e-3,

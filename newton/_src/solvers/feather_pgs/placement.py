@@ -54,8 +54,7 @@ SIZE_JACOBIAN = FieldGroup(Field("J", wp.float32, ("response_art", "response_row
 their Jacobian is a (1, 1, 1) placeholder."""
 
 DENSE_ROW_WEIGHTS = FieldGroup(Field("row_w", wp.float32, ("line", "row"), fill=1.0, owner="placement"))
-"""Per-row weights of the regularized row law: the relative option's (speculative and restitution rows keep the rigid
-law) or a material contact's ``d / (d + eps)``."""
+"""Per-row stored weights: an authored material contact's ``1 / (1 + rho)``."""
 
 DENSE_ROW_EPS = FieldGroup(Field("row_eps", wp.float32, ("line", "row"), owner="placement"))
 """Per-row compliance of material contact normals (:attr:`.route_table.Laws.material`): positive [1/kg] from a
@@ -628,7 +627,7 @@ class Placement:
         self.lay_out_lines(self.row_pitch, 0)
         self.lay_out_live_lines(model)
         # All inactive weight arguments alias this one element. Their producer kernels skip stores and their consumer
-        # kernels skip reads when regularization is disabled.
+        # kernels skip reads without material contacts.
         self.contact_row_w_dummy = self.arrays.placeholder(wp.float32, (1, 1), 1.0)
         self.contact_row_eps_dummy = self.arrays.placeholder(wp.float32, (1, 1))
         self.row_eps = self.contact_row_eps_dummy
@@ -917,9 +916,8 @@ class Placement:
         arrays.allocate(DENSE_ROWS, **sizes)
         fused = bool(self.classes.fused_sizes)
         arrays.allocate(FUSED_DIAGONAL_LIMITS, **(sizes if fused else {"world": 1, "world_dof": 1}))
-        # Per-row weights exist only for a weighted row law (relative regularization or material contacts), and
-        # per-row compliance only for material contacts.
-        if self.laws.set.weighted:
+        # Per-row weights (an authored material's) and compliance exist only for material contacts.
+        if self.laws.set.material:
             arrays.allocate(DENSE_ROW_WEIGHTS, **sizes)
         else:
             self.row_w = self.contact_row_w_dummy

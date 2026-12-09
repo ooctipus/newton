@@ -6,8 +6,8 @@
 :meth:`RowLaws.build` resolves the laws from the options (:func:`.configuration.check_options`) and the model:
 
 - the contact law: the friction law (one wrench a friction region, its stick's gain ``friction_anchor_beta > 0``), the
-  regularization weight, the restitution threshold, the shape materials and contact torsion;
-- the rigid bodies' depenetration caps;
+  restitution threshold, the shape materials and contact torsion;
+- the rigid bodies' depenetration caps (:data:`.row_laws.CONTACT_MAX_PUSH_SPEED` where the model declares none);
 - the joint-limit tables (limited sizes, each coordinate's limit coordinate) and the warp joint-limit row builders;
 - the mimic and link plans (the bilateral rows' tables);
 - :attr:`RowLaws.set`, the route table's laws axis (:class:`.route_table.Laws`), once the bilateral pre-elimination
@@ -57,7 +57,7 @@ from .row_kernels import (
     prepare_fused_diagonal_joint_limits,
     write_link_rows,
 )
-from .row_laws import LINK_ROWS, ROW_LAW
+from .row_laws import CONTACT_MAX_PUSH_SPEED, LINK_ROWS, ROW_LAW
 from .row_records import UNIT_LIMIT, UNIT_MIMIC, UNIT_SHIFT, RowSupport, line_size
 from .row_records import bind as bind_dense_rows
 from .row_slots import (
@@ -263,10 +263,6 @@ class RowLaws:
         # The stick's gain: every friction region carries its position-level stick (DECISIONS 11-04 23:18).
         if not np.isfinite(laws.friction_anchor_beta) or laws.friction_anchor_beta <= 0.0:
             raise ValueError("friction_anchor_beta, the stick's gain, must be finite and positive")
-        # Kernels consume the float32 weight w = 1/(1+g). Values too small to
-        # change w are the exact hard update and stay on the zero-cost path.
-        laws.contact_w = float(np.float32(1.0 / (1.0 + options.pgs_contact_regularization)))
-        laws.regularization_enabled = laws.contact_w < 1.0
         laws.effective_restitution_velocity_threshold = (
             options.restitution_velocity_threshold if options.enable_restitution else np.finfo(np.float32).max
         )
@@ -276,7 +272,7 @@ class RowLaws:
         if laws.rigid_body_max_depenetration_velocity is None:
             laws.rigid_body_max_depenetration_velocity = wp.full(
                 model.body_count,
-                float("inf"),
+                CONTACT_MAX_PUSH_SPEED,
                 dtype=wp.float32,
                 device=model.device,
             )
@@ -734,7 +730,7 @@ class RowLaws:
             # The allocation reads the contacts, the bodies and the row law, and writes the contacts' allocation
             # records, through one struct (contact_input.ContactInput) bound to the frame's records: each contact is
             # admitted and sized in the frame's order, then its rows reserved in that order.
-            contact_input = bind_contact_input(solver, state_in, state_aug, contacts, dt, 1.0)
+            contact_input = bind_contact_input(solver, state_in, state_aug, contacts, dt)
             # A contact whose rows may act at the predictor marks its world (Placement.world_acts).
             pool.launch(
                 admit_world_contacts,
@@ -836,7 +832,7 @@ class RowLaws:
         placement, model = solver.placement, solver.model
         if not _holds_contact_rows(contacts):
             return
-        data = bind_contact_input(solver, state_in, solver.factor, contacts, dt, 1.0)
+        data = bind_contact_input(solver, state_in, solver.factor, contacts, dt)
         rows = placement.contact_pool.launch_rows()
         threads = walk_rows.support_threads(rows, model.device, walk_rows.WRITERS["free_body"])
         wp.launch(
@@ -859,8 +855,8 @@ class RowLaws:
         """The rows' law's step parameters (:class:`.row_kernels.RowBias`) of a step of ``dt``."""
         bias = RowBias()
         bias.dt, bias.speculative_scale = dt, options.contact_speculative_scale
-        bias.contact_w, bias.restitution_threshold = self.contact_w, self.effective_restitution_velocity_threshold
-        bias.weighted, bias.material = int(self.set.weighted), int(self.set.material)
+        bias.restitution_threshold = self.effective_restitution_velocity_threshold
+        bias.material = int(self.set.material)
         return bias
 
     def write_walked(
@@ -873,7 +869,7 @@ class RowLaws:
         ``part`` its rows (every row, the topology's, or the rest). The support placement's (case K1,
         :meth:`write_support`); the sparse diagonal's (case K2, :meth:`write_slot_rows`)."""
         contact_input = (
-            bind_contact_input(solver, state_in, solver.factor, contacts, dt, 1.0)
+            bind_contact_input(solver, state_in, solver.factor, contacts, dt)
             if contacts is not None
             else ContactInput()
         )

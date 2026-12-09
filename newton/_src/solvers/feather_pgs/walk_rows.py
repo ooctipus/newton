@@ -573,7 +573,7 @@ def walked_rows_kernel(
                     source = support.units[line, slot]
                     if source >> UNIT_SHIFT == UNIT_CONTACT:
                         index = source & ((1 << UNIT_SHIFT) - 1)
-                        contact_row_kind(data, law, ContactFrame(), index // 4, index - 4 * (index // 4), False)
+                        contact_row_kind(data, law, ContactFrame(), index // 4, index - 4 * (index // 4))
                 return
         # This step writes the world's rows (.placement.CONTACT_PASS): the pass's later steps that hold them keep the
         # words the pass fixed, the rows' (.row_build.contact_row_writer) and their records' (write_row_record).
@@ -997,7 +997,7 @@ def contact_unit(kinds: bool = True) -> wp.Function:
     def contact_row_unit(
         data: ContactInput, law: PatchRowLaw, frame: ContactFrame, c: int, row: int, line: int, slot: int
     ) -> RowUnit:
-        body_a, body_b, direction, point = write(data, law, frame, c, row, False)
+        body_a, body_b, direction, point = write(data, law, frame, c, row)
         unit = RowUnit()
         unit.line = line
         unit.slot = slot
@@ -1702,7 +1702,7 @@ def support_units_kernel(max_rows: int, lanes: int, device_arch) -> wp.Kernel:
                 if kind == UNIT_CONTACT:
                     c = index // 4
                     row = index - 4 * c
-                    write_contact_row(data, law, contact_frame(data, law, c), c, row, False)
+                    write_contact_row(data, law, contact_frame(data, law, c), c, row)
                     if row == 0:
                         unit_rows = wp.min(data.slots_needed[c], wp.static(max_rows))
                 elif kind == UNIT_LIMIT or kind == UNIT_MIMIC:

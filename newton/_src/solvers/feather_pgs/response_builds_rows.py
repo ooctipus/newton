@@ -16,7 +16,7 @@ import warp as wp
 from .device_preludes import CPU_MATH, CPU_WORDS, dual_native
 from .projection_laws import idle_key, idle_root
 from .row_laws import ROW_CONTACT, ROW_JOINT_LIMIT, ROW_TORSION
-from .row_metadata import pack_moving_words, pack_row_record, record_words
+from .row_metadata import pack_moving_words, pack_row_record, record_words, rhs_soft, rhs_tag
 from .row_records import DenseRows, line_size
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -155,15 +155,18 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function]:
 
     def write_row_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int, held: bool):
         """Store row ``slot``'s record (:func:`.row_metadata.pack_row_record`) from the row as its writers left it (its
-        rhs plus ``incident``). A free row's is its header, with its diagonal's inverse and its parent from ``base``.
+        rhs plus ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`). A free row's is its header, with its diagonal's inverse and its parent from ``base``.
         Where the step ``held`` its collision pass's rows (``writes``), a dense row's record keeps the words its pass
         fixed, its patch ring's among them, and takes its moving words alone (:func:`store_moving_words`)."""
         at = record_at(records, line, slot)
         if at < 0:
             return
         diagonal = rows.diag[line, slot]
-        rhs = rows.rhs[line, slot] + incident
+        law_rhs = rows.rhs[line, slot]
+        rhs = law_rhs + incident
         kind = rows.row_type[line, slot]
+        if kind == ROW_CONTACT:
+            rhs = rhs_tag(rhs, rhs_soft(law_rhs))
         if held and slot < records.base[line]:
             store_moving_words(
                 records.record, line, at, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)

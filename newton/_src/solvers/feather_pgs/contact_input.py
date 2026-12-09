@@ -54,7 +54,6 @@ CONTACT_INPUT = (
     Field("shape_body", wp.int32, ("shape",), owner="model"),
     Field("body_q", wp.transform, ("body",), owner="state_in"),
     Field("body_v", wp.spatial_vector, ("body",), owner="state_aug", attr="body_v_s"),
-    Field("body_mask", wp.uint32, ("body",), owner="forest", attr="body_response_dof_mask"),
     Field("response_dofs", wp.int32, ("articulation",), owner="forest", attr="articulation_response_dof_count"),
     Field("dof_start", wp.int32, ("articulation",), owner="forest", attr="articulation_dof_start"),
     Field("origin", wp.vec3, ("articulation",), owner="factor", attr="articulation_origin"),
@@ -68,13 +67,9 @@ CONTACT_INPUT = (
     ),
     Field("incident", wp.float32, ("dof",), attr="v_hat"),
     # The row law.
-    Field("beta", wp.float32, owner="options", attr="pgs_beta"),
-    Field("cfm", wp.float32, owner="options", attr="pgs_cfm"),
     Field("dt", wp.float32, owner="step"),  # the step's values, given to bind() directly
-    Field("bias_scale", wp.float32, owner="step"),
     Field("speculative_scale", wp.float32, owner="options", attr="contact_speculative_scale"),
     Field("restitution_threshold", wp.float32, owner="laws", attr="effective_restitution_velocity_threshold"),
-    Field("contact_w", wp.float32, owner="laws"),
     # The contacts' material (contact_compliance): stiffness [N/m], damping [N s/m] and friction scale per contact,
     # each contact's; a contact of zero stiffness keeps the rigid law.
     Field("material", wp.int32, owner="options", attr="contact_compliance"),
@@ -200,7 +195,7 @@ def bind_routes(placement, contacts):
     return field_group.bind(ContactRoutes, placement=placement, contacts=contacts)
 
 
-def bind(solver, state_in, state_aug, contacts, dt, bias_scale, data=None):
+def bind(solver, state_in, state_aug, contacts, dt, data=None):
     """Bind the solver's live storage into a :data:`ContactInput`, without allocating device memory or reading back:
     the contact records are the collision pipeline's, in its order, the frame's.
 
@@ -221,5 +216,4 @@ def bind(solver, state_in, state_aug, contacts, dt, bias_scale, data=None):
         state_in=state_in,
         state_aug=state_aug,
         dt=dt,
-        bias_scale=bias_scale,
     )

@@ -88,7 +88,6 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box"):
 _SQUEEZE_SOLVER = {
     "pgs_iterations": 64,
     "pgs_beta": 0.05,
-    "pgs_contact_regularization": 0.01,
     "contact_friction_gap_threshold": 0.001,
     "enable_bilateral_preelimination": True,
 }
@@ -325,7 +324,7 @@ def _rhs(*, phi, row_beta, dt, device="cpu"):
         first=row_lines(device),
     )
     count = wp.array([3], dtype=wp.int32, device=device)
-    inputs = [rows, zeros(), count, 3, 3, row_bias(dt, 1.0, 1.0, 0.0, 0, 0)]
+    inputs = [rows, zeros(), count, 3, 3, row_bias(dt, 1.0, 0.0, 0)]
     wp.launch(bias_rows, dim=(1, 3), inputs=inputs, device=device)
     return rhs.numpy()[0]
 

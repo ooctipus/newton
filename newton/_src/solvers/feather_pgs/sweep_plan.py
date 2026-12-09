@@ -347,11 +347,10 @@ class Sweep:
 
     @property
     def law_fields(self) -> dict:
-        """The row laws every sweep configuration compiles (:class:`.sweep.SweepConfig`): the solve policy, weighted
-        rows, material contacts and spin rows."""
+        """The row laws every sweep configuration compiles (:class:`.sweep.SweepConfig`): the solve policy, material
+        contacts and spin rows."""
         return {
             "solve_policy": self.policy,
-            "weighted": bool(self.laws.set.weighted),
             "material": bool(self.laws.set.material),
             "torsion": bool(self.laws.spin_rows),
         }
@@ -876,7 +875,7 @@ class Sweep:
                     worlds=capable,
                     rule=rule,
                     torsion=self.laws.spin_rows,
-                    weighted=self.laws.set.weighted,
+                    material=self.laws.set.material,
                     claims=self.claims,
                     buckets=(self.claim_candidate, self.claim_colored, self.claim_general),
                     world_cost=self.world_cost,
@@ -1107,7 +1106,7 @@ class Sweep:
                 placement.world_acts,
                 # Carried support impulses are proportional to dt: the step clock rescales them.
                 self.factor.clock,
-                bind_contact_input(solver, state_in, self.factor, contacts, dt, 1.0),
+                bind_contact_input(solver, state_in, self.factor, contacts, dt),
                 patch_row_law(solver),
                 self.factor.walk_view(),
                 self.forest.articulation_response_dof_count,

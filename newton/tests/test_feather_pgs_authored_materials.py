@@ -176,7 +176,6 @@ def test_routes_follow_authorship(test, device):
         laws = solver.laws.set
         test.assertEqual(laws.authored, authored_material)
         test.assertEqual(laws.material, authored_material)
-        test.assertEqual(laws.weighted, authored_material)
         test.assertTrue(laws.separable)
         if authored_material:
             count = int(solver.placement.constraint_count.numpy()[0])

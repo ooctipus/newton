@@ -50,6 +50,7 @@ from .joint_wrenches import parent_wrenches
 from .path_selection import applied_options, measurement_selection, route_selection
 from .placement import Placement, RowsDropped
 from .route_table import Pins, RouteRow
+from .row_laws import CONTACT_MAX_PUSH_SPEED
 from .rows import RowLaws
 from .sleep import Sleep
 from .step_plan import Capacities, Step, StepPlan, StepSpec
@@ -204,7 +205,7 @@ class SolverFeatherPGS(SolverBase):
         """Register the rigid-body attributes consumed by FeatherPGS.
 
         ``rigid_body_max_depenetration_velocity`` [m/s] bounds a body's contact correction velocity
-        (``physxRigidBody:maxDepenetrationVelocity``, default unbounded).
+        (``physxRigidBody:maxDepenetrationVelocity``, default :data:`.row_laws.CONTACT_MAX_PUSH_SPEED`, 2 m/s).
         ``body_gravity_compensation`` is the fraction of a body's weight that is cancelled
         (``mjc:gravcomp``, MJCF ``gravcomp``, default 0): the body's weight is
         ``(1 - c) m g`` and its inertia is unchanged, so ``1`` makes it weightless. A write
@@ -217,7 +218,7 @@ class SolverFeatherPGS(SolverBase):
                 name="rigid_body_max_depenetration_velocity",
                 frequency=Model.AttributeFrequency.BODY,
                 dtype=wp.float32,
-                default=float("inf"),
+                default=CONTACT_MAX_PUSH_SPEED,
                 usd_attribute_name="physxRigidBody:maxDepenetrationVelocity",
             )
         )
@@ -248,7 +249,6 @@ class SolverFeatherPGS(SolverBase):
         pgs_beta: float = 0.2,
         pgs_cfm: float = 1.0e-6,
         pgs_omega: float = 1.0,
-        pgs_contact_regularization: float = 0.0,
         dense_max_constraints: int = 32,
         mf_max_constraints: int = 512,
         restitution_velocity_threshold: float = 0.5,
@@ -288,7 +288,7 @@ class SolverFeatherPGS(SolverBase):
                 contact's ``rigid_contact_damping`` [N s/m] (no dashpot across an open gap), and its tangents take
                 the contact's ``rigid_contact_friction`` scale (zero meaning one). Zero stiffness keeps the rigid
                 law. The law is the row law's compliance ``eps = 1 / (dt (dt k + c))``: a material normal takes
-                neither restitution nor ``pgs_contact_regularization``. The contacts must carry the three
+                neither restitution nor the soft contact law's weight. The contacts must carry the three
                 per-contact arrays. Every placement takes it: each sweep steps a material normal by the weight
                 ``d / (d + eps)`` of the diagonal it forms. Defaults to False. Independently of this option, a
                 contact of a shape that authors its stiffness or damping (:attr:`~newton.ShapeFlags.CONTACT_MATERIAL`)
@@ -389,22 +389,14 @@ class SolverFeatherPGS(SolverBase):
                 preserves the historical behavior of allocating every limit row every step. Must be
                 non-negative and not NaN. Defaults to ``inf``.
             pgs_iterations (int, optional): Number of Gauss-Seidel iterations to apply per frame. Defaults to 12.
-            pgs_beta (float, optional): ERP style position correction factor for contact, joint-limit,
-                mimic and loop-closing rows. Defaults to 0.2.
+            pgs_beta (float, optional): ERP style position correction factor for joint-limit, mimic and
+                loop-closing rows. Contact normals follow the soft contact law: a closed gap is pushed out by
+                ``pi / (pi + 2)`` of itself a substep, at most at ``rigid_body_max_depenetration_velocity``, and steps
+                by the weight ``1 / (1 + g)``, ``g = 1 / (pi (pi + 2))`` (Box2D v3's soft contact at the substep's
+                Nyquist frequency, critically damped, as PhoenX solves it); speculative rows and rows whose rebound
+                target fires are solved rigid. Defaults to 0.2.
             pgs_cfm (float, optional): Compliance/regularization added to the Delassus diagonal. Defaults to 1.0e-6.
             pgs_omega (float, optional): Successive over-relaxation factor for the PGS sweep. Defaults to 1.0.
-            pgs_contact_regularization (float, optional): Dimensionless regularizer ``g`` of contact
-                rows on every route (matrix-free and dense). Each position iteration moves a
-                row's impulse toward the hard solution with weight ``1/(1+g)`` and toward zero with
-                weight ``g/(1+g)``, which is the same update as a damped contact spring integrated
-                implicitly. It is a numerical stabilizer, not a material model: it makes statically
-                indeterminate normal-force splits unique, damps the Gauss-Seidel sweep enough to hold
-                stacks that the exact rigid law drops at the same iteration count, and costs a resting
-                sag of ``g * a * dt^2 / pgs_beta`` per loaded row (0.3 mm at 60 Hz for a body under
-                gravity at ``g = 0.02``). Positive-gap speculative rows and rows whose rebound
-                target fires are solved rigid. ``0`` is the
-                exact rigid law. Values above ``1e6`` are rejected because they are not
-                numerically useful in the float32 solve. Defaults to 0.0.
             dense_max_constraints (int, optional): The dense (articulation) contact constraint rows a world
                 starts with. Free rigid body contacts are held by mf_max_constraints. A step outside capture whose
                 world asks for more grows it and repeats, dropping nothing; under capture it grows at the next service

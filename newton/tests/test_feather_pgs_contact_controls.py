@@ -205,7 +205,7 @@ def _speculative_rhs(scale: float) -> float:
             wp.array([1], dtype=wp.int32, device="cpu"),
             1,
             1,
-            row_bias(0.5, scale, 1.0, 0.0, 0, 0),
+            row_bias(0.5, scale, 0.0, 0),
         ],
         device="cpu",
     )
