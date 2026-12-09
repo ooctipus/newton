@@ -71,10 +71,13 @@ def _input_uses(kernel, name):
     # The launch argument and the parameters and fields that declare the input.
     declaration = re.compile(rf"((wp::array_t<wp::\w+>|StateBank_\w+)\s*&?\s*)?(var_|adj_)?{name}\s*[,);]?")
     word = re.compile(rf"\b{name}\b|\bvar_{name}\b")
+    # The CPU entry point loads each launch argument from its args struct (field ``name`` or, since Warp 1.21,
+    # ``var_name``).
+    loaded = re.compile(rf"_wp_args->(var_)?{name}\b")
     uses = []
     for line in source.splitlines():
         code = line.split("//", 1)[0].strip()
-        if not word.search(code) or f"_wp_args->{name}" in code or _ADMISSION.search(code):
+        if not word.search(code) or loaded.search(code) or _ADMISSION.search(code):
             continue
         if not declaration.fullmatch(code):
             uses.append(code)
