@@ -16,7 +16,7 @@ import warp as wp
 from .device_preludes import CPU_MATH, CPU_WORDS, dual_native
 from .projection_laws import idle_key, idle_root
 from .row_laws import ROW_CONTACT, ROW_JOINT_LIMIT, ROW_TORSION
-from .row_metadata import pack_row_record, record_words
+from .row_metadata import pack_moving_words, pack_row_record, record_words
 from .row_records import DenseRows, line_size
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -80,19 +80,30 @@ def _record_store(split: bool) -> wp.Function:
         mu: float,
         key: float,
         root: float,
-        ring_a: int,
-        ring_b: int,
     ): ...
 
     _name(store_row_record, split)
     return wp.func_native(
         dual_native(
-            pack_row_record(
-                f"&record.data[(size_t)line * {line_size('record')} + at]", split=split, ring=("ring_a", "ring_b")
-            ),
+            pack_row_record(f"&record.data[(size_t)line * {line_size('record')} + at]", split=split),
             preludes=(CPU_MATH, CPU_WORDS),
         )
     )(store_row_record)
+
+
+def _store_moving_words(
+    record: wp.array2d[wp.int32], line: int, at: int, diagonal: float, rhs: float, key: float, root: float
+): ...
+
+
+store_moving_words = wp.func_native(
+    dual_native(
+        pack_moving_words(f"(&record.data[(size_t)line * {line_size('record')} + at])"),
+        preludes=(CPU_MATH, CPU_WORDS),
+    )
+)(_store_moving_words)
+"""Store a dense row's record's moving words at word ``at`` of line ``line``'s records
+(:func:`.row_metadata.pack_moving_words`), in place in the packed and the split record alike."""
 
 
 @wp.func
@@ -121,10 +132,10 @@ def row_idle_key(kind: int, rhs: float, diagonal: float) -> float:
 
 
 @functools.cache
-def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Function]:
+def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function]:
     """The records' writers of a line whose records are packed or ``split`` (:func:`.row_metadata.split_records`, fixed
-    where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record``,
-    ``write_world_records`` and ``ring_words``."""
+    where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record`` and
+    ``write_world_records``."""
     store = _record_store(split)
     header, dense = record_words(True, split), record_words(False, split)
 
@@ -142,31 +153,23 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
 
     record_at = wp.func(_name(record_at, split))
 
-    def ring_words(records: RowRecords, world: int, line: int, slot: int) -> wp.vec2i:
-        """The patch ring words that dense row ``slot``'s split record keeps (:func:`.row_metadata.pack_row_record`):
-        the record's own where the writer wrote world ``world``'s rows at an earlier step of the collision pass
-        (``writes``), which the records stage formed at the pass's first step that wrote them; else zero. Loaded ahead
-        of the row's walk. A packed record holds none."""
-        ring = wp.vec2i(0, 0)
-        if wp.static(split):
-            if records.writes[0, world] != 0 and slot < records.base[line] and records.dense != 0:
-                at = slot * wp.static(dense) + wp.static(dense - 2)
-                ring = wp.vec2i(records.record[line, at], records.record[line, at + 1])
-        return ring
-
-    ring_words = wp.func(_name(ring_words, split))
-
-    def write_row_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int, ring: wp.vec2i):
+    def write_row_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int, held: bool):
         """Store row ``slot``'s record (:func:`.row_metadata.pack_row_record`) from the row as its writers left it (its
-        rhs plus ``incident``), a split record's patch ring words ``ring`` (:func:`ring_words`). A free row's is its
-        header, with its diagonal's inverse and its parent from ``base``."""
+        rhs plus ``incident``). A free row's is its header, with its diagonal's inverse and its parent from ``base``.
+        Where the step ``held`` its collision pass's rows (``writes``), a dense row's record keeps the words its pass
+        fixed, its patch ring's among them, and takes its moving words alone (:func:`store_moving_words`)."""
         at = record_at(records, line, slot)
         if at < 0:
             return
         diagonal = rows.diag[line, slot]
-        parent = rows.row_parent[line, slot]
         rhs = rows.rhs[line, slot] + incident
         kind = rows.row_type[line, slot]
+        if held and slot < records.base[line]:
+            store_moving_words(
+                records.record, line, at, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
+            )
+            return
+        parent = rows.row_parent[line, slot]
         sides = rows.sides[line, slot]
         firsts = record_firsts(records, sides)
         words = int(wp.static(dense))
@@ -195,9 +198,8 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
             key = row_idle_key(kind, rhs, diagonal)
             root = idle_root(diagonal)
         store(
-            records.record, line, at, words, firsts[0], firsts[1], n_a, n_b, diagonal, rhs, kind, parent, mu, key, root,
-            ring[0], ring[1],
-        )  # fmt: skip
+            records.record, line, at, words, firsts[0], firsts[1], n_a, n_b, diagonal, rhs, kind, parent, mu, key, root
+        )
 
     write_row_record = wp.func(_name(write_row_record, split))
 
@@ -210,9 +212,9 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
         act, or a tier walks them) stores none."""
         if records.dense != 0:
             for slot in range(lane, wp.min(count, records.base[line]), lanes):
-                write_row_record(records, rows, incident[line, slot], line, slot, wp.vec2i(0, 0))
+                write_row_record(records, rows, incident[line, slot], line, slot, False)
 
-    return write_row_record, wp.func(_name(write_world_records, split)), ring_words
+    return write_row_record, wp.func(_name(write_world_records, split))
 
 
 def bind_row_records(placement) -> RowRecords:

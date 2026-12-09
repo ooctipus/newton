@@ -479,7 +479,7 @@ def walked_rows_kernel(
     ``stage``: the packed rows' entries where the writer stages each row in its block's shared memory and each lane
     group stores its consecutive rows as one block (:func:`row_stage_place`): the group's lanes then take the world's
     rows in turns, every lane at every turn (0: each lane its rows, each entry stored in place)."""
-    write_row_record, write_world_records, ring_words = record_writers(split)
+    write_row_record, write_world_records = record_writers(split)
     has_blocks = blocks > 0
     if has_blocks:
         close = close_world(blocks, entries, mimic_blocks, WRITERS["packed_blocks"].block, closure)
@@ -563,7 +563,7 @@ def walked_rows_kernel(
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
                     if wp.static(not has_blocks):
-                        write_row_record(records, rows, incident, line, slot, wp.vec2i(0, 0))
+                        write_row_record(records, rows, incident, line, slot, False)
             return
         # The sink, by the reading tier (emits): STORE walks the row here; EMIT leaves its law to the tier's prologue
         # (emit_rows), and writes here a contact row's kind, which the patch link and the warm start read before it.
@@ -575,10 +575,11 @@ def walked_rows_kernel(
                         index = source & ((1 << UNIT_SHIFT) - 1)
                         contact_row_kind(data, law, ContactFrame(), index // 4, index - 4 * (index // 4), False)
                 return
-        # This step writes the world's rows (.placement.CONTACT_PASS): the pass's later steps that hold them keep their
-        # kinds and ring parents (.row_build.contact_row_writer) and a split line's records their patch ring words.
+        # This step writes the world's rows (.placement.CONTACT_PASS): the pass's later steps that hold them keep the
+        # words the pass fixed, the rows' (.row_build.contact_row_writer) and their records' (write_row_record).
         if part != WRITE_TOPOLOGY and lane == 0:
             records.writes[1, world] = 1
+        held = records.writes[0, world] != 0 and part != WRITE_TOPOLOGY
         if wp.static(stage > 0):
             forms = metric.shape[2] > 1
             base = records.base[line]
@@ -589,10 +590,6 @@ def walked_rows_kernel(
                 source = support.units[line, wp.min(slot, end - 1)]
                 unit = read_unit(rows, data, law, seeds, line, wp.min(slot, end - 1), source)
                 active = slot < end and unit.rows > 0
-                ring = wp.vec2i(0, 0)
-                if wp.static(split):
-                    if active and part != WRITE_TOPOLOGY:
-                        ring = ring_words(records, world, line, slot)
                 # Each friction contact's record where its rows are written (where the sweep reads them by row: a dense
                 # contact's, below the line's body base, past which the colored units keep the free bodies' by place):
                 # the walk gives the lane that forms it the contact's Gram, its rows' count in place of the flag.
@@ -607,22 +604,18 @@ def walked_rows_kernel(
                 if active:
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
-                    write_row_record(records, rows, incident, line, slot, ring)
+                    write_row_record(records, rows, incident, line, slot, held)
         else:
             for slot in range(first + lane, end, lanes):
                 source = support.units[line, slot]
                 unit = read_unit(rows, data, law, seeds, line, slot, source)
                 if unit.rows > 0:
-                    ring = wp.vec2i(0, 0)
-                    if wp.static(split and not has_blocks):
-                        if part != WRITE_TOPOLOGY:
-                            ring = ring_words(records, world, line, slot)
                     walk(sink, unit)
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
                     # A row no closure follows is final here: its lane stores its record.
                     if wp.static(not has_blocks):
-                        write_row_record(records, rows, incident, line, slot, ring)
+                        write_row_record(records, rows, incident, line, slot, held)
         if wp.static(has_blocks):
             # The closure reads every row of the world: the launch that writes the last of them closes.
             if part != WRITE_TOPOLOGY:
@@ -2163,7 +2156,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
             walk_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
             incident = sink.row_incident[line, slot + row]
             row_bias(rows, bias, line, slot + row, incident)
-            write_row_record(records, rows, incident, line, slot + row, wp.vec2i(0, 0))
+            write_row_record(records, rows, incident, line, slot + row, False)
 
     name = "free_body_contact_rows" + ("_split" if split else "")
     free_body_contact_rows.__name__ = free_body_contact_rows.__qualname__ = name

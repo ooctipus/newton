@@ -142,8 +142,9 @@ def pack_row_record(
     A ``split`` record (:func:`split_records`, the line's) holds ``dof_a`` whole in the header's first word and no
     parent in its kind word, then a last quad of ``dof_b`` and ``parent`` (:func:`split_word`) and the two words
     ``ring``, which a grouped world's records stage fills with its patch rings' words (:meth:`.sweep.WorldRows.ring_word`):
-    zero, or the words the record holds, kept for its collision pass. The quad is stored whole: a partial store leaves
-    partial 32-byte sectors, which the L2 merges with memory."""
+    zero where a writer stores the whole record, kept where a step that holds the pass's rows stores its moving words
+    alone (:func:`pack_moving_words`). The quad is
+    stored whole: a partial store leaves partial 32-byte sectors, which the L2 merges with memory."""
     if words not in (HEADER_WORDS, RECORD_WORDS) and not isinstance(words, str) and not split:
         raise ValueError(f"a record holds {HEADER_WORDS} or {RECORD_WORDS} words, not {words}")
     firsts, kind_parent = (dof_a, "-1") if split else (f"({dof_a} << 16) | ({dof_b} & 0xFFFF)", parent)
@@ -164,6 +165,22 @@ def pack_row_record(
     if split:
         text += f"\n{indent}*reinterpret_cast<int4*>({record} + ({words}) - {SPLIT_WORDS}) = make_int4({dof_b}, {parent}, {ring[0]}, {ring[1]});"
     return text
+
+
+MOVING_WORDS = (1, 2, 6, 7)
+"""A dense row's record's words that move inside its collision pass (:func:`pack_row_record`): its diagonal, its rhs,
+its idle key and its idle root, at their places in the packed and the split record alike. Its other words (its sides,
+kind, parent, widths, friction coefficient and patch ring words) are fixed by the pass's first step."""
+
+
+def pack_moving_words(record: str) -> str:
+    """Store a dense row's record's :data:`MOVING_WORDS` at the ``int`` pointer ``record`` from the locals ``diagonal``,
+    ``rhs``, ``key`` and ``root``: what a step that holds its collision pass's rows stores, its other words kept from
+    the pass's first step."""
+    return "\n".join(
+        f"    {record}[{word}] = __float_as_int({value});"
+        for word, value in zip(MOVING_WORDS, ("diagonal", "rhs", "key", "root"), strict=True)
+    )
 
 
 RECORDS = "row_record.data"
