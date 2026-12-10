@@ -351,11 +351,12 @@ class Sweep:
     @property
     def law_fields(self) -> dict:
         """The row laws every sweep configuration compiles (:class:`.sweep.SweepConfig`): the solve policy, material
-        contacts and spin rows."""
+        contacts, spin rows and the free-body contact rows' spring."""
         return {
             "solve_policy": self.policy,
             "material": bool(self.laws.set.material),
             "torsion": bool(self.laws.spin_rows),
+            "free_spring": self.laws.free_contact_omega_dt,
         }
 
     def sweep(
@@ -1116,7 +1117,6 @@ class Sweep:
                 patch_row_law(solver),
                 self.factor.walk_view(),
                 self.forest.articulation_response_dof_count,
-                self.forest.is_free_rigid if self.forest.is_free_rigid is not None else placement.dummy_is_free_rigid,
             ],
             outputs=[placement.impulses, self.carried_wrench],
             extent=contacts.rigid_contact_count,

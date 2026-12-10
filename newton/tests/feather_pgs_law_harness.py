@@ -46,7 +46,7 @@ from newton._src.solvers.feather_pgs.field_group import SolverArrays
 from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
 from newton._src.solvers.feather_pgs.joint_table import JointTable
 from newton._src.solvers.feather_pgs.route_table import Laws
-from newton._src.solvers.feather_pgs.row_laws import CONTACT_SOFT_W, ROW_CONTACT
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_SOFT_W, ROW_CONTACT, contact_omega_dt, contact_spring
 from newton._src.solvers.feather_pgs.row_records import UNIT_MIMIC, UNIT_SHIFT, DenseRows, MfRows, RowSupport
 from newton._src.solvers.feather_pgs.row_slots import (
     RESERVE_BLOCK,
@@ -614,6 +614,7 @@ CONTACT_ARGUMENTS = {
     "phi": "world_phi",
     "target": "world_target_velocity",
     "restitution": "world_row_restitution",
+    "free_spring": "free_contact_spring",
 }
 """The scenes' names of the :data:`ContactInput` fields: the reference laws take them as separate arguments."""
 
@@ -760,6 +761,9 @@ def bind_struct(struct_type, values, device):
     for name in ("first", "mf_first"):
         if name in fields and name not in bound:
             bound[name] = row_lines(device)
+    if "free_spring" in fields and "free_spring" not in bound:
+        # A scene of one substep a collision pass: its free-body rows' spring is the dense rows' (row_laws.contact_omega_dt).
+        bound["free_spring"] = wp.vec3(*contact_spring(contact_omega_dt(True, 1)))
     if "writes" in fields and "writes" not in bound:
         # No world holds a collision pass's rows: a scene's writers write every row's kind.
         bound["writes"] = wp.zeros((2, bound["first"].shape[0]), dtype=wp.int32, device=device)

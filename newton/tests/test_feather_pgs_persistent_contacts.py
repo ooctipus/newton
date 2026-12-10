@@ -9,7 +9,6 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT
 from newton.solvers import SolverFeatherPGS
 from newton.tests.test_contact_reduction_body_pairs import _cylinder_foot
 
@@ -119,17 +118,16 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         return solver.placement.impulses.numpy()[0, slot : slot + 3]
 
     def test_carried_contact_seeds_only_its_normal(self):
-        """A matched contact starts from its row law's share of its carried normal impulse, across a basis seam and a
-        30-degree turn of its normal: a free body's ``1 / (1 + CONTACT_PUSH_OUT)``, a multi-body tree's the whole
-        impulse (:func:`.warm_start.carry_share`); its friction pair starts cold (the carry holds none): the anchor's
-        displacement is the friction's history."""
+        """A matched contact starts from its whole carried normal impulse (:func:`.warm_start.carry_share`), a free
+        body's and a multi-body tree's alike, across a basis seam and a 30-degree turn of its normal; its friction pair
+        starts cold (the carry holds none): the anchor's displacement is the friction's history."""
         devices = ["cpu", wp.get_cuda_device()] if wp.is_cuda_available() else ["cpu"]
         for device in devices:
             for rotated in (False, True):
-                for tree, share in ((False, 1.0 / (1.0 + float(CONTACT_PUSH_OUT))), (True, 1.0)):
+                for tree in (False, True):
                     with self.subTest(device=str(device), rotated=rotated, tree=tree):
                         impulses = self._carry_contact(rotated=rotated, tree=tree, device=device)
-                        self.assertAlmostEqual(float(impulses[0]), share, delta=1.0e-6)
+                        self.assertAlmostEqual(float(impulses[0]), 1.0, delta=1.0e-6)
                         np.testing.assert_array_equal(impulses[1:], np.zeros(2, dtype=np.float32))
 
     def test_matching_retains_world_distance_policy(self):

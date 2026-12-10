@@ -76,7 +76,9 @@ class TestFeatherPGSSleep(unittest.TestCase):
     def test_the_law_decides_once_a_step(self):
         """A step of the solver's own substeps tests the law once, on its last substep, counting the step's substeps
         after a quiet test and one after a moving one: the boxes fall asleep no sooner than when each substep is a step
-        of its own and within a step of it, and hold their pose."""
+        of its own and within a step of it, and hold their pose. The steps take four substeps, two a frame: the most
+        a pass declares whose free-body spring is the one-substep step's (:func:`.row_laws.contact_omega_dt`), so both
+        forms solve one law."""
         tests = []
 
         def count_tests(step, solver, *_):
@@ -85,8 +87,8 @@ class TestFeatherPGSSleep(unittest.TestCase):
                 solver.sleep.test = lambda *arguments: (tests.append(step), test(*arguments))
 
         _, each, _ = _run(_boxes(), 40)
-        poses, once, _ = _run(_boxes(), 40, on_step=count_tests, substeps=_SUBSTEPS)
-        self.assertEqual(len(tests), 40, "one test a step")
+        poses, once, _ = _run(_boxes(), 40, on_step=count_tests, substeps=_SUBSTEPS // 2)
+        self.assertEqual(len(tests), 80, "one test a step")
         onset = [int(np.flatnonzero(asleep.all(axis=1))[0]) for asleep in (each, once)]
         self.assertLessEqual(onset[0], onset[1])
         self.assertLessEqual(onset[1], onset[0] + 1)

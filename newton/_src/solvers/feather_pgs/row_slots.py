@@ -14,7 +14,7 @@ from ...core import union_find
 from ...core.execution import fill_lanes
 from ...sim import BodyFlags
 from .contact_filters import contact_normal_gap_limit
-from .contact_input import ContactInput, contact_free_bodies
+from .contact_input import ContactInput, contact_free_bodies, contact_push_out
 from .contact_laws import (
     contact_authored,
     contact_endpoints,
@@ -41,7 +41,6 @@ from .device_preludes import (
 )
 from .friction_patches import FrictionPatches, patch_spin_rows, region_normal
 from .row_laws import (
-    CONTACT_PUSH_OUT,
     authored_contact_law,
     contact_capped_beta,
     contact_depenetration_cap,
@@ -104,6 +103,7 @@ def _admit_contact(
     body_flags: wp.array[wp.int32],
     body_has_response_dofs: wp.array[int],
     is_free_rigid: wp.array[int],
+    has_free_rigid: int,
     contact_gap_gate: float,
     same_articulation_contact_gap_gate: float,
     articulation_pair_contact_gap_gate: float,
@@ -193,7 +193,8 @@ def _admit_contact(
             cap = contact_depenetration_cap(
                 wp.where(responds_a, body_a, -1), wp.where(responds_b, body_b, -1), data.max_depenetration_velocity
             )
-            beta = contact_capped_beta(phi, CONTACT_PUSH_OUT, cap, data.dt)
+            # Its class's push-out: the free bodies' where their run takes it (_admit_world_contact).
+            beta = contact_capped_beta(phi, contact_push_out(data, has_free_rigid != 0 and free), cap, data.dt)
             bias, _soft = contact_rhs(phi, beta, 0.0, 1.0 / data.dt, 1.0, data.speculative_scale)
             mu, restitution = contact_materials(
                 data.shape0[c], data.shape1[c], data.material_mu, data.material_restitution
@@ -299,6 +300,7 @@ def _admit_world_contact(
         body_flags,
         body_has_response_dofs,
         is_free_rigid,
+        has_free_rigid,
         contact_gap_gate,
         same_articulation_contact_gap_gate,
         articulation_pair_contact_gap_gate,

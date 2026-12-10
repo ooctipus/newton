@@ -57,7 +57,7 @@ from .row_kernels import (
     prepare_fused_diagonal_joint_limits,
     write_link_rows,
 )
-from .row_laws import CONTACT_MAX_PUSH_SPEED, LINK_ROWS, ROW_LAW
+from .row_laws import CONTACT_MAX_PUSH_SPEED, LINK_ROWS, ROW_LAW, contact_omega_dt, contact_spring
 from .row_records import UNIT_LIMIT, UNIT_MIMIC, UNIT_SHIFT, RowSupport, line_size
 from .row_records import bind as bind_dense_rows
 from .row_slots import (
@@ -266,6 +266,10 @@ class RowLaws:
         laws.effective_restitution_velocity_threshold = (
             options.restitution_velocity_threshold if options.enable_restitution else np.finfo(np.float32).max
         )
+        # The free-body contact rows' spring, by its class's rule (.row_laws.contact_omega_dt); the dense rows' is the
+        # module's constant. Its push-out, relative compliance and weight (.row_laws.contact_spring).
+        laws.free_contact_omega_dt = contact_omega_dt(True, options.substeps)
+        laws.free_contact_spring = wp.vec3(*contact_spring(laws.free_contact_omega_dt))
 
         # The rigid bodies' depenetration caps.
         laws.rigid_body_max_depenetration_velocity = getattr(model, "rigid_body_max_depenetration_velocity", None)

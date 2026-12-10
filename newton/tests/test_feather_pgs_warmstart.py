@@ -16,7 +16,7 @@ from newton._src.solvers.feather_pgs.contact_input import ContactInput, ContactR
 from newton._src.solvers.feather_pgs.factor.kernels import Clock
 from newton._src.solvers.feather_pgs.factor.walk import WalkTrees
 from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
-from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, ROW_CONTACT, ROW_FRICTION
+from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton._src.solvers.feather_pgs.warm_start import (
     ContactCarry,
     carry_contacts,
@@ -61,10 +61,13 @@ def _build_press():
     return builder.finalize()
 
 
-def _column_speed(matching: str | None, boxes: int = 8, steps: int = 1440, axis: int | None = None) -> float:
+def _column_speed(
+    matching: str | None, boxes: int = 8, steps: int = 1440, axis: int | None = None, drift: bool = False
+) -> float:
     """A column of ``boxes`` 0.2 m boxes (1 mm gaps) at rest under 4 sweeps at 1/480 s, collision every step, its
     contacts matched ``matching`` (warm started) or not (``None``, cold): the fastest box's median speed [m/s] over
-    the last 1.5 s, or along world ``axis``."""
+    the last 1.5 s, or along world ``axis``; with ``drift`` the farthest any box strayed from the column's axis [m]
+    over the run, sampled every 30 steps."""
     builder = feather_pgs_scenes._builder()
     builder.add_ground_plane(cfg=feather_pgs_scenes._cfg(mu=0.6))
     for k in range(boxes):
@@ -76,14 +79,17 @@ def _column_speed(matching: str | None, boxes: int = 8, steps: int = 1440, axis:
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     speeds = []
+    strayed = 0.0
     for step in range(steps):
         pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, 1.0 / 480.0)
         state_0, state_1 = state_1, state_0
+        if drift and step % 30 == 29:
+            strayed = max(strayed, float(np.abs(state_0.body_q.numpy()[:, :2]).max()))
         if step >= steps - 720 and step % 30 == 29:
             linear = state_0.body_qd.numpy()[:, :3]
             speeds.append(np.linalg.norm(linear, axis=1).max() if axis is None else np.abs(linear[:, axis]).max())
-    return float(np.median(speeds))
+    return strayed if drift else float(np.median(speeds))
 
 
 def _run_press(steps: int, contact_matching: str | None = "sticky"):
@@ -123,19 +129,10 @@ GATHER_DT = 1.0 / 240.0
 """The step the gather tests seed (:func:`gather_rows`)."""
 
 
-def hard_share(beta=CONTACT_PUSH_OUT, dt=GATHER_DT):
-    """The share a contact row at push-out factor ``beta`` (the contact law's, uncapped) carries
-    (:func:`.warm_start.carry_share`), ``1 / (1 + beta)``, as the kernel forms it in float32: ``1 / (1 + dt (beta /
-    dt))``."""
-    f = np.float32
-    rate = (f(1.0) * f(beta)) * (f(1.0) / f(dt))
-    return f(1.0) / (f(1.0) + f(dt) * rate)
-
-
 def carried(impulses, ratio=1.0):
-    """The rows the gather seeds from carried ``impulses`` at the step ratio ``ratio``: each hard row's share
-    (:func:`hard_share`) of each, as the kernel forms it in float32."""
-    return (hard_share() * np.float32(ratio)) * np.asarray(impulses, np.float32)
+    """The rows the gather seeds from carried ``impulses`` at the step ratio ``ratio``: each contact law row's whole
+    impulse (:func:`.warm_start.carry_share`: ``1 / (1 + dt 0)``, exactly one), as the kernel forms it in float32."""
+    return (np.float32(1.0) * np.float32(ratio)) * np.asarray(impulses, np.float32)
 
 
 def carry_of(prev_impulses, prev_types, prev_slots, device="cpu", normal=(0.0, 0.0, 1.0)):
@@ -238,7 +235,6 @@ def gather_rows(
             law,
             WalkTrees(),
             wp.zeros(1, dtype=wp.int32, device=device),
-            wp.zeros(1, dtype=wp.int32, device=device),  # no free rigid body: every side the world's
         ],
         outputs=[impulses, wp.zeros((1, 6), dtype=wp.int64, device=device)],
         device=device,
@@ -337,14 +333,14 @@ class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
         np.testing.assert_array_equal(got, carried([55.0, 0.0, 0.0, 0.0, 11.0]))
 
     def test_the_share_is_the_rows_law(self):
-        """A carried contact starts from the share its row law keeps stable, 1 / (1 + dt rho) with rho its normal row's
-        gap rate: a row at the contact law's push-out carries ``1 / (1 + CONTACT_PUSH_OUT)`` of its impulse, a material
+        """A carried contact starts from the share its row law keeps stable, 1 / (1 + dt rho) with rho the rate its law
+        undoes the carried impulse: a contact law row carries its whole impulse (its own leak bounds it), a material
         row the share of its spring's rate k / (dt k + c)."""
         c = ROW_CONTACT
         got = gather_rows(
             prev_impulses=[6.0], prev_types=[c], prev_slots=[0], current_types=[c], current_slots=[0], match_indices=[0]
         )
-        self.assertAlmostEqual(float(got[0]), 6.0 / (1.0 + float(CONTACT_PUSH_OUT)), delta=1.0e-5)
+        self.assertEqual(float(got[0]), 6.0)
         k, damping = 2.0e4, 40.0
         got = gather_rows(
             prev_impulses=[6.0],
@@ -453,8 +449,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         a_slot = int(slots[a_contact])
         self.assertNotEqual(b_slot, old_slot, "test did not produce actual solver-slot churn")
         impulses = solver.placement.impulses.numpy()[0]
-        share = 1.0 / (1.0 + float(CONTACT_PUSH_OUT))
-        self.assertAlmostEqual(float(impulses[b_slot]), share * old_impulse, delta=1.0e-6)
+        self.assertAlmostEqual(float(impulses[b_slot]), old_impulse, delta=1.0e-6)
         self.assertEqual(float(impulses[a_slot]), 0.0)
 
     def test_substeps_of_one_pass_carry_by_own_index(self):
@@ -495,8 +490,8 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         kept = solver.placement.carry_impulse.numpy()[:count].copy()
         self.assertGreater(kept[a_contact], 2.0 * kept[b_contact], "the two contacts' loads must differ")
 
-        # The pass's second step, seeded only (no sweep): each contact's normal row holds its row law's share of its
-        # own carried impulse.
+        # The pass's second step, seeded only (no sweep): each contact's normal row holds its own whole carried
+        # impulse.
         solver.options = solver.laws.options = solver.factor.options = solver.placement.options = (
             solver.sweep.options
         ) = dataclasses.replace(solver.options, pgs_iterations=0)
@@ -504,8 +499,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         slots = solver.placement.contact_slot.numpy()[:count]
         impulses = solver.placement.impulses.numpy()[0]
         for contact in (a_contact, b_contact):
-            share = 1.0 / (1.0 + float(CONTACT_PUSH_OUT))
-            self.assertAlmostEqual(float(impulses[slots[contact]]), share * float(kept[contact]), delta=1.0e-6)
+            self.assertAlmostEqual(float(impulses[slots[contact]]), float(kept[contact]), delta=1.0e-6)
 
     def test_identity_warmstart_holds_static_press(self):
         """Identity warm start keeps a stalled press at the cold equilibrium.
@@ -547,14 +541,20 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         )
 
     def test_carried_column_rests(self):
-        """A column of eight boxes rests warm started at its rows' share: its slowest motions, the column's vertical
-        ones, do not grow below the share's bound (:func:`.warm_start.carry_share`): they stay under a tenth of the full
-        carry's 0.087 m/s bounce (STUDY39). Under the soft contact law the boxes also move sideways, warm or cold (about
-        1e-2 m/s, under 1.3 mm): each face's load split between its coplanar corners stays open in the budget, and the
-        friction anchors sit at its centre of pressure (the law's named slow split), so the read is vertical. The
-        CPU's cold column rests differently, so the test is the GPU's."""
-        warm = _column_speed("sticky", axis=2)
-        self.assertLess(warm, 0.0087, "a tenth of the full carry's 0.087 m/s")
+        """A column of eight boxes rests warm started at least as quietly as cold, on every axis: each contact starts
+        from its whole last impulse (:func:`.warm_start.carry_share`), so no substep rebuilds a dropped share of a
+        corner's support and feeds its moment error back along the column's slow modes (STUDY63: warm 0.0040 m/s against
+        cold 0.0047; the 1 / (1 + beta) share moved it at 0.0197). The CPU's cold column rests differently, so the test
+        is the GPU's."""
+        warm = _column_speed("sticky")
+        cold = _column_speed(None)
+        self.assertLessEqual(warm, cold)
+
+    def test_carried_tall_column_stands(self):
+        """A warm-started column of sixteen boxes stands for 10 s without drifting: no box strays 10 mm from the
+        column's axis (STUDY63: 6 mm at 20 s under the whole carry; the share let it drift past 74 mm and growing)."""
+        strayed = _column_speed("sticky", boxes=16, steps=4800, drift=True)
+        self.assertLess(strayed, 0.010)
 
     def test_identity_warmstart_matches_cold_equilibrium(self):
         """The matched warm start converges to the cold solve's stall pose, not a new one.

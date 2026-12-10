@@ -96,7 +96,7 @@ from .region_laws import (
 )
 from .row_build import contact_gap_rate, member_contact_row, member_row_law
 from .row_kernels import RowBias, row_bias_words
-from .row_laws import CONTACT_SOFT_G, ROW_CONTACT, ROW_TORSION, contact_restitution_rhs
+from .row_laws import ROW_CONTACT, ROW_TORSION, contact_restitution_rhs
 from .row_metadata import rhs_soft
 from .row_records import DenseRows, row_sides
 from .sweep_levels import level_pass
@@ -1272,8 +1272,9 @@ def fill_region_member(
     if bias.material != 0:
         eps = rows.row_eps[line, j]
     if eps == 0.0 and rhs_soft(rows.rhs[line, j]):
-        # A soft candidate (its rhs word's verdict, :func:`.row_metadata.rhs_soft`) takes the relative compliance g.
-        eps = -CONTACT_SOFT_G
+        # A soft candidate (its rhs word's verdict, :func:`.row_metadata.rhs_soft`) takes the relative compliance g
+        # of its class, the free bodies' (.row_laws.contact_omega_dt).
+        eps = -data.free_spring[1]
     if eps < 0.0:
         row = wp.vec3(1.0, a1, a2)
         eps = -eps * wp.dot(row, reg_wnn[g] * row)

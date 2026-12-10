@@ -15,7 +15,7 @@ from functools import cache
 
 import warp as wp
 
-from .contact_input import ContactFrame, ContactInput
+from .contact_input import ContactFrame, ContactInput, contact_push_out
 from .contact_laws import (
     CONTACT_SPIN_ROW,
     contact_authored,
@@ -29,7 +29,6 @@ from .contact_laws import (
 )
 from .friction_patches import PatchRowLaw, patch_spin_row, patch_tangent_row, ring_parent
 from .row_laws import (
-    CONTACT_PUSH_OUT,
     ROW_CONTACT,
     ROW_FRICTION,
     ROW_TORSION,
@@ -84,8 +83,8 @@ def contact_torsion_mu(data: ContactInput, c: int) -> float:
 
 @wp.func
 def contact_normal_beta(data: ContactInput, c: int, body_a: int, body_b: int, phi: float) -> float:
-    """Contact ``c``'s normal row ``beta``: the contact law's push-out (:data:`.row_laws.CONTACT_PUSH_OUT`) under the
-    depenetration cap of the bodies that respond (:func:`.row_laws.contact_capped_beta`,
+    """Contact ``c``'s normal row ``beta``: its class's push-out (:func:`contact_push_out`, its run ``data.path``)
+    under the depenetration cap of the bodies that respond (:func:`.row_laws.contact_capped_beta`,
     :func:`.row_laws.contact_depenetration_cap`). Zero-coordinate articulations stand as ground."""
     art_a = data.art0[c]
     art_b = data.art1[c]
@@ -94,7 +93,7 @@ def contact_normal_beta(data: ContactInput, c: int, body_a: int, body_b: int, ph
     if art_b < 0 or data.response_dofs[art_b] <= 0:
         body_b = -1
     cap = contact_depenetration_cap(body_a, body_b, data.max_depenetration_velocity)
-    return contact_capped_beta(phi, CONTACT_PUSH_OUT, cap, data.dt)
+    return contact_capped_beta(phi, contact_push_out(data, data.path[c] != 0), cap, data.dt)
 
 
 @wp.func

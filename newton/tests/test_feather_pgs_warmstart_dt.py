@@ -11,7 +11,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G, ROW_CONTACT, ROW_FRICTION
 from newton.tests.feather_pgs_law_harness import free_rows
-from newton.tests.test_feather_pgs_warmstart import gather_rows, hard_share
+from newton.tests.test_feather_pgs_warmstart import gather_rows
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices
 
 
@@ -69,7 +69,7 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
             dt_scale=4.0,
             device=device,
         )
-        np.testing.assert_allclose(carried[2], 4.0 * hard_share() * prev_impulses[0, 4], rtol=1.0e-6, atol=0.0)
+        np.testing.assert_allclose(carried[2], 4.0 * prev_impulses[0, 4], rtol=1.0e-6, atol=0.0)
         np.testing.assert_array_equal(carried[[0, 1, 3, 4, 5, 6, 7]], np.zeros(7, dtype=np.float32))
 
 

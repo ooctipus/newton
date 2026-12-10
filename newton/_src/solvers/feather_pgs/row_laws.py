@@ -10,9 +10,9 @@ target and its stabilization. Every row builder and sweep that forms a row's
 * :func:`row_rhs` is the position-level law of every row type, the canonical
   form of :func:`.row_kernels.row_bias`: ``x * inv_dt`` with
   ``inv_dt = 1 / dt``, the bias scaled by ``bias_scale``, and a contact row's verdict, soft or rigid;
-* :func:`contact_rhs` is a contact normal row's law, PhoenX's soft contact (:data:`CONTACT_PUSH_OUT`): a closed gap
-  pushed out by ``beta phi / dt`` and stepped soft (:data:`CONTACT_SOFT_W`), a separated row's speculative bias rigid,
-  at a ``beta`` :func:`contact_capped_beta` holds to its bodies' depenetration speed;
+* :func:`contact_rhs` is a contact normal row's law, PhoenX's soft contact (:func:`contact_spring`, by row class
+  :func:`contact_omega_dt`): a closed gap pushed out by ``beta phi / dt`` and stepped soft, a separated row's
+  speculative bias rigid, at a ``beta`` :func:`contact_capped_beta` holds to its bodies' depenetration speed;
 * :func:`contact_material_rhs` is a material (compliant) contact normal's law:
   its spring-dashpot bias and its compliance ``eps``; :func:`authored_contact_law`
   gives an authored material's spring and dashpot per unit mass (MuJoCo's rule);
@@ -63,19 +63,50 @@ LINK_ROWS = wp.constant(6)
 CONTACT_END_GAP_SLOP = wp.constant(1.0e-6)
 """Gap within which a contact counts as reached: absorbs float32 residuals of rows that land exactly at contact."""
 
-# The contact law: Box2D v3's soft contact (PhoenX's) at the substep's Nyquist frequency, critically damped. A spring
-# of angular frequency w = pi / dt and damping ratio 1 integrated implicitly over the substep dt gives the bias rate
-# w / (2 zeta + w dt) and the mass scale w dt (2 zeta + w dt) / (1 + w dt (2 zeta + w dt)): a closed gap is pushed out
-# by pi / (pi + 2) of itself a substep and its row steps by the weight 1 / (1 + g), g = 1 / (pi (pi + 2)), toward the
-# hard law (the regularized step, :func:`.projection_laws.regularized_delta`). A speculative row (an open gap) and a
-# firing rebound stay rigid: the row law's verdict, carried in the contact row's rhs word
-# (:func:`.row_metadata.rhs_tag`).
-CONTACT_PUSH_OUT = wp.constant(float(np.float32(math.pi / (math.pi + 2.0))))
-"""A closed contact gap's push-out a substep: the contact normal row's Baumgarte ``beta``."""
-CONTACT_SOFT_G = wp.constant(float(np.float32(1.0 / (math.pi * (math.pi + 2.0)))))
-"""A soft contact row's relative compliance ``g``: its compliance ``g d`` on its diagonal ``d``."""
-CONTACT_SOFT_W = wp.constant(float(np.float32(1.0 / (1.0 + 1.0 / (math.pi * (math.pi + 2.0))))))
-"""A soft contact row's step weight ``1 / (1 + g)``."""
+# The contact law: Box2D v3's soft contact (PhoenX's), critically damped. A spring of angular frequency w / dt and
+# damping ratio 1 integrated implicitly over the substep dt gives the bias rate w / (2 zeta + w) / dt and the mass scale
+# w (2 zeta + w) / (1 + w (2 zeta + w)): a closed gap is pushed out by w / (w + 2) of itself a substep and its row
+# steps by the weight 1 / (1 + g), g = 1 / (w (w + 2)), toward the hard law (the regularized step,
+# :func:`.projection_laws.regularized_delta`). A speculative row (an open gap) and a firing rebound stay rigid: the row
+# law's verdict, carried in the contact row's rhs word (:func:`.row_metadata.rhs_tag`). The spring's ``w`` is declared
+# once by row class, as the reference solver applies its law (:func:`contact_omega_dt`).
+
+
+CONTACT_OMEGA_DT = math.pi
+"""A dense contact row's spring ``w``: the substep's Nyquist frequency times the substep."""
+
+
+def contact_omega_dt(free: bool, substeps: int) -> float:
+    """A contact row class's spring ``w`` (its angular frequency times the substep): a dense row's (a contact that
+    touches a multi-body tree, the reference solver's reduced-coordinate contact) the substep's Nyquist ``pi``; a
+    free-body row's (its maximal-coordinate contact) at most twice the rate its gaps are measured, one collision pass a
+    step of ``substeps``: ``min(pi, 4 pi / substeps)``. A free body's push-out past that rate would act on a gap the
+    substeps only extrapolate, and pumps the impulses of a chain's contradicting link contacts."""
+    if not free:
+        return CONTACT_OMEGA_DT
+    return min(CONTACT_OMEGA_DT, 4.0 * math.pi / max(int(substeps), 1))
+
+
+def contact_spring(omega_dt: float) -> tuple[float, float, float]:
+    """The soft contact law at spring ``w = omega_dt``, each a float32: the closed gap's push-out a substep
+    ``w / (w + 2)`` (the normal row's Baumgarte ``beta``), the row's relative compliance ``g = 1 / (w (w + 2))`` (its
+    compliance ``g d`` on its diagonal ``d``) and its step weight ``1 / (1 + g)``."""
+    w = float(omega_dt)
+    stiffness = w * (w + 2.0)
+    return (
+        float(np.float32(w / (w + 2.0))),
+        float(np.float32(1.0 / stiffness)),
+        float(np.float32(1.0 / (1.0 + 1.0 / stiffness))),
+    )
+
+
+_DENSE_SPRING = contact_spring(CONTACT_OMEGA_DT)
+CONTACT_PUSH_OUT = wp.constant(_DENSE_SPRING[0])
+"""A closed contact gap's push-out a substep on a dense row (:func:`contact_spring` at Nyquist): its Baumgarte ``beta``."""
+CONTACT_SOFT_G = wp.constant(_DENSE_SPRING[1])
+"""A soft dense contact row's relative compliance ``g``: its compliance ``g d`` on its diagonal ``d``."""
+CONTACT_SOFT_W = wp.constant(_DENSE_SPRING[2])
+"""A soft dense contact row's step weight ``1 / (1 + g)``."""
 CONTACT_MAX_PUSH_SPEED = 2.0
 """A body's depenetration speed cap [m/s] where it declares none (PhoenX's): the default of
 ``rigid_body_max_depenetration_velocity``."""

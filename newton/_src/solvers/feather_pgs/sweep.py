@@ -49,7 +49,14 @@ from .law_source import law_preludes
 from .projection_laws import CONE_LAW, PROJECTION_LAW, RECORD_LAW
 from .response_operator import Lanes, ResponseOperator, Velocity
 from .row_inputs import RowArgument
-from .row_laws import CONTACT_SOFT_G, CONTACT_SOFT_W, ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
+from .row_laws import (
+    CONTACT_OMEGA_DT,
+    ROW_CONTACT,
+    ROW_FRICTION,
+    ROW_JOINT_LIMIT,
+    ROW_TORSION,
+    contact_spring,
+)
 from .row_metadata import (
     RECORDS,
     load_row_record,
@@ -751,32 +758,39 @@ class RowLaws:
             pair's visit solves the friction triple, the pair and its contact's spin row (if any) on their elliptic
             cone (:func:`friction_pair`).
         policy: The solve policy: the readout beside the exit law.
+        spring: The spring ``w`` of the contact rows a loop visits (:func:`.row_laws.contact_omega_dt`), which their
+            soft weight and rest compile (:func:`soft_weight`, :func:`soft_rest`): a configuration's laws hold the dense
+            rows', a loop over the free bodies' rows takes ``free_spring`` (:meth:`visiting`).
+        free_spring: The free-body contact rows' spring ``w``.
     """
 
     regularize: bool = True
     material: bool = False
     torsion: bool = False
     policy: SolvePolicy = DEFAULT_POLICY
+    spring: float = CONTACT_OMEGA_DT
+    free_spring: float = CONTACT_OMEGA_DT
+
+    def visiting(self, free: bool) -> RowLaws:
+        """The laws a loop over one row class compiles: the free bodies' spring where it visits their rows (``free``)."""
+        return dataclasses.replace(self, spring=self.free_spring) if free else self
 
 
-SOFT_WEIGHT = f"{float(CONTACT_SOFT_W)!r}f"
-"""A soft contact row's weight (:data:`.row_laws.CONTACT_SOFT_W`), a native literal."""
-
-
-def soft_weight(rhs: str) -> str:
+def soft_weight(rhs: str, laws: RowLaws) -> str:
     """A contact normal's weight from the verdict its rhs word ``rhs`` carries (:func:`.row_metadata.rhs_soft`): the
-    soft law's (:data:`SOFT_WEIGHT`), or 1 for a rigid row."""
-    return f"({soft_bit(rhs)} ? {SOFT_WEIGHT} : 1.0f)"
+    soft law's at the loop's spring (:func:`.row_laws.contact_spring`, :attr:`RowLaws.spring`), a native literal, or 1
+    for a rigid row."""
+    return f"({soft_bit(rhs)} ? {contact_spring(laws.spring)[2]!r}f : 1.0f)"
 
 
-def soft_rest(rhs: str, impulse: str) -> str:
+def soft_rest(rhs: str, impulse: str, laws: RowLaws) -> str:
     """What a contact normal's step reads less of its residual at ``impulse``, by the verdict its rhs word ``rhs``
-    carries: ``g cfm lambda`` for a soft row, 0 for a rigid one.
+    carries: ``g cfm lambda`` for a soft row (``g`` the loop's spring's, :attr:`RowLaws.spring`), 0 for a rigid one.
 
     A row steps on its stored diagonal ``A_ii = d + cfm`` (``cfm`` the sweeps' operand, the rows' step
     regularization), so the regularized step alone rests at ``r = -g A_ii lambda``; read less ``g cfm lambda`` it rests
     at the law's ``-g d lambda`` whatever ``cfm``, as the region sweep's relative compliance does."""
-    return f"({soft_bit(rhs)} ? {float(CONTACT_SOFT_G)!r}f * cfm * {impulse} : 0.0f)"
+    return f"({soft_bit(rhs)} ? {contact_spring(laws.spring)[1]!r}f * cfm * {impulse} : 0.0f)"
 
 
 def row_weight(law: str, eps: str, diagonal: str, stored: str) -> str:
@@ -1022,10 +1036,10 @@ def row_update(ctx: RowContext, laws: RowLaws, *, residual: str, pad: str) -> st
     ]
     step = diag.step("residual", row)
     if laws.regularize:
-        weight = soft_weight(ctx.rhs(row))
+        weight = soft_weight(ctx.rhs(row), laws)
         if laws.material:
             weight = row_weight(weight, ctx.eps(row), diag.value(row), ctx.weight(row))
-        rest = diag.step(f"(residual - {soft_rest(ctx.rhs(row), 'old_impulse')})", row)
+        rest = diag.step(f"(residual - {soft_rest(ctx.rhs(row), 'old_impulse', laws)})", row)
         lines += [
             f"float delta = {step};",
             f"if ({kind} == {ROW_CONTACT})",
@@ -1803,10 +1817,10 @@ def ring_visit(rows: WorldRows, op, laws: RowLaws, *, end: str, pad: str) -> str
     step = diagonal.step("residual", "row")
     regularized = []
     if laws.regularize:
-        weight = soft_weight(rows.rhs_of("row"))
+        weight = soft_weight(rows.rhs_of("row"), laws)
         if laws.material:
             weight = row_weight(weight, rows.eps("row"), "rdenom", rows.weight("row"))
-        rest = diagonal.step(f"(residual - {soft_rest(rows.rhs_of('row'), 'old_impulse')})", "row")
+        rest = diagonal.step(f"(residual - {soft_rest(rows.rhs_of('row'), 'old_impulse', laws)})", "row")
         regularized = [f"const float delta = ProjectionLaw::regularized_delta({rest}, {weight}, old_impulse);"]
         step = "delta"
     change = diagonal.change("c", "row_bound", str(ROW_CONTACT), "row")
@@ -3001,6 +3015,7 @@ def rows_block(
     world's groups hold its contact rows), each visited by its own kind's step (:func:`_plain_run`); empty: any kind.
     """
     inner = pad + "    "
+    laws = laws.visiting(rows.free)
     if end is None:
         end = "mf_contact_end" if rows.free else "m_dense"
     if (selected or unit) and rows.free:
@@ -3811,12 +3826,12 @@ def jacobi_sweeps(rows: JacobiRows, op, laws: RowLaws, *, sweeps: int, pooled: b
     if laws.regularize:
         # The lane's row's weight, fixed through the sweeps: a soft contact's, or a material contact's from the
         # diagonal the tier formed or its stored one (row_weight); 1 for every other row.
-        law = SOFT_WEIGHT
+        law = f"{contact_spring(laws.spring)[2]!r}f"
         if laws.material:
             law = row_weight(law, rows.eps("lane"), "row_diag", rows.weight("lane"))
         weight = f"{pad}{group.declare('const float', ('row_w', f'row_contact ? {law} : 1.0f'))}"
         # A soft row's residual is read less g cfm y (soft_rest): it rests at the law's -g d y on the tier's A_ii + cfm.
-        rest = soft_rest("row_rhs", "1.0f")
+        rest = soft_rest("row_rhs", "1.0f", laws)
         weight += f"\n{pad}{group.declare('const float', ('row_rest', f'row_contact ? {rest} : 0.0f'))}"
     inner = pad + "    "
     hot = inner + "    "
@@ -3905,6 +3920,7 @@ class SweepConfig:
         torsion: Spin rows may follow friction pairs.
         levels: The law of the configuration's leveled rows (:class:`LevelLaw`).
         active_rows: The enumeration: every row in slot order, or those selected at sweep entry (:func:`active_scan`).
+        free_spring: The free-body contact rows' spring ``w`` (:attr:`RowLaws.free_spring`).
     """
 
     solve_policy: SolvePolicy = DEFAULT_POLICY
@@ -3912,6 +3928,7 @@ class SweepConfig:
     torsion: bool = False
     levels: LevelLaw = LevelLaw()
     active_rows: bool = False
+    free_spring: float = CONTACT_OMEGA_DT
 
     ABI: ClassVar[tuple]
     """The native ABI (:func:`.kernel_template.params`)."""
@@ -3923,7 +3940,9 @@ class SweepConfig:
     @property
     def laws(self) -> RowLaws:
         """The row laws the configuration compiles."""
-        return RowLaws(material=self.material, torsion=self.torsion, policy=self.solve_policy)
+        return RowLaws(
+            material=self.material, torsion=self.torsion, policy=self.solve_policy, free_spring=self.free_spring
+        )
 
     @property
     def name(self) -> str:

@@ -18,6 +18,7 @@ from . import field_group, row_records
 from .contact_laws import contact_geometry, contact_tangent_basis
 from .field_group import Field, FieldGroup
 from .friction_patches import PatchRowLaw, patch_friction_location, region_normal
+from .row_laws import CONTACT_PUSH_OUT
 
 CONTACT_INPUT = (
     # The collision pipeline's contacts: their count and records, in its order (by body pair, then contact key), the
@@ -71,6 +72,9 @@ CONTACT_INPUT = (
     Field("dt", wp.float32, owner="step"),  # the step's values, given to bind() directly
     Field("speculative_scale", wp.float32, owner="options", attr="contact_speculative_scale"),
     Field("restitution_threshold", wp.float32, owner="laws", attr="effective_restitution_velocity_threshold"),
+    # The free-body contact rows' spring: push-out, relative compliance and step weight (row_laws.contact_spring at the
+    # class's row_laws.contact_omega_dt); a dense row's are row_laws' constants.
+    Field("free_spring", wp.vec3, owner="laws", attr="free_contact_spring"),
     # The contacts' material (contact_compliance): stiffness [N/m], damping [N s/m] and friction scale per contact,
     # each contact's; a contact of zero stiffness keeps the rigid law.
     Field("material", wp.int32, owner="options", attr="contact_compliance"),
@@ -133,6 +137,14 @@ def contact_free_bodies(art_a: int, art_b: int, response_dofs: wp.array[int], is
     free_a = not (art_a >= 0 and response_dofs[art_a] > 0) or is_free_rigid[art_a] != 0
     free_b = not (art_b >= 0 and response_dofs[art_b] > 0) or is_free_rigid[art_b] != 0
     return free_a and free_b
+
+
+@wp.func
+def contact_push_out(data: ContactInput, free: bool) -> float:
+    """A contact normal row's push-out a substep by its class (:func:`.row_laws.contact_omega_dt`): a free-body row's
+    (``free``: the free bodies' run) its spring's (``data.free_spring``), a dense row's
+    :data:`.row_laws.CONTACT_PUSH_OUT`."""
+    return wp.where(free, data.free_spring[0], CONTACT_PUSH_OUT)
 
 
 @wp.func

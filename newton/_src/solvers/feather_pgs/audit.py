@@ -91,6 +91,9 @@ AuditRows = struct(
         Field("counts", int, ("line",), owner="placement", attr="constraint_count"),
         Field("mf_counts", int, ("line",), owner="placement", attr="mf_constraint_count"),
         Field("material", int, owner="step"),
+        # The free-body contact rows' soft weight (.row_laws.contact_spring of their class); the dense rows' is
+        # CONTACT_SOFT_W.
+        Field("free_weight", float, owner="step"),
         Field("capacity", int, owner="placement", attr="dense_max_constraints"),
         Field("acts", int, ("line",), owner="placement", attr="world_acts"),
     ),
@@ -103,7 +106,7 @@ world's acts word (:data:`.placement.WORLD_ACTS`)."""
 @wp.func
 def contact_compliance(weight: float, eps: float, diagonal: float, cfm: float) -> float:
     """A contact normal's ``eps_i``: a material contact's (positive), an authored one's ``rho d`` (stored ``-rho``),
-    else ``g d`` from its weight ``1 / (1 + g)`` (a soft row's, :data:`.row_laws.CONTACT_SOFT_W`; 0 for a rigid one),
+    else ``g d`` from its weight ``1 / (1 + g)`` (a soft row's, its class's :func:`.row_laws.contact_spring`; 0 for a rigid one),
     ``d`` its stored diagonal less the rows' ``cfm`` (:func:`.sweep.soft_rest`)."""
     if eps > 0.0:
         return eps
@@ -418,11 +421,11 @@ def row_rhs(a: AuditRows, rhs: wp.array2d[float], walked: bool, world: int, line
 @wp.func
 def audit_store(
     a: AuditRows, world: int, line: int, base: int, count: int, velocity: wp.array2d[float], walked: bool,
-    rhs: wp.array2d[float], diag: wp.array2d[float],
+    rhs: wp.array2d[float], diag: wp.array2d[float], soft_weight: float,
 ) -> wp.vec3:  # fmt: skip
     """One row class's ``(G, D, W)``: its ``count`` rows from ``base`` of the world's line (their rhs and diagonals in
     ``rhs`` and ``diag`` where ``walked``), row ``i``'s velocity term at ``velocity[world, i]``, a contact normal with a
-    positive diagonal plus its ``eps_i lambda_i``. A contact's friction block is its pair after its normal, then its
+    positive diagonal plus its ``eps_i lambda_i`` (a soft row's at its class's weight ``soft_weight``). A contact's friction block is its pair after its normal, then its
     spin row if any: its first tangent reads it whole, and its other rows add only their work."""
     rows = a.rows
     gap = float(0.0)
@@ -438,7 +441,7 @@ def audit_store(
         if walked:
             diagonal = diag[world, i]
         if kind == ROW_CONTACT and diagonal > 0.0:
-            weight = wp.where(rhs_soft(bias), CONTACT_SOFT_W, 1.0)
+            weight = wp.where(rhs_soft(bias), soft_weight, 1.0)
             eps = float(0.0)
             if a.material != 0:
                 eps = rows.row_eps[line, r]
@@ -491,8 +494,8 @@ def audit_world(
         free_rows = 0
     line = a.rows.first[world]
     walked = emits(seeds, world, rows)
-    dense = audit_store(a, world, line, 0, wp.min(rows, a.capacity), velocity, walked, rhs, diag)
-    free = audit_store(a, world, line, base[line], free_rows, mf_velocity, False, rhs, diag)
+    dense = audit_store(a, world, line, 0, wp.min(rows, a.capacity), velocity, walked, rhs, diag, CONTACT_SOFT_W)
+    free = audit_store(a, world, line, base[line], free_rows, mf_velocity, False, rhs, diag, a.free_weight)
     extra = fused[world]
     gap = dense[0] + free[0] + extra[0]
     violation = wp.max(wp.max(dense[1], free[1]), extra[1])
@@ -529,7 +532,13 @@ class Audit:
         solver, placement = self.solver, self.solver.placement
         owners = {"placement": placement, "classes": solver.spec.classes, "options": solver.options}
         laws = solver.laws.set
-        return bind(AuditRows, rows=bind_dense_rows(placement), material=laws.material, **owners)
+        return bind(
+            AuditRows,
+            rows=bind_dense_rows(placement),
+            material=laws.material,
+            free_weight=solver.laws.free_contact_spring[2],
+            **owners,
+        )
 
     def _walk_coordinates(self, velocity: wp.array, coordinates: wp.array) -> None:
         """The walked trees' walk coordinates of ``velocity`` (:func:`.factor.walk.walk_enter_kernel`)."""

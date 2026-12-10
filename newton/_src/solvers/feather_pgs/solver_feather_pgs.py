@@ -160,8 +160,8 @@ class SolverFeatherPGS(SolverBase):
 
     Where the collision pipeline gives contacts identity (``contact_matching="latest"`` or ``"sticky"``: each contact
     matched to one of its last pass), each contact's normal row starts the step from the share of its last normal
-    impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the row's gap rate (the whole impulse where it
-    touches a multi-body tree, ``1 / (1 + beta)`` on free bodies; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
+    impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the rate its law undoes it at (the whole
+    impulse, a material contact's its spring's share; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
     start every step cold. The solver takes the identity from the model's collision pipeline at construction, and a
     step whose contacts differ in it plans the step anew (outside graph capture; under capture it raises).
 
@@ -275,7 +275,9 @@ class SolverFeatherPGS(SolverBase):
             substeps (int, optional): The substeps one :meth:`step` runs, each of ``dt / substeps``, against the
                 step's contacts: one collision pass. What the pass decides (the contacts' friction regions) is decided
                 once; each substep integrates from the last one's state, under the step's control and applied wrenches
-                (``state_in.body_f``). A step that collides each time takes 1. Must be positive. Defaults to 1.
+                (``state_in.body_f``). A step that collides each time takes 1. The free-body contact rows' spring is at
+                most twice the pass's rate, ``min(pi, 4 pi / substeps)`` times the substep
+                (:func:`.row_laws.contact_omega_dt`). Must be positive. Defaults to 1.
             contact_row_life (int, optional): The substeps a free-body contact row lives. Substep ``k`` of a step with
                 ``k % contact_row_life == 0`` forms the free bodies' contact rows; the substeps between hold them: each
                 row keeps its entries, diagonal, record and friction record from the substep that formed it and

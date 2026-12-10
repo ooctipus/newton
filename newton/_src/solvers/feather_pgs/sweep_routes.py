@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from textwrap import dedent
 
@@ -40,7 +41,7 @@ from .region_sweep import (
 )
 from .response_operator import Lanes, SparseFactor, Velocity
 from .row_inputs import RowArgument
-from .row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION, TOPOLOGY_KINDS
+from .row_laws import CONTACT_OMEGA_DT, ROW_CONTACT, ROW_FRICTION, ROW_TORSION, TOPOLOGY_KINDS
 from .row_metadata import record_word, record_words
 from .row_records import line_size
 from .solve_policy import QUIET_LITERAL, block_argmax, sweep_exit
@@ -724,7 +725,7 @@ const int mf_rt = r == 0 ? {ROW_CONTACT} : {ROW_FRICTION};
 const float mf_diag = __int_as_float(meta.y);"""
     unit = contact_unit(
         unit_ctx,
-        laws,
+        laws.visiting(free.free),
         rows="rows",
         declare=declare,
         # A unit's friction rows' parent is its normal (the unit builder's rule), whatever the record's form.
@@ -3379,6 +3380,8 @@ class GeneralSweep(SweepConfig):
             + self.places.suffix
             + ("_torsion" if self.torsion else "")
             + ("_material" if self.material else "")
+            # A free-body spring other than the dense rows' (its loops over the free rows compile it).
+            + ("" if self.free_spring == CONTACT_OMEGA_DT else f"_w{round(self.free_spring / math.pi * 1.0e4)}")
             + ("_seeded" if self.seeded else "")
             + ("_carried" if self.carried else "")
             + ("_wide" if self.wide_rows else "")
