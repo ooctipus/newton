@@ -1817,7 +1817,7 @@ wheels = [
 [[package]]
 name = "gpu-components"
 version = "0.1.0"
-source = { git = "https://github.com/ooctipus/gpu-components.git?rev=5426148600ceac55f5f2d781883f13d8d29060a3#5426148600ceac55f5f2d781883f13d8d29060a3" }
+source = { git = "https://github.com/ooctipus/gpu-components.git?rev=91788bf0c26c57b18bcef725596a8280089b82b1#91788bf0c26c57b18bcef725596a8280089b82b1" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
@@ -2937,7 +2937,7 @@ wheels = [
 [[package]]
 name = "mujoco-warp"
 version = "4.1.0"
-source = { git = "https://github.com/ooctipus/mujoco_warp.git?rev=4485f704b833d01d5bd33bd8e99d793658af6c40#4485f704b833d01d5bd33bd8e99d793658af6c40" }
+source = { git = "https://github.com/ooctipus/mujoco_warp.git?rev=d7ec71222d6a31d4b6ffd9ce0adc9c6329a5bd87#d7ec71222d6a31d4b6ffd9ce0adc9c6329a5bd87" }
 dependencies = [
     { name = "absl-py", marker = "python_full_version != '3.14.*' or platform_machine != 'ARM64' or sys_platform != 'win32' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
     { name = "etils", extra = ["epath"], marker = "python_full_version != '3.14.*' or platform_machine != 'ARM64' or sys_platform != 'win32' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
@@ -3499,7 +3499,7 @@ requires-dist = [
     { name = "fast-simplification", marker = "(platform_machine != 'ARM64' and extra == 'importers') or (sys_platform != 'win32' and extra == 'importers')", specifier = ">=0.1.11" },
     { name = "gitpython", marker = "extra == 'docs'", specifier = ">=3.1.58" },
     { name = "gitpython", marker = "extra == 'examples'", specifier = ">=3.1.58" },
-    { name = "gpu-components", marker = "extra == 'sim'", git = "https://github.com/ooctipus/gpu-components.git?rev=5426148600ceac55f5f2d781883f13d8d29060a3" },
+    { name = "gpu-components", marker = "extra == 'sim'", git = "https://github.com/ooctipus/gpu-components.git?rev=91788bf0c26c57b18bcef725596a8280089b82b1" },
     { name = "imgui-bundle", marker = "extra == 'examples'", specifier = ">=1.93.101" },
     { name = "ipykernel", marker = "extra == 'docs'", specifier = ">=6.0.0,<7.0.0" },
     { name = "jupyter-server-proxy", marker = "extra == 'notebook'", specifier = ">=4.5.0" },
@@ -3507,7 +3507,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'examples'", specifier = ">=3.10.7" },
     { name = "meshio", marker = "extra == 'importers'", specifier = ">=5.3.5" },
     { name = "mujoco-core", marker = "(platform_machine != 'ARM64' and extra == 'sim') or (sys_platform != 'win32' and extra == 'sim')", specifier = "~=4.1.0" },
-    { name = "mujoco-warp", marker = "(platform_machine != 'ARM64' and extra == 'sim') or (sys_platform != 'win32' and extra == 'sim')", git = "https://github.com/ooctipus/mujoco_warp.git?rev=4485f704b833d01d5bd33bd8e99d793658af6c40" },
+    { name = "mujoco-warp", marker = "(platform_machine != 'ARM64' and extra == 'sim') or (sys_platform != 'win32' and extra == 'sim')", git = "https://github.com/ooctipus/mujoco_warp.git?rev=d7ec71222d6a31d4b6ffd9ce0adc9c6329a5bd87" },
     { name = "myst-parser", marker = "extra == 'docs'", specifier = ">=3.0.1" },
     { name = "nbsphinx", marker = "extra == 'docs'", specifier = ">=0.9.0" },
     { name = "networkx", marker = "extra == 'examples'", specifier = ">=2.6" },
