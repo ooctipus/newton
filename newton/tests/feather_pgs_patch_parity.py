@@ -654,10 +654,13 @@ def assert_states_close(first, second, *, velocity_atol=2.0e-3):
 # warp do: dealing one arm's rows in a random per-world order alone moves standing joint velocity by up to
 # 1.2e-2 and region load by 5.9e-3 on CPU.
 # Twists and momentum of the standing and sliding feet.
-ANCHOR_ATOL = 2.0e-3
+ANCHOR_ATOL = 0.06
 """How far two arms' anchors of one region may sit apart [m] (and their rows' Jacobians differ): a region's anchor is its
-centre of pressure from the last solve, which a statically indeterminate stance leaves to the solve's float order, so a
-one-ulp twin's moves it (measured on the feet: 0.09 mm standing, 1.4 mm sliding)."""
+centre of pressure from the last solve, which reads how the solve splits the foot's load between its four coplanar
+corners. Under the soft contact law that split is the regularization's, which the sweeps contract at about ``g`` a
+sweep: at these budgets it stays open, so the centre of pressure may sit anywhere in the foot's footprint, half a foot
+length (0.06 m) from its twin's (measured: 13 mm standing, 3 mm sliding; the rigid law left it to float order, 0.09 mm
+and 1.4 mm). The stance's motion does not read the split: the states compare as before."""
 
 STANDING_VELOCITY_ATOL = 7.5e-3
 # The stance's contact rows outnumber its degrees of freedom, so float order shifts friction between its

@@ -13,6 +13,7 @@ import warp as wp
 
 from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import row_metadata
+from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT
 from newton._src.solvers.feather_pgs.row_metadata import (
     HEADER_WORDS,
     RECORD_WORDS,
@@ -70,8 +71,8 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
 
     def test_writers_store_the_rows_records(self):
         """Every streamed row's record (:func:`.row_metadata.pack_row_record`), which the one writer stores, holds the
-        row as the step left it: its sides' first coordinates and widths, its diagonal, its residual at ``du = 0``, its
-        kind, parent and friction coefficient. Under the pin ``mf_storage='line'`` every row streams its record."""
+        row as the step left it: its sides' first coordinates and widths, its diagonal, its residual at ``du = 0`` (a
+        contact normal's tagged with its verdict), its kind, parent and friction coefficient. Under the pin ``mf_storage='line'`` every row streams its record."""
         solver = self._box_step(pins={"mf_storage": "line"})
         p = solver.placement
         self.assertTrue(p.writes_records)
@@ -92,8 +93,12 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
         np.testing.assert_array_equal(record[:, 4], width_a | (width_b << 16))
         rows_at = slice(p.record_first, rows)
         np.testing.assert_array_equal(record[:, 1].view(np.float32), p.diag.numpy()[line, rows_at])
-        residual = p.rhs.numpy()[line, rows_at] + p.row_incident.numpy()[line, rows_at]
-        np.testing.assert_array_equal(record[:, 2].view(np.float32), residual)
+        rhs = p.rhs.numpy()[line, rows_at]
+        residual = (rhs + p.row_incident.numpy()[line, rows_at]).view(np.int32)
+        # A contact normal's residual keeps its rhs word's verdict in its lowest bit (:func:`.row_metadata.rhs_tag`).
+        contact = p.row_type.numpy()[line, rows_at] == ROW_CONTACT
+        residual[contact] = (residual[contact] & ~1) | (rhs.view(np.int32)[contact] & 1)
+        np.testing.assert_array_equal(record[:, 2], residual)
         np.testing.assert_array_equal(record[:, 3] & 0xFFFF, p.row_type.numpy()[line, rows_at])
         np.testing.assert_array_equal(record[:, 3] >> 16, p.row_parent.numpy()[line, rows_at])
         np.testing.assert_array_equal(record[:, 5].view(np.float32), p.row_mu.numpy()[line, rows_at])

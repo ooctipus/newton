@@ -904,8 +904,10 @@ its budget on a cycle stops at a phase that depends on the budget, so one budget
 def incline_steady_slide_laws(run: Run) -> list:
     """The sliding box accelerates at ``g (sin(angle) - mu cos(angle))`` at every step, to the sweep's noise.
 
-    Per step after the first third, the downhill speed's change over ``dt`` against the analytic acceleration: the
-    worst step within 3e-4 and the window's mean within 2e-5. A friction pair kept only where its
+    Per two steps after the first third, the downhill speed's change over ``2 dt`` against the analytic acceleration:
+    the worst within 3e-4 and the window's mean within 2e-5. The soft contact law's spring sits at the substep's Nyquist
+    frequency, so what it leaves of the box's motion alternates step by step (a single step's change: 5.2e-4 off,
+    the normal speed +-1.2e-5 m/s); two steps read the slide. A friction pair kept only where its
     root solve would stop at once stays within 1e-4 and 9e-6 at every budget of :data:`INCLINE_BUDGETS` on the CPU
     split route (re-solving every pair: 2e-4 and 7e-6); keeping pairs to ``2^-20``, looser than the root solve's own
     stop, left contact rows cycling against the held pairs: single steps 5e-4 to 1.4e-3 off and means up to 2.3e-5
@@ -920,7 +922,7 @@ def incline_steady_slide_laws(run: Run) -> list:
             continue
         expected = scenes.GRAVITY * (math.sin(angle) - mu * math.cos(angle))
         speed = run.body_qd[:, world, :3] @ downhill
-        error = np.diff(speed[start:]) / (dt * expected) - 1.0
+        error = (speed[start + 2 :] - speed[start:-2]) / (2.0 * dt * expected) - 1.0
         laws.append((f"world {world} worst step's sliding acceleration error [1]", float(np.abs(error).max()), 3.0e-4))
         laws.append((f"world {world} mean sliding acceleration error [1]", abs(float(error.mean())), 2.0e-5))
     return laws

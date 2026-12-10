@@ -11,6 +11,7 @@ import warp as wp
 
 import newton
 from newton._src.geometry.sleep_filter import SleepFilter
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_SOFT_G
 from newton.solvers import SolverFeatherPGS
 
 _H = 0.02
@@ -265,7 +266,11 @@ class TestFeatherPGSSleep(unittest.TestCase):
                 q = s0.body_q.numpy()
                 deepest = max(deepest, (q[box, 2] + _H) - (q[striker, 2] - _H))
         self.assertTrue(slept, "the box rests and sleeps before the striker arrives")
-        self.assertLess(deepest, 1.0e-4)
+        # The speculative rows stop the striker at the box; the closed rows then are soft and keep at most 2 g / (1 + 2
+        # g) of its arrival speed for a substep (two equal boxes: the rows' compliance g D with D = 2 / m), whatever the
+        # box under it gives (2 mm for a held box).
+        g, arrival = float(CONTACT_SOFT_G), math.sqrt(2.0 * 9.81 * 0.5)
+        self.assertLess(deepest, 1.05 * 2.0 * g / (1.0 + 2.0 * g) * arrival * _DT / _SUBSTEPS)
 
     def test_no_tree_that_can_rest_builds_no_sleep_state(self):
         builder = newton.ModelBuilder()

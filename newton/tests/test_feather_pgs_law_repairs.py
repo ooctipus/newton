@@ -17,7 +17,9 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G
 from newton.solvers import SolverFeatherPGS
+from newton.tests import feather_pgs_references as refs
 from newton.tests import feather_pgs_scenes as scenes
 from newton.tests import test_feather_pgs_conformance as conformance
 from newton.tests import test_feather_pgs_coordinate_trees as branch
@@ -74,10 +76,17 @@ def _overlapping_box(store: str, overlap: float, device="cpu"):
 
 
 class TestDepenetrationCap(unittest.TestCase):
-    """PH1a: a contact's Baumgarte speed is ``min(beta |phi| / h, cap)`` on every row store."""
+    """PH1a: a contact's push-out speed is ``min(CONTACT_PUSH_OUT |phi| / h, cap)`` on every row store.
+
+    The box's four corner rows close their gap, so they are soft: the box leaves at what the law's Gauss-Seidel sweeps
+    make of that target in the solve's budget (:func:`.feather_pgs_references.soft_contact_sweeps`), at most the push-out
+    over ``1 + g``.
+    """
 
     overlap = 0.02
-    uncapped = 0.2 * overlap / H
+    uncapped = float(CONTACT_PUSH_OUT) * overlap / H
+    sweeps = 64
+    mass = 1000.0 * (2.0 * HALF) ** 3
 
     def _speed(self, store: str, cap: float, *, beta: float = 0.2) -> float:
         model = _overlapping_box(store, self.overlap)
@@ -85,22 +94,28 @@ class TestDepenetrationCap(unittest.TestCase):
         state = _roll(model, 1, friction_anchor_beta=beta)
         return float(state.body_qd.numpy()[0, 2])
 
+    def _soft(self, store: str, speed: float) -> float:
+        """The speed the law's sweeps leave the box at for the push-out target ``speed``."""
+        delassus = refs.box_corner_delassus((HALF, HALF, HALF), self.mass, rotates=store != "prismatic")
+        return refs.soft_contact_sweeps(delassus, speed, self.sweeps, float(CONTACT_SOFT_G)).sum() / self.mass
+
     def test_cap_holds_on_every_cpu_store(self):
         for store in ("free", "prismatic", "tree"):
             for beta in (0.2,):
                 with self.subTest(store=store, friction_anchor_beta=beta):
-                    self.assertAlmostEqual(self._speed(store, 0.5, beta=beta), 0.5, delta=2.0e-4)
+                    self.assertAlmostEqual(self._speed(store, 0.5, beta=beta), self._soft(store, 0.5), delta=2.0e-4)
 
     def test_no_cap_is_the_gap_law(self):
         for store in ("free", "prismatic", "tree"):
             with self.subTest(store=store):
-                self.assertAlmostEqual(self._speed(store, float("inf")), self.uncapped, delta=5.0e-3 * self.uncapped)
+                expected = self._soft(store, self.uncapped)
+                self.assertAlmostEqual(self._speed(store, float("inf")), expected, delta=5.0e-3 * expected)
 
     def test_a_cap_above_the_bias_does_nothing(self):
         for store in ("free", "prismatic", "tree"):
             with self.subTest(store=store):
-                speed = self._speed(store, 2.0 * self.uncapped)
-                self.assertAlmostEqual(speed, self.uncapped, delta=5.0e-3 * self.uncapped)
+                expected = self._soft(store, self.uncapped)
+                self.assertAlmostEqual(self._speed(store, 2.0 * self.uncapped), expected, delta=5.0e-3 * expected)
 
 
 def _pressed_pair(store: str, overlap: float, *, device="cpu"):
@@ -1169,7 +1184,11 @@ class TestDriveSaturationOnRoutes(unittest.TestCase):
 
 @unittest.skipUnless(wp.is_cuda_available(), "the specialized row stores run on CUDA")
 class TestDepenetrationCapOnRoutes(unittest.TestCase):
-    """PH1a on each contact-row producer: the normal law at the capped bias, from the public contact record."""
+    """PH1a on each contact-row producer: the normal law at the capped push-out, from the public contact record.
+
+    A closed gap's row is soft: it rests at ``r = -g d lambda`` (``r`` its separation speed plus its bias), so a loaded
+    one separates no faster than its capped push-out (``r <= 0``) and an unloaded one no slower (``r >= 0``); an open
+    (speculative) row is rigid, read by its natural residual ``|min(d lambda, r)|``."""
 
     cap = 0.01
     margin = 0.01
@@ -1195,11 +1214,15 @@ class TestDepenetrationCapOnRoutes(unittest.TestCase):
             if len(entry["force"]) == 0:
                 continue
             frame = conformance.contact_frame(entry, run.body_q[step], run.body_qd_solve[step], data)
-            bias = np.where(frame.gap <= 0.0, np.maximum(0.2 * frame.gap / scene.dt, -self.cap), frame.gap / scene.dt)
+            closed = frame.gap <= 0.0
+            push = float(CONTACT_PUSH_OUT) * frame.gap / scene.dt
+            bias = np.where(closed, np.maximum(push, -self.cap), frame.gap / scene.dt)
             weight = scene.dt / conformance._reduced_mass(frame, data)
+            load = np.maximum(frame.normal_force, 0.0) * weight
             residual = frame.separation_velocity + bias
-            worst = max(worst, float(np.abs(np.minimum(np.maximum(frame.normal_force, 0.0) * weight, residual)).max()))
-            deepest = max(deepest, float((-0.2 * frame.gap / scene.dt).max()))
+            soft = np.where(load > 0.0, np.maximum(residual, 0.0), np.maximum(-residual, 0.0))
+            worst = max(worst, float(np.where(closed, soft, np.abs(np.minimum(load, residual))).max()))
+            deepest = max(deepest, float((-push).max()))
         return worst, deepest
 
     def test_every_producer(self):

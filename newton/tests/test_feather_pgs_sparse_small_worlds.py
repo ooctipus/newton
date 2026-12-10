@@ -14,7 +14,8 @@ from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton._src.solvers.feather_pgs.sweep import sweep_kernel
 from newton._src.solvers.feather_pgs.sweep_routes_sparse import SparseSweep
 from newton.tests import test_feather_pgs_sparse_contact_triplets as fixtures
-from newton.tests.test_feather_pgs_sparse_pgs import _sweep
+from newton.tests.feather_pgs_law_harness import soft_rows
+from newton.tests.test_feather_pgs_sparse_pgs import _CFM, _sweep
 
 
 def _contact_problem(*, iterations, omega):
@@ -53,10 +54,23 @@ def _contact_problem(*, iterations, omega):
         "support_class_dof": np.arange(3, dtype=np.int32)[None],
         "iterations": np.array(iterations),
         "omega": np.array(omega),
+        "cfm": np.array(_CFM),
         "reference_factor_delta": np.zeros((worlds, 3), np.float32),
     }
     expected, impulses = _sweep(
-        jacobian, response, initial, bias, diagonal, kinds, parents, mu, seeds, iterations=iterations, omega=omega
+        jacobian,
+        response,
+        initial,
+        bias,
+        diagonal,
+        kinds,
+        parents,
+        mu,
+        seeds,
+        iterations=iterations,
+        omega=omega,
+        soft=soft_rows(kinds, bias),
+        cfm=_CFM,
     )
     return data, initial, factor, expected, impulses
 

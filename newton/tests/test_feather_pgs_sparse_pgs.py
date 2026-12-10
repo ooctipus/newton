@@ -15,7 +15,7 @@ from newton._src.solvers.feather_pgs.projection_laws import friction_pair
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT
 from newton._src.solvers.feather_pgs.sweep import sweep_kernel
 from newton._src.solvers.feather_pgs.sweep_routes_sparse import SparseSweep
-from newton.tests.feather_pgs_law_harness import row_lines
+from newton.tests.feather_pgs_law_harness import contact_delta, row_lines, soft_rows
 
 _SWEEP_OMEGAS = (1.0, 0.7, 1.2)
 
@@ -45,6 +45,8 @@ def _sweep(
     linked_rows=False,
     select_friction=True,
     iterations=8,
+    soft=None,
+    cfm=0.0,
 ):
     """Run ordered PGS sweeps in physical coordinates.
 
@@ -54,7 +56,12 @@ def _sweep(
     it a friction pair is visited while any normal of its ring is selected or the
     pair holds impulse. ``select_friction=False`` visits every friction pair
     instead, the deferral law the selection must reproduce exactly.
+
+    ``soft`` marks the soft contact rows (their rhs word's verdict,
+    :func:`.feather_pgs_law_harness.soft_rows`): each steps by the law's
+    :func:`.feather_pgs_law_harness.contact_delta`.
     """
+    soft = np.zeros(len(types), dtype=bool) if soft is None else np.asarray(soft, dtype=bool)
     velocity, impulses = velocity.copy(), impulses.copy()
     active_rows = (
         active_rows
@@ -103,12 +110,16 @@ def _sweep(
                 impulses[sibling] = pair[1]
                 value = pair[0]
             else:
-                value = old - omega * residual / diagonal[row]
+                value = old + omega * contact_delta(old, residual, diagonal[row], soft[row], cfm)
                 if kind in (ROW_CONTACT, ROW_JOINT_LIMIT):
                     value = max(value, 0.0)
             velocity += response[row] * (value - old)
             impulses[row] = value
     return velocity, impulses
+
+
+_CFM = 1.0e-6
+"""The rows' step regularization: the problems' diagonals are ``|rows|^2 + 1e-6``."""
 
 
 def _problem(dofs=43, support=18, seeded=False, *, contact_activity=None):
@@ -460,6 +471,8 @@ class TestFeatherPGSSparsePGS(unittest.TestCase):
                         omega=omega,
                         active_rows=active_rows,
                         linked_rows=linked_rows,
+                        soft=soft_rows(types, bias),
+                        cfm=_CFM,
                     )
                     if contact_activity == "seeded_retraction":
                         np.testing.assert_array_equal(expected_impulses[1:3], 0.0)
@@ -536,6 +549,7 @@ class TestFeatherPGSSparsePGS(unittest.TestCase):
                         "world_row_type": padded(types, np.int32),
                         "world_row_parent": padded(parents, np.int32),
                         "world_row_mu": padded(mu),
+                        "cfm": _CFM,
                         "world_dof_indices": wp.array(
                             np.arange(worlds * dofs).reshape(worlds, dofs), dtype=int, device=device
                         ),

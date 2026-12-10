@@ -46,6 +46,7 @@ from newton._src.solvers.feather_pgs.field_group import SolverArrays
 from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
 from newton._src.solvers.feather_pgs.joint_table import JointTable
 from newton._src.solvers.feather_pgs.route_table import Laws
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_SOFT_W, ROW_CONTACT
 from newton._src.solvers.feather_pgs.row_records import UNIT_MIMIC, UNIT_SHIFT, DenseRows, MfRows, RowSupport
 from newton._src.solvers.feather_pgs.row_slots import (
     RESERVE_BLOCK,
@@ -690,6 +691,24 @@ def bias_rows(
     line = rows.first[world]
     for i in range(lane, count, lanes):
         row_kernels.row_bias(rows, bias, line, i, row_incident[line, i])
+
+
+def soft_rows(types, rhs) -> np.ndarray:
+    """Which rows of kinds ``types`` whose rhs words hold ``rhs`` are soft contact normals: a contact normal's word
+    carries the row law's verdict in its lowest bit (:func:`.row_metadata.rhs_soft`)."""
+    bits = np.asarray(rhs, dtype=np.float32).view(np.int32)
+    return (np.asarray(types) == ROW_CONTACT) & ((bits & 1) != 0)
+
+
+def contact_delta(old, residual, diagonal, soft, cfm=0.0):
+    """A unilateral row's Gauss-Seidel step at impulse ``old``, residual ``residual`` and diagonal ``diagonal``
+    (``cfm`` in it): ``-r / A`` for a rigid row; for a soft contact normal the soft law's regularized step, its residual
+    read less ``g cfm lambda`` (:func:`.sweep.soft_rest`), which rests it at ``-g (A - cfm) lambda``."""
+    if not soft:
+        return -residual / diagonal
+    weight = float(CONTACT_SOFT_W)
+    rest = (1.0 / weight - 1.0) * cfm * old
+    return weight * (-(residual - rest) / diagonal) - (1.0 - weight) * old
 
 
 def row_lines(device) -> wp.array:

@@ -24,7 +24,14 @@ from newton._src.solvers.feather_pgs.sweep_levels import (
 )
 from newton._src.solvers.feather_pgs.sweep_routes_diag import DiagonalSweep
 from newton.solvers import SolverFeatherPGS
-from newton.tests.feather_pgs_law_harness import diagonal_walk, leave_walk, row_lines, row_velocity
+from newton.tests.feather_pgs_law_harness import (
+    contact_delta,
+    diagonal_walk,
+    leave_walk,
+    row_lines,
+    row_velocity,
+    soft_rows,
+)
 
 
 def _build_mixed_response_model(
@@ -417,7 +424,8 @@ def _ring_pooled_serial_reference(rows, *, iterations, schedule=None, omega=1.0)
     """Sweep the sparse-diagonal rows in float64 with the general owner's row law.
 
     Each iteration projects the fused diagonal limits, then visits rows in order (or in the unit
-    schedule's order): a normal row clamps at zero, a unit's first tangent row solves both tangents on
+    schedule's order): a normal row clamps at zero (a soft one by the law's step,
+    :func:`.feather_pgs_law_harness.contact_delta`), a unit's first tangent row solves both tangents on
     the friction disk of radius mu times the pooled normal load of its patch ring, and the second
     tangent row is a no-op.
     """
@@ -460,7 +468,8 @@ def _ring_pooled_serial_reference(rows, *, iterations, schedule=None, omega=1.0)
                     continue
                 residual = J[row] @ v + rows["rhs"][w, row]
                 old = lam[row]
-                new = old - omega * residual / denominator if denominator > 0.0 else old
+                soft = bool(soft_rows(kind, rows["rhs"][w, row]))
+                new = old + omega * contact_delta(old, residual, denominator, soft, cfm) if denominator > 0.0 else old
                 if kind != ROW_FRICTION:
                     new = max(new, 0.0)
                 else:
@@ -541,7 +550,10 @@ class TestFeatherPGSResponseDiagonal(unittest.TestCase):
             expected_limit_lambda = np.maximum(0.0, old_limit - omega * residual / (inverse_mass[2] + cfm))
             expected_velocity[2] += inverse_mass[2] * (expected_limit_lambda - old_limit)
             old_impulse = expected_impulses[0]
-            new_impulse = old_impulse - omega * (jacobian[0] @ expected_velocity + rhs[0, 0]) / diag[0, 0]
+            # The contact normal is soft where its rhs word says so (the law's verdict in its lowest bit).
+            soft = bool(soft_rows(ROW_CONTACT, rhs[0, 0]))
+            residual = jacobian[0] @ expected_velocity + rhs[0, 0]
+            new_impulse = old_impulse + omega * contact_delta(old_impulse, residual, diag[0, 0], soft, cfm)
             new_impulse = max(new_impulse, 0.0)
             expected_impulses[0] = new_impulse
             expected_velocity += response[0] * (new_impulse - old_impulse)
@@ -666,7 +678,9 @@ class TestFeatherPGSResponseDiagonal(unittest.TestCase):
             for row in normal_rows:
                 old_impulse = expected_impulses[row]
                 residual = jacobian[row] @ expected_velocity + rhs[0, row]
-                new_impulse = max(old_impulse - omega * residual / diag[0, row], 0.0)
+                soft = bool(soft_rows(ROW_CONTACT, rhs[0, row]))
+                step = contact_delta(old_impulse, residual, diag[0, row], soft, cfm)
+                new_impulse = max(old_impulse + omega * step, 0.0)
                 expected_impulses[row] = new_impulse
                 expected_velocity += response[row] * (new_impulse - old_impulse)
 

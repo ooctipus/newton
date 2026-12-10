@@ -22,8 +22,9 @@ from newton._src.solvers.feather_pgs.sweep import FRICTION_METRIC_FLOATS, sweep_
 from newton._src.solvers.feather_pgs.sweep_routes_sparse import SparseSweep
 from newton.solvers import SolverFeatherPGS
 from newton.tests import test_feather_pgs_sparse_contact_triplets as triplets
+from newton.tests.feather_pgs_law_harness import soft_rows
 from newton.tests.test_feather_pgs_native_prelude import _native_snippets
-from newton.tests.test_feather_pgs_sparse_pgs import _sweep
+from newton.tests.test_feather_pgs_sparse_pgs import _CFM, _sweep
 
 TRIPLETS = {"active_rows": True, "layout": "classes", "contact_triplets": True}
 # Row capacities of the suite's two launch-bound families: shared memory admits 12 blocks of 256 rows on the
@@ -233,7 +234,20 @@ class TestContactUnitTwins(unittest.TestCase):
             mu[row + 1 : row + 3] = 0.4 + 0.005 * pair
         diag = np.sum(z * z, axis=1) + 0.01
         initial = np.zeros(dofs, dtype=np.float32)
-        velocity, impulses = _sweep(z, z, initial, bias, diag, kinds, parents, mu, initial, active_rows=True)
+        velocity, impulses = _sweep(
+            z,
+            z,
+            initial,
+            bias,
+            diag,
+            kinds,
+            parents,
+            mu,
+            initial,
+            active_rows=True,
+            soft=soft_rows(kinds, bias),
+            cfm=_CFM,
+        )
         self.assertEqual(np.count_nonzero(impulses[::3] > 0), pairs)
         physical = {
             "factor": np.eye(dofs),
@@ -263,6 +277,7 @@ class TestContactUnitTwins(unittest.TestCase):
                     "support_class_dof": indices,
                     "iterations": np.array(8),
                     "omega": np.array(1.0),
+                    "cfm": np.array(_CFM),
                     "reference_factor_delta": np.zeros((3, dofs), dtype=np.float32),
                 }
                 unit, ordinary, _ = self._twins(data)
@@ -332,6 +347,8 @@ class TestContactUnitTwins(unittest.TestCase):
                 np.zeros(count),
                 active_rows=active,
                 linked_rows=True,
+                soft=soft_rows(kinds, bias),
+                cfm=_CFM,
             )
             # Every normal holds load and every anchor slides on its pooled radius.
             self.assertTrue(np.all(impulses[normals] > 0.0))
@@ -369,6 +386,7 @@ class TestContactUnitTwins(unittest.TestCase):
                     "support_class_dof": indices,
                     "iterations": np.array(8),
                     "omega": np.array(1.0),
+                    "cfm": np.array(_CFM),
                     "reference_factor_delta": np.zeros((3, dofs), dtype=np.float32),
                 }
                 unit, ordinary, _ = self._twins(data, linked=True, active=active)

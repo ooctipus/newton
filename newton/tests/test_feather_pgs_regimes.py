@@ -26,6 +26,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs.factor.walk import TreeWalk, local_frames
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_MAX_PUSH_SPEED, CONTACT_PUSH_OUT, CONTACT_SOFT_G
 from newton.solvers import SolverFeatherPGS
 from newton.tests import feather_pgs_references as refs
 from newton.tests import feather_pgs_scenes as scenes
@@ -259,29 +260,41 @@ class TestQ02PassiveJoint(unittest.TestCase):
 
 
 class TestQ03GapLaw(unittest.TestCase):
-    """Q3: a contact's gap law, ``beta phi / h``, capped by its bodies' depenetration speed, on both row stores."""
+    """Q3: a contact's gap law, the push-out ``CONTACT_PUSH_OUT phi / h`` capped by its bodies' depenetration speed (2
+    m/s where none is declared), on both row stores. The box's corner rows close their gap, so they are soft: it leaves
+    at what the law's sweeps make of that target in the budget (:func:`.feather_pgs_references.soft_contact_sweeps`)."""
+
+    sweeps = 24
+    mass = 1000.0 * 0.2**3
 
     def _push(self, depth, *, cap=None, prismatic=False):
         model = _free_box(z=0.1 - depth, gravity=(0.0, 0.0, 0.0), cap=cap, prismatic=prismatic)
-        _solver, state = _roll(model, 1, pgs_iterations=24)
+        _solver, state = _roll(model, 1, pgs_iterations=self.sweeps)
         return float(state.joint_qd.numpy()[2 if not prismatic else 0])
 
+    def _law(self, depth, *, cap=CONTACT_MAX_PUSH_SPEED, prismatic=False):
+        target = min(float(CONTACT_PUSH_OUT) * depth / H, cap)
+        delassus = refs.box_corner_delassus((0.1, 0.1, 0.1), self.mass, rotates=not prismatic)
+        return refs.soft_contact_sweeps(delassus, target, self.sweeps, float(CONTACT_SOFT_G)).sum() / self.mass
+
     def test_uncapped_on_both_stores(self):
-        """Free-body rows and dense rows push at ``beta |phi| / h``."""
+        """Free-body rows and dense rows push at ``CONTACT_PUSH_OUT |phi| / h`` below the default cap, at the cap
+        beyond it."""
         for prismatic in (False, True):
             for depth in (0.002, 0.01, 0.05):
                 with self.subTest(prismatic=prismatic, depth=depth):
-                    self.assertAlmostEqual(
-                        self._push(depth, prismatic=prismatic), 0.2 * depth / H, delta=0.01 * 0.2 * depth / H
-                    )
+                    expected = self._law(depth, prismatic=prismatic)
+                    self.assertAlmostEqual(self._push(depth, prismatic=prismatic), expected, delta=0.01 * expected)
 
     def test_cap_on_free_body_rows(self):
         """A free body's rows stop at its cap."""
-        self.assertAlmostEqual(self._push(0.02, cap=0.5), 0.5, delta=0.005)
+        self.assertAlmostEqual(self._push(0.02, cap=0.5), self._law(0.02, cap=0.5), delta=0.005)
 
     def test_cap_on_dense_rows(self):
         """A jointed body's rows stop at its cap too: the law cannot depend on the row store."""
-        self.assertAlmostEqual(self._push(0.02, cap=0.5, prismatic=True), 0.5, delta=0.005)
+        self.assertAlmostEqual(
+            self._push(0.02, cap=0.5, prismatic=True), self._law(0.02, cap=0.5, prismatic=True), delta=0.005
+        )
 
 
 def _sphere_world(radius, *, spheres, restitution, gravity, mu=0.0, ground=True, gap=0.05):
@@ -321,10 +334,17 @@ class TestQ04Restitution(unittest.TestCase):
                 self.assertAlmostEqual(rebound, restitution * incident, delta=0.02 * incident)
 
     def test_threshold(self):
-        """Below the velocity threshold a contact does not bounce; above it, it does."""
+        """Below the velocity threshold a contact does not bounce; above it, it does.
+
+        Below it the landing's closed row is soft: it keeps ``g / (1 + g)`` of the approach, and the next step pushes
+        that sag ``s h`` out at ``CONTACT_PUSH_OUT s`` against the step's approach ``u``, ``(CONTACT_PUSH_OUT s - g u) /
+        (1 + g)``: the law's own recovery, far below restitution's ``e u``."""
         incident, rebound = self._bounce(0.8, 0.02, restitution_velocity_threshold=1.0)
         self.assertLess(incident, 1.0)
-        self.assertLess(rebound, 0.01)
+        g = float(CONTACT_SOFT_G)
+        recovery = (float(CONTACT_PUSH_OUT) * (incident - G0 * H) - g * incident) / (1.0 + g)
+        self.assertAlmostEqual(rebound, recovery, delta=1.0e-3)
+        self.assertLess(rebound, 0.25 * 0.8 * incident)
         incident, rebound = self._bounce(0.8, 0.2, restitution_velocity_threshold=1.0)
         self.assertGreater(incident, 1.0)
         self.assertAlmostEqual(rebound, 0.8 * incident, delta=0.02 * incident)
@@ -632,11 +652,20 @@ class TestQ10MassRatio(unittest.TestCase):
 
     @staticmethod
     def _overlap(ratio, sweeps):
+        """The heavy box's deepest overlap into the light one beyond the contact law's sag [m].
+
+        Both interfaces rest at the soft law's sag (:class:`TestQ11Stack`): a cube's corner rows of diagonal ``4 / m``
+        per side carry the heavy box's weight between the boxes and both weights on the ground, so each sinks ``(1 +
+        ratio) g0 h^2 g / CONTACT_PUSH_OUT``. The boxes start there, so what is left is the load the budget leaves
+        unsolved.
+        """
+        sag = (1.0 + ratio) * float(CONTACT_SOFT_G) * G0 * H * H / float(CONTACT_PUSH_OUT)
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -G0))
         bodies = []
         for k, density in enumerate((1000.0, 1000.0 * ratio)):
             cfg = newton.ModelBuilder.ShapeConfig(density=density, mu=0.5, gap=0.005)
-            body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05 + 0.1001 * k), wp.quat_identity()))
+            pose = wp.transform((0.0, 0.0, 0.05 + 0.1001 * k - sag * (k + 1)), wp.quat_identity())
+            body = builder.add_body(xform=pose)
             builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
             bodies.append(body)
         builder.add_ground_plane()
@@ -645,7 +674,7 @@ class TestQ10MassRatio(unittest.TestCase):
 
         def each(state, solver, contacts, step):
             q = state.body_q.numpy()
-            worst[0] = min(worst[0], float(q[1, 2] - q[0, 2]) - 0.1)
+            worst[0] = min(worst[0], float(q[1, 2] - q[0, 2]) - 0.1 + sag)
 
         _roll(model, 240, each=each, pgs_iterations=sweeps)
         return -worst[0]
@@ -716,15 +745,31 @@ class TestQ10MassRatio(unittest.TestCase):
 
 
 class TestQ11Stack(unittest.TestCase):
-    """Q11: a stack's load. Reference: the weight above each interface; here at the ground."""
+    """Q11: a stack's load. Reference: the weight above each interface; here at the ground.
+
+    The contact law is soft, so a stack rests at its sag: a closed corner row of diagonal ``d`` carrying ``lambda``
+    rests where its push-out ``CONTACT_PUSH_OUT delta / h`` meets its residual ``g d lambda``. A cube's corner row has
+    ``d m = 4`` on the ground and ``8`` between two cubes, so interface ``j`` (0 the ground) of ``n`` cubes sinks
+    ``c (n - j) g0 h^2 g / CONTACT_PUSH_OUT`` with ``c`` 1 on the ground and 2 above it. A stack built undeformed rings
+    about that sag (32 cubes: the top 17.7 mm down, the ground load between 0.56 and 1.6 of the weight over its first
+    half second); built at it, the stack rests.
+    """
 
     @staticmethod
-    def _ground_load(count, sweeps):
+    def _sag(count) -> np.ndarray:
+        """The law's sag of each cube of a stack of ``count``, from the bottom [m]."""
+        unit = float(CONTACT_SOFT_G) * G0 * H * H / float(CONTACT_PUSH_OUT)
+        return np.cumsum([count * unit] + [2.0 * (count - j) * unit for j in range(1, count)])
+
+    @classmethod
+    def _ground_load(cls, count, sweeps):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -G0))
         cfg = newton.ModelBuilder.ShapeConfig(density=125.0, mu=0.6, gap=0.002)
         half = 0.05
+        sag = cls._sag(count)
         for index in range(count):
-            body = builder.add_body(xform=wp.transform((0.0, 0.0, half + 2.0 * half * index), wp.quat_identity()))
+            pose = wp.transform((0.0, 0.0, half + 2.0 * half * index - sag[index]), wp.quat_identity())
+            body = builder.add_body(xform=pose)
             builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
         builder.add_ground_plane(cfg=cfg)
         model = builder.finalize(device=DEVICE)
@@ -738,11 +783,11 @@ class TestQ11Stack(unittest.TestCase):
         ground = (slot >= 0) & (placement.contact_world.numpy() == 0) & ((art_a < 0) | (art_b < 0))
         lam = placement.impulses.numpy()[placement.dense_first.numpy()[0], slot[ground]]
         return float(np.sum(lam)) / (H * mass * G0 * count), float(state.body_q.numpy()[-1, 2]) - (
-            half + 2.0 * half * (count - 1)
+            half + 2.0 * half * (count - 1) - sag[-1]
         )
 
     def test_shallow_stacks_carry_their_load(self):
-        """A stack of up to 64 boxes puts its weight on the ground at a budget of ``8 n``."""
+        """A stack of up to 64 boxes, built at its sag, puts its weight on the ground at a budget of ``8 n`` and stays."""
         for count in (1, 2, 4, 8, 16, 32, 64):
             with self.subTest(count=count):
                 load, drop = self._ground_load(count, 8 * count)
@@ -932,11 +977,17 @@ class TestQ14Closure(unittest.TestCase):
 
 
 class TestQ15Speculative(unittest.TestCase):
-    """Q15: a fast sphere meets a thin wall. Speculative rows stop it at the surface, in the step it arrives."""
+    """Q15: a fast sphere meets a thin wall. Speculative rows stop it at the surface, in the step it arrives.
+
+    Where the arrival leaves the gap closed by a rounding (``phi <= 0``), the next step's row is soft: it keeps ``g / (1
+    + g)`` of the arrival speed ``u`` as sag, then pushes that out at ``(CONTACT_PUSH_OUT - g) / (1 + g)`` of it, and the
+    sphere leaves at ``g (CONTACT_PUSH_OUT - g) / (1 + g)^2 u`` (3.0% of ``u``): the law's push-out, which no relax
+    sweep removes. Where the gap stays open the speculative row holds it at rest."""
 
     def test_no_tunneling_at_any_speed(self):
         thickness = 0.02
         radius = 0.05
+        g, push = float(CONTACT_SOFT_G), float(CONTACT_PUSH_OUT)
         for ratio in (0.01, 0.1, 0.5, 1.0, 2.0):
             with self.subTest(ratio=ratio):
                 speed = ratio * thickness / H
@@ -955,11 +1006,22 @@ class TestQ15Speculative(unittest.TestCase):
                 )
                 model = builder.finalize(device=DEVICE)
                 steps = round(0.4 / speed / H) + 4
-                _solver, state = _roll(model, steps, setup=lambda state, speed=speed: _set_qd(state, {0: speed}))
+                xs = []
+
+                def each(state, solver, contacts, step, xs=xs):
+                    xs.append(float(state.body_q.numpy()[0, 0]))
+
+                _solver, state = _roll(
+                    model, steps, each=each, setup=lambda state, speed=speed: _set_qd(state, {0: speed})
+                )
                 surface = -thickness / 2.0 - radius
-                x = float(state.body_q.numpy()[0, 0])
-                self.assertAlmostEqual(x, surface, delta=1.0e-3)
-                self.assertLess(abs(float(state.joint_qd.numpy()[0])), 1.0e-3)
+                xs = np.asarray(xs) - surface
+                arrival = int(np.argmax(xs > -1.0e-6))
+                self.assertAlmostEqual(xs[arrival], 0.0, delta=1.0e-5)
+                self.assertLess(xs.max(), g / (1.0 + g) * speed * H * 1.01 + 1.0e-6)
+                rebound = g * (push - g) / (1.0 + g) ** 2 * speed
+                self.assertLess(abs(float(state.joint_qd.numpy()[0])), 1.01 * rebound + 1.0e-6)
+                self.assertGreater(xs[-1], -1.01 * rebound * (steps - arrival) * H - 1.0e-6)
 
 
 class TestQ16Limits(unittest.TestCase):
@@ -1113,7 +1175,11 @@ class Manufactured:
        sticking unit's rows are projected out of ``v*``;
     2. each loaded contact's normal load, and each unit's friction inside its cone, or on the cone's edge against its
        slip when it slides;
-    3. the predictor ``v_hat = v* - M^-1 J^T lambda*`` and each normal row's ``b``, which makes ``v*`` satisfy every row.
+    3. the predictor ``v_hat = v* - M^-1 J^T lambda*`` and each normal row's ``b``, which makes ``v*`` satisfy every row
+       under the contact law: a row whose ``b`` closes its gap is soft and rests at ``J v* + b = -g d lambda*`` (``d``
+       its Delassus diagonal, ``g`` :data:`.row_laws.CONTACT_SOFT_G`), so its ``b`` carries ``-g d lambda*``; a row
+       left open (a speculative ``b > 0``) is rigid. Under the soft law the stated ``(v*, lambda*)`` is the problem's
+       one solution wherever every loaded row is soft, a singular pattern included.
 
     The rows are the law's (:mod:`newton._src.solvers.feather_pgs.contact_laws`). A contact's normal row acts at its one
     contact point, the midpoint of its surface points. A friction unit (:class:`FrictionUnit`) is a tangent pair, with
@@ -1142,7 +1208,7 @@ class Manufactured:
 
     SEPARATED, STICKING, SLIDING = 0, 1, 2
 
-    def __init__(self, model, state, contacts, dt, rng, *, units, beta=0.2, spin=False, loaded=2.0 / 3.0):
+    def __init__(self, model, state, contacts, dt, rng, *, units, beta=CONTACT_PUSH_OUT, spin=False, loaded=2.0 / 3.0):
         self.model, self.state, self.contacts, self.dt, self.beta, self.spin = model, state, contacts, dt, beta, spin
         self.count = int(contacts.rigid_contact_count.numpy()[0])
         self._read_model()
@@ -1320,11 +1386,21 @@ class Manufactured:
         for rows, friction in zip(self.rows, self.friction, strict=True):
             impulse += rows.T @ friction
         self.v_hat = self.v_star - solve(self.M, impulse)
+        # Each normal row's Delassus diagonal, and its verdict: a ``b`` that closes the gap makes the row soft.
+        self.diagonal = np.array(
+            [float(n[c] @ self.relative[c] @ solve(self.M, n[c] @ self.relative[c])) for c in range(self.count)]
+        )
+        self.b = np.zeros(self.count)
+        self.soft = np.zeros(self.count, dtype=bool)
         for c in range(self.count):
             normal_velocity = float(n[c] @ self.relative[c] @ self.v_star)
             target = self.draw_gap[c] if self.status[c] == self.SEPARATED else 0.0
             bias = target - normal_velocity
-            gap = bias * self.dt / self.beta if bias <= 0.0 else bias * self.dt
+            self.soft[c] = bias <= 0.0
+            if self.soft[c]:
+                bias -= float(CONTACT_SOFT_G) * self.diagonal[c] * self.load[c]
+            self.b[c] = bias
+            gap = bias * self.dt / float(self.beta) if self.soft[c] else bias * self.dt
             self.margin0[c] += 0.5 * (phi[c] - gap)
             self.margin1[c] += 0.5 * (phi[c] - gap)
 
@@ -1375,7 +1451,7 @@ class Manufactured:
         for c in np.flatnonzero(self.status != self.SEPARATED):
             if held[c] is not None:
                 _path, world, slot = held[c]
-                offsets[c] = store[world, slot] + float(self.normal[c] @ self.relative[c] @ self.v_star)
+                offsets[c] = store[world, slot] - self.b[c]
         tangent = 0.0
         for unit in self.units:
             if held[unit.carrier] is not None:
@@ -1400,6 +1476,10 @@ class Manufactured:
         mobility = np.linalg.solve(self.M, J.T)
         G = J @ mobility
         A = G.copy()
+        # A soft loaded normal holds ``J v + b + g d lambda = 0``.
+        A[np.arange(len(normals)), np.arange(len(normals))] += np.where(
+            self.soft[normals], float(CONTACT_SOFT_G) * self.diagonal[normals], 0.0
+        )
         index = {int(c): i for i, c in enumerate(normals)}
         at = len(normals)
         for k in units:
@@ -1449,8 +1529,8 @@ class Manufactured:
         """How far the step's ``v+`` and stored impulses are from solving the stated problem, any of its solutions:
         ``(normal, friction, force)`` [m/s].
 
-        ``normal`` is the natural residual ``|min(d lambda, J v+ + b)|`` of each normal row on the stated ``b`` (``d`` its
-        Delassus diagonal). ``friction`` reads each unit on its stated cone: a unit inside it must not move, one on its
+        ``normal`` is the natural residual ``|min(d lambda, J v+ + b + g d lambda)|`` of each normal row on the stated ``b``
+        (``d`` its Delassus diagonal; ``g`` 0 for a rigid row). ``friction`` reads each unit on its stated cone: a unit inside it must not move, one on its
         edge must slip against its friction, ``f = -t D^2 u``, and none may leave it. ``force`` is how far the stored
         impulses, through the stated rows, move the contact points from where the step's ``v+`` put them. Never
         ``lambda`` against ``lambda*``: a pattern that leaves it open admits any split."""
@@ -1466,10 +1546,10 @@ class Manufactured:
         normal = 0.0
         for c in range(self.count):
             row = self.normal[c] @ self.relative[c]
-            target = self.draw_gap[c] if self.status[c] == self.SEPARATED else 0.0
-            speed = float(row @ velocity) + target - float(row @ self.v_star)
-            diagonal = float(row @ np.linalg.solve(self.M, row))
-            normal = max(normal, abs(min(diagonal * load[c], speed)))
+            speed = (
+                float(row @ velocity) + self.b[c] + float(CONTACT_SOFT_G) * self.diagonal[c] * load[c] * self.soft[c]
+            )
+            normal = max(normal, abs(min(self.diagonal[c] * load[c], speed)))
             impulse += load[c] * row
         friction = 0.0
         for k, (unit, unit_rows) in enumerate(zip(self.units, self.rows, strict=True)):

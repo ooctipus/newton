@@ -19,6 +19,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs import field_group
 from newton._src.solvers.feather_pgs.contact_input import ContactInput
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_law_harness import (
     allocate_contacts,
@@ -367,12 +368,16 @@ class TestFeatherPGSRowIslands(unittest.TestCase):
         base = runs[False, False]
         for variant, poses in runs.items():
             np.testing.assert_array_equal(poses, base, err_msg=f"resting box, cover: {variant}")
-        # The squeeze resolves at the slab, frame order (the ground's pair first) visiting the slab's last.
+        # The squeeze's rows are soft, so the law splits it, not their order: at rest both push out alike but for the
+        # box's weight, ``p_ground - p_slab = g g0 dt^2 / CONTACT_PUSH_OUT``, with ``p_ground + p_slab = _SINK - _GAP``.
+        # The box never rises into its slab past that split (the stride order once put it 2.5 mm in).
         model, kept, sunk_boxes = _pinch_scene(device, worlds, False, False)
         index = {body: k for k, body in enumerate(kept)}
         slab_bottom = 2.0 * _HALF - _SINK + _GAP
+        weight = float(CONTACT_SOFT_G) * 9.81 * (1.0 / 60.0) ** 2 / float(CONTACT_PUSH_OUT)
+        split = 0.5 * ((_SINK - _GAP) - weight)
         for sunk in sunk_boxes:
-            self.assertLess(float((base[:, index[sunk], 2] + _HALF - slab_bottom).max()), 1.0e-6)
+            self.assertLess(float((base[:, index[sunk], 2] + _HALF - slab_bottom).max()), split)
 
     def _check_kept_frame(self, device):
         """Two solver steps a collision pass: the second build keeps the frame, and its reservation reads the islands'
@@ -566,14 +571,22 @@ class TestFeatherPGSHeldKinds(unittest.TestCase):
     ring parents (:func:`.row_build.contact_row_writer`): they equal a full writer's, the pass words cleared."""
 
     def _check(self, device, build, steps: int, substeps: int, dt: float, written: bool = True):
-        held, full = _held_step_kinds(build, steps, substeps, dt)
-        self.assertGreater(held["contacts"], 0, "the scene touches")
-        self.assertTrue(held["held"].any(), "a world holds its rows")
-        self.assertFalse(full["writes"].any(), "the cleared copy writes every kind")
+        """Check the step ``steps - 1`` and, where it keeps no pass's kinds, the same substep of the next seven passes:
+        which worlds keep their kinds follows the trajectory (on CUDA under the soft contact law, the tripods without
+        spheres keep none from the second pass to the eighth)."""
+        kept = False
+        for later in range(8):
+            held, full = _held_step_kinds(build, steps + later * substeps, substeps, dt)
+            self.assertGreater(held["contacts"], 0, "the scene touches")
+            self.assertTrue(held["held"].any(), "a world holds its rows")
+            self.assertFalse(full["writes"].any(), "the cleared copy writes every kind")
+            for name in ("row_type", "row_parent"):
+                np.testing.assert_array_equal(held[name], full[name], err_msg=name)
+            kept = bool(held["writes"].any())
+            if kept or not written:
+                break
         if written:
-            self.assertTrue(held["writes"].any(), "a world keeps the pass's kinds")
-        for name in ("row_type", "row_parent"):
-            np.testing.assert_array_equal(held[name], full[name], err_msg=name)
+            self.assertTrue(kept, "a world keeps the pass's kinds")
 
     def _scenes(self, device):
         from newton.tests.test_feather_pgs_scene_features import _DT, _figure_pile  # noqa: PLC0415

@@ -280,23 +280,27 @@ class TestFeatherPGSPreelimination(unittest.TestCase):
         at the contacts' own rate, where closure rows in the sweep converge at the closure's coupling to them.
 
         The five-bar leg stands on its foot, which sits on the loop, and the Stewart platform's five closures
-        (thirty link rows in one block) press it onto a table: 16 sweeps reach the converged trajectory (512 sweeps)
+        (thirty link rows in one block) press it onto a table: the budget reaches the converged trajectory (512 sweeps)
         within 1e-6 m. The four-bar is stopped at its rocker, so the crank's drive load (about 30 N m) crosses the
         closure into a four-point face contact whose split is statically indeterminate: that contact problem sets its
-        16-sweep error, about 3e-6 m, with the closure exact or regularized. LC design §3.
+        16-sweep error, about 3e-6 m, with the closure exact or regularized. LC design §3. The platform's table contact
+        is soft, and the soft contact law contracts a face's load split by about ``g`` a sweep: the Stewart takes 64
+        sweeps (CPU: 1.75e-5 m at 16, 2.4e-6 at 32, 4.8e-7 at 64), the others 16.
         """
-        for scene, bound in (
-            (scenes.five_bar_leg(), 1.0e-6),
-            (scenes.stewart_platform(), 1.0e-6),
-            (scenes.loaded_four_bar(), 1.0e-5),
+        for scene, sweeps, bound in (
+            (scenes.five_bar_leg(), 16, 1.0e-6),
+            (scenes.stewart_platform(), 64, 1.0e-6),
+            (scenes.loaded_four_bar(), 16, 1.0e-5),
         ):
             with self.subTest(scene=scene.name):
-                solver, fast, loaded = _run_scene(scene, 16)
+                solver, fast, loaded = _run_scene(scene, sweeps)
                 _, converged, _ = _run_scene(scene, 512)
                 self.assertTrue(solver.factor.eliminates)
                 self.assertGreater(loaded, 1.0e-3, "the contact carried no load")
                 error = float(np.abs(fast - converged).max())
-                self.assertLess(error, bound, f"{scene.name}: 16 sweeps miss the converged trajectory by {error:.2e} m")
+                self.assertLess(
+                    error, bound, f"{scene.name}: {sweeps} sweeps miss the converged trajectory by {error:.2e} m"
+                )
 
     def test_the_block_is_orthonormal_and_the_rows_are_clear_of_it(self):
         """The Stewart's link rows leave the elimination orthonormal, and every other row orthogonal to them, so each

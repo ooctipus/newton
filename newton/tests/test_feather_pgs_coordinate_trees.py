@@ -24,6 +24,7 @@ from newton._src.solvers.feather_pgs import coordinate_trees as ct
 from newton._src.solvers.feather_pgs import held_tree, tree_factor
 from newton._src.solvers.feather_pgs.device_proof import DeviceProof
 from newton._src.solvers.feather_pgs.held_tree import HeldTree
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_mass_reference import MassReference
 from newton.tests.test_feather_pgs_cache_validity import _set_clock
@@ -1100,29 +1101,28 @@ class TestGripperContactBound(unittest.TestCase):
         return solver, _press_key_with_tip(self, model, layout, solver, shift=shift)
 
     def _head_and_reference(self):
-        """The head's press at eight sweeps, the converged reference's, ``pgs_beta`` and the loaded world."""
-        solver, head = self._press()
+        """The head's press at eight sweeps, the converged reference's, the contact law's push-out (the contact rows'
+        ``beta``) and the loaded world."""
+        _solver, head = self._press()
         _, reference = self._press(iterations=GRIPPER_REFERENCE_ITERATIONS)
-        return head, reference, solver.options.pgs_beta, int(np.argmax(np.abs(head["impulses"]).max(axis=0)))
+        return head, reference, float(CONTACT_PUSH_OUT), int(np.argmax(np.abs(head["impulses"]).max(axis=0)))
 
     def test_bound_admits_a_pose_shift(self):
         """Admit a one-spacing shift of the tip's contact witness, another float order of its pose.
 
         The first impulses move linearly with the shift, at the contact's position-correction gain
-        ``pgs_beta / (D dt)`` scaled by the friction cone (1.40 and 0.86), within a factor of two of
-        that gain, and every bound of ``test_gripper_contact_matches_ordinary_dynamics`` holds
-        (0.35 and 0.21 of the pose floor). The loaded world's later impulses move by 3.7 times the
-        floor alone: the bound needs its budget term.
+        ``CONTACT_PUSH_OUT / (D dt)`` scaled by the friction cone and the soft row's weight, within a factor of two of
+        that gain, and every bound of ``test_gripper_contact_matches_ordinary_dynamics`` holds. Under the rigid law the
+        loaded world's later impulses moved 3.7 times the floor alone; the soft rows keep them inside it (0.33), so the
+        held arm's floor (:meth:`test_bound_admits_the_held_arm_floor`) is the case that needs the budget term.
         """
-        head, reference, beta, loaded = self._head_and_reference()
+        head, reference, beta, _loaded = self._head_and_reference()
         spacing = float(np.spacing(np.float32(head["extent"])))
         _, shifted = self._press(shift=spacing)
         gain = beta / (head["diagonal"] * DT)
         moved = head["impulses"][0] - shifted["impulses"][0]
         self.assertTrue(np.all((moved >= 0.5 * gain * spacing) & (moved <= 2.0 * gain * spacing)), moved)
         _assert_gripper_switch(self, head, shifted, reference, beta=beta, dt=DT)
-        switch = _gripper_switch(head, shifted, reference, beta=beta, dt=DT)
-        self.assertGreater(switch["switch"][loaded], switch["floor"][loaded], switch)
 
     def test_bound_admits_the_held_arm_floor(self):
         """Admit the held owner's documented distance from ordinary dynamics in the arm: ``ARM_FLOOR`` per coordinate.

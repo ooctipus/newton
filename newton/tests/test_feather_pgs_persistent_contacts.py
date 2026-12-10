@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT
 from newton.solvers import SolverFeatherPGS
 from newton.tests.test_contact_reduction_body_pairs import _cylinder_foot
 
@@ -107,7 +108,7 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         return solver.placement.impulses.numpy()[0, slot : slot + 3]
 
     def test_carried_contact_seeds_only_its_normal(self):
-        """A matched contact starts from its row law's share of its carried normal impulse (a hard row's 1 / (1 + beta)),
+        """A matched contact starts from its row law's share of its carried normal impulse (1 / (1 + CONTACT_PUSH_OUT)),
         across a basis seam and a 30-degree turn of its normal; its friction pair starts cold (the carry holds none): the anchor's displacement is the friction's
         history."""
         devices = ["cpu", wp.get_cuda_device()] if wp.is_cuda_available() else ["cpu"]
@@ -115,7 +116,7 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
             for rotated in (False, True):
                 with self.subTest(device=str(device), rotated=rotated):
                     impulses = self._carry_contact(rotated=rotated, device=device)
-                    self.assertAlmostEqual(float(impulses[0]), 1.0 / 1.2, delta=1.0e-6)
+                    self.assertAlmostEqual(float(impulses[0]), 1.0 / (1.0 + float(CONTACT_PUSH_OUT)), delta=1.0e-6)
                     np.testing.assert_array_equal(impulses[1:], np.zeros(2, dtype=np.float32))
 
     def test_matching_retains_world_distance_policy(self):

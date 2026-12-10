@@ -288,3 +288,27 @@ def pendulum_rollout(lengths, masses, angles, *, t_end, g=GRAVITY, dt=1.0e-4):
         k4 = deriv(y + dt * k3)
         y = y + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
     return y[:2] if two else y[:1]
+
+
+def soft_contact_sweeps(delassus, target, sweeps, g):
+    """Discrete: ``sweeps`` Gauss-Seidel sweeps of the soft contact law from zero impulse, on closed-gap rows of
+    Delassus matrix ``delassus`` that each target the speed ``target`` (their push-out). Each row steps by the
+    regularized step of relative compliance ``g``, the exact Gauss-Seidel step of ``delassus + g diag(delassus)``,
+    projected onto ``lambda >= 0``. Returns the impulses per unit mass of ``delassus``'s inverse."""
+    delassus = np.asarray(delassus, dtype=np.float64)
+    soft = delassus + g * np.diag(np.diag(delassus))
+    impulses = np.zeros(len(delassus))
+    for _ in range(sweeps):
+        for row in range(len(delassus)):
+            impulses[row] = max(impulses[row] + (target - soft[row] @ impulses) / soft[row, row], 0.0)
+    return impulses
+
+
+def box_corner_delassus(half, mass, *, rotates=True):
+    """Analytic: the Delassus matrix of a box's four bottom-corner normal rows on the ground, the box of half extents
+    ``half`` and ``mass`` free (``rotates``) or on a vertical prismatic joint."""
+    hx, hy, hz = half
+    corners = np.array([(sx * hx, sy * hy, -hz) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)])
+    inertia = mass / 3.0 * np.array([hy * hy + hz * hz, hx * hx + hz * hz, hx * hx + hy * hy])
+    arms = np.cross(corners, (0.0, 0.0, 1.0))
+    return 1.0 / mass + (arms / inertia) @ arms.T * float(rotates)

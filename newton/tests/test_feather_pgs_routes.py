@@ -27,7 +27,9 @@ from newton.solvers import SolverFeatherPGS
 from newton.tests import feather_pgs_scenes as scenes
 
 SWEEPS = 400
-"""The budget of the compared solves; a quarter of it is the convergence check."""
+"""The budget of the compared solves; half of it is the convergence check. The soft contact law's rows converge the
+incline pair's row route by about ``1 - 2 g`` a sweep (4.4e-4 of a step's gravity speed at 50 sweeps, 1.2e-6 at a
+quarter of the budget, rounding at half of it)."""
 
 
 def _settled(scene):
@@ -79,9 +81,9 @@ class TestRoutesSolveOneLaw(unittest.TestCase):
         speed = scenes.GRAVITY * scene.dt
         results = {}
         for regions in (True, False):
-            for sweeps in (SWEEPS // 4, SWEEPS):
+            for sweeps in (SWEEPS // 2, SWEEPS):
                 results[regions, sweeps] = _solve(scene, model, start, regions, sweeps, options)
-            converged = np.abs(results[regions, SWEEPS][0] - results[regions, SWEEPS // 4][0]).max()
+            converged = np.abs(results[regions, SWEEPS][0] - results[regions, SWEEPS // 2][0]).max()
             self.assertLess(converged, 1.0e-6 * speed, f"{scene.name}: route regions={regions} has not converged")
         (v_regions, l_regions), (v_rows, l_rows) = results[True, SWEEPS], results[False, SWEEPS]
         # The motion: every body's twist, against the speed a step of gravity gives.

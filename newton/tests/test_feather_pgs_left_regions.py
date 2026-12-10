@@ -19,6 +19,7 @@ import warp as wp
 import newton
 from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import region_sweep
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G
 from newton._src.solvers.feather_pgs.solve_policy import QUIET
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton.tests import feather_pgs_scenes as scenes
@@ -108,11 +109,15 @@ def _left_counts(solver) -> tuple[int, int]:
 
 def _settle(model, *, left_regions: bool, steps: int, capture: bool = False):
     """Step the model at rest (captured: the first step eagerly, then a graph each way); return the solver, each step's
-    poses and the first step's left-out counts (:func:`_left_counts`)."""
+    poses and the first step's left-out counts (:func:`_left_counts`).
+
+    The budget converges the soft contact law's rows: they contract their load split at about ``g`` a sweep, so at 8
+    sweeps a region that joins at the sweeps' end keeps another remainder than in the full sweep (4.9e-5 m over the 12
+    steps; 4e-14 m at 32 sweeps)."""
     solver = SolverFeatherPGS(
         model,
         pins=SolverFeatherPGS.Pins(**GENERAL, left_regions=left_regions),
-        pgs_iterations=8,
+        pgs_iterations=32,
         dense_max_constraints=64,
     )
     pipeline = newton.CollisionPipeline(model)
@@ -217,13 +222,16 @@ class TestFeatherPGSLeftRegions(unittest.TestCase):
         # The published motion is the full sweep's to its rounding: every region left out to the end holds nothing
         # at a motion where none of its candidates closes.
         np.testing.assert_allclose(poses, poses_full, rtol=0.0, atol=2.0e-6)
-        # No interpenetration: the upper box of each lifted pair stays on the lower one, the sunk box under the slab.
+        # No interpenetration: the upper box of each lifted pair stays on the lower one. The sunk box's squeeze is
+        # soft on both sides, so the law splits it (:class:`.test_feather_pgs_row_allocation.TestFeatherPGSRowIslands`):
+        # the box rises into its slab no further than ``((SINK - GAP) - g g0 dt^2 / CONTACT_PUSH_OUT) / 2``.
         for lower, upper in pairs:
             gap = poses[:, upper, 2] - poses[:, lower, 2] - 2.0 * HALF
             self.assertGreater(float(gap.min()), -1.0e-4)
         slab_bottom = 2.0 * HALF - SINK + GAP
+        split = 0.5 * ((SINK - GAP) - float(CONTACT_SOFT_G) * 9.81 * DT * DT / float(CONTACT_PUSH_OUT))
         for sunk in sunk_boxes:
-            self.assertLess(float((poses[:, sunk, 2] + HALF - slab_bottom).max()), 1.0e-4)
+            self.assertLess(float((poses[:, sunk, 2] + HALF - slab_bottom).max()), split)
         del full
 
     def test_left_out_regions_join_at_the_sweeps_end_cpu(self):

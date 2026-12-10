@@ -22,9 +22,9 @@ from newton._src.solvers.feather_pgs.row_laws import ROW_FRICTION as FRICTION
 from newton._src.solvers.feather_pgs.sweep import FRICTION_METRIC_FLOATS, sweep_kernel
 from newton._src.solvers.feather_pgs.sweep_routes_sparse import SparseSweep
 from newton.solvers import SolverFeatherPGS
-from newton.tests.feather_pgs_law_harness import row_lines
+from newton.tests.feather_pgs_law_harness import row_lines, soft_rows
 from newton.tests.feather_pgs_sparse_scene import equal_dof_trees
-from newton.tests.test_feather_pgs_sparse_pgs import _problem, _sweep
+from newton.tests.test_feather_pgs_sparse_pgs import _CFM, _problem, _sweep
 from newton.tests.test_feather_pgs_sparse_solver import _build_model, _make_solver
 
 CANDIDATE_OPTIONS = {"contact_triplets": True}
@@ -147,6 +147,7 @@ def fixture(*, offset=0, activity=None, seeded=False, omega=1.0, linked=False):
         "support_class_dof": indices[None].astype(np.int32),
         "iterations": np.array(8),
         "omega": np.array(omega),
+        "cfm": np.array(_CFM),
         "reference_factor_delta": np.zeros((worlds, dofs), np.float32),
     }
     expected_velocity, expected_impulse = _sweep(
@@ -162,6 +163,8 @@ def fixture(*, offset=0, activity=None, seeded=False, omega=1.0, linked=False):
         omega=omega,
         active_rows=True,
         iterations=8,
+        soft=soft_rows(kinds, bias),
+        cfm=_CFM,
     )
     physical = {
         "factor": factor,
@@ -242,6 +245,7 @@ class DeviceSolve:
             "v_hat": zeros(self.worlds * self.dofs),
             "iterations": int(data["iterations"]),
             "omega": float(data["omega"]),
+            "cfm": float(data["cfm"]),
             "walk": self.walk,
         }
         if "friction_metric" in self.kernel.adj.arg_types:
@@ -425,6 +429,7 @@ def linked_fixture(layout, *, pad=0, seeded=False, omega=1.0, active=True):
         "support_class_dof": np.arange(dofs, dtype=np.int32)[None],
         "iterations": np.array(8),
         "omega": np.array(omega),
+        "cfm": np.array(_CFM),
         "reference_factor_delta": np.zeros((worlds, dofs), np.float32),
     }
     velocity, impulse = _sweep(
@@ -440,6 +445,8 @@ def linked_fixture(layout, *, pad=0, seeded=False, omega=1.0, active=True):
         omega=omega,
         active_rows=active,
         linked_rows=True,
+        soft=soft_rows(kinds, bias),
+        cfm=_CFM,
     )
     physical = {
         "factor": np.eye(dofs),
@@ -577,6 +584,8 @@ class TestSparseContactTriplets(unittest.TestCase):
             initial,
             active_rows=True,
             iterations=8,
+            soft=soft_rows(kinds, bias),
+            cfm=_CFM,
         )
         self.assertEqual(np.count_nonzero(impulses[::3] > 0), pairs)
 
@@ -599,6 +608,7 @@ class TestSparseContactTriplets(unittest.TestCase):
             "support_class_dof": indices,
             "iterations": np.array(8),
             "omega": np.array(1.0),
+            "cfm": np.array(_CFM),
             "reference_factor_delta": np.zeros((3, dofs), dtype=np.float32),
         }
         physical = {

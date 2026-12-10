@@ -15,6 +15,7 @@ import warp as wp
 
 import newton
 from newton import NewtonWarning
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G
 from newton.solvers import SolverFeatherPGS
 from newton.tests.feather_pgs_law_harness import (
     allocate_contacts,
@@ -236,7 +237,11 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
                 solver.check_constraint_capacity()
                 # Every contact's three rows.
                 self.assertEqual(int(solver.placement.constraint_count.numpy()[0]), count * 3)
-                residual = velocity + solver.options.pgs_beta * (old_position - depths.astype(np.float64)) / dt
+                # Every gap is closed, so every row is soft: it rests at its residual -g d lambda, d = 1 / m on the
+                # prismatic body (no rotation).
+                gap = old_position - depths.astype(np.float64)
+                residual = velocity + float(CONTACT_PUSH_OUT) * gap / dt
+                residual += float(CONTACT_SOFT_G) * dt * forces[:, 2] / float(model.body_mass.numpy()[body])
                 self.assertGreaterEqual(float(residual.min()), -2.0e-6)
                 self.assertGreaterEqual(float(forces[:, 2].min()), -1.0e-7)
                 np.testing.assert_allclose(dt * forces[:, 2] * residual, 0.0, atol=1.0e-7)
@@ -695,9 +700,7 @@ class TestFeatherPGSCapacityStatus(unittest.TestCase):
                 solver.check_constraint_capacity()
 
 
-def _sprawl_run(
-    device, capacity: int, heads=None, steps: int = 30, in_place: bool = False, streamed: bool = False
-):
+def _sprawl_run(device, capacity: int, heads=None, steps: int = 30, in_place: bool = False, streamed: bool = False):
     """Step two worlds of the sprawled tree (scenes.sprawl: a free torso and its limbs resting on the ground, one contact
     a link: dense contact rows) at ``capacity`` dense rows; with ``heads`` (first, second), the general sweep's launches
     are dense heads at those rows and the capacity's (:meth:`.sweep_plan.Sweep.dense_head`, forced on any device); with

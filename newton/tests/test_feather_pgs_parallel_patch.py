@@ -33,6 +33,7 @@ from newton._src.solvers.feather_pgs.device_preludes import RING
 from newton._src.solvers.feather_pgs.factor.walk import WALK_LINK, WalkTrees, pack_walk_records, release_view
 from newton._src.solvers.feather_pgs.forest_plan import ClassShape
 from newton._src.solvers.feather_pgs.row_laws import (
+    CONTACT_SOFT_W,
     ROW_CONTACT,
     ROW_FRICTION,
     ROW_JOINT_LIMIT,
@@ -145,7 +146,10 @@ def parallel_sweep_reference(
     row where it has one, into their cone (the ring's pooled normal load when ``linked``;
     a spin row steps isotropically with its pair in the cone's scaled coordinates, its step
     the pair's times ``(mu_t / mu)^2``), restarts momentum against the last step
-    and stops once no row changes.
+    and stops once no row changes. A soft contact row (its verdict in its rhs word's lowest bit,
+    :func:`.row_metadata.rhs_soft`) steps by the soft law's regularized step, ``w (-s (r - g cfm y)) - (1 - w) s d y``
+    with ``w`` :data:`.row_laws.CONTACT_SOFT_W` (:func:`.sweep.soft_rest`): the tier's step is a share ``s d`` of a
+    Gauss-Seidel step on ``d = A_ii + cfm``.
     """
     J, Y, Z = case["J"], case["Y"], case["Z"]
     kinds, parents, mu = case["kinds"], case["parents"], case["mu"]
@@ -161,6 +165,10 @@ def parallel_sweep_reference(
     admitted = kinds >= 0
     b = case["rhs"] + J @ v - A @ lam0
     idle = (kinds == 0) & (lam0 == 0.0) & (b >= 0.0)
+    soft = (case["types"] == ROW_CONTACT) & ((np.asarray(case["rhs"], np.float32).view(np.int32) & 1) != 0)
+    w = np.where(soft, float(CONTACT_SOFT_W), 1.0)
+    # The tier steps on A_ii + cfm and reads a soft row's residual less g cfm y: its rest is the law's -g A_ii y.
+    cfm = float(np.max(case["cfm"]))
 
     def steps(counted):
         if matrix_free and not exact:
@@ -195,7 +203,10 @@ def parallel_sweep_reference(
         joins = idle & (residual < 0.0)
         stepped = x.copy()
         for row in np.flatnonzero(admitted & ~joins):
-            value = y[row] - step[row] * residual[row]
+            rest = (1.0 - w[row]) / w[row] * cfm * y[row]
+            value = (
+                y[row] - w[row] * step[row] * (residual[row] - rest) - (1.0 - w[row]) * step[row] * diag[row] * y[row]
+            )
             if kinds[row] == 0:
                 value = max(value, 0.0)
             stepped[row] = value
@@ -1327,8 +1338,11 @@ class TestPatchParallelRoutes(unittest.TestCase):
         Patch friction runs seeded rows into the linked tiers by default, and a build whose contact frame the slots
         already hold sorted keeps its pairs. Neither the source A/B nor the tier probes ran the two together. A graph
         of one collision pass and two substeps sorts its first build and keeps the second; a twin that forgets the
-        frame before every build sorts both. Keeping the pairs keeps the patch state bitwise, so every replay must
-        leave the same joint coordinates, velocities and impulses in both.
+        frame before every build sorts both. Keeping the pairs keeps the patch state, so every replay must leave the
+        same joint coordinates, velocities and impulses in both: bit for bit under the rigid law, to float32 rounding
+        under the soft law, where a region's anchor sits at the last solve's centre of pressure, which reads the
+        feet's open corner split (the law's named slow split), and the two builds read it by two paths (the kept
+        substep's friction rhs words part by tens of ulps).
         """
         from newton.tests.test_feather_pgs_patch_mechanism import _DecisionProbe, _sort_every_build  # noqa: PLC0415
         from newton.tests.unittest_utils import scoped_capture_after_gc  # noqa: PLC0415
@@ -1380,7 +1394,9 @@ class TestPatchParallelRoutes(unittest.TestCase):
         self.assertTrue(np.any(replays[True][-1]["impulses"] != 0.0), "the feet must carry impulses")
         for replay, (kept, sorted_every_build) in enumerate(zip(replays[True], replays[False], strict=True)):
             for name, value in kept.items():
-                np.testing.assert_array_equal(value, sorted_every_build[name], f"replay {replay}: {name}")
+                np.testing.assert_allclose(
+                    value, sorted_every_build[name], rtol=1.0e-5, atol=1.0e-6, err_msg=f"replay {replay}: {name}"
+                )
 
     def test_every_tier_takes_the_automatic_budget(self):
         """Build linked tiers with the equal-accuracy budget, or a pinned one, and record it."""

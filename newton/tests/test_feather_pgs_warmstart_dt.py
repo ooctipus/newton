@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
+from newton._src.solvers.feather_pgs.row_laws import CONTACT_PUSH_OUT, CONTACT_SOFT_G, ROW_CONTACT, ROW_FRICTION
 from newton.tests.feather_pgs_law_harness import free_rows
 from newton.tests.test_feather_pgs_warmstart import gather_rows, hard_share
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices
@@ -116,7 +116,11 @@ def test_warm_carry_scales_with_dt(test: unittest.TestCase, device):
     """Across a step-size change the carried impulses rescale by exactly
     dt_new/dt_old: a stack settled at dt/4 keeps its height through a switch
     to dt, and the converged contact impulses scale by ~4x (support impulse
-    is force x dt)."""
+    is force x dt).
+
+    The contact law rests the stack at its sag, which grows with dt^2: interface j of the three cubes (0 the ground)
+    sinks c (3 - j) g0 dt^2 g / CONTACT_PUSH_OUT (c = 1 on the ground, 2 between cubes:
+    :class:`.test_feather_pgs_regimes.TestQ11Stack`), so the top settles 9 such units lower at the larger step."""
     with wp.ScopedDevice(device):
         model, pipeline, solver = _stack(device)
         contacts = pipeline.contacts()
@@ -142,7 +146,9 @@ def test_warm_carry_scales_with_dt(test: unittest.TestCase, device):
         ratio = i_big / i_small
         test.assertAlmostEqual(ratio, dt_big / dt_small, delta=0.6, msg=f"impulse ratio {ratio:.2f}, want ~4")
         test.assertLess(abs(zs[0] - z_before), 1.0e-3, "stack popped on the timestep switch")
-        test.assertLess(abs(zs[-1] - z_before), 2.0e-3, f"stack drifted after the switch (dz={zs[-1] - z_before:.4f})")
+        sag = 9.0 * float(CONTACT_SOFT_G) * 9.81 * (dt_big**2 - dt_small**2) / float(CONTACT_PUSH_OUT)
+        drift = zs[-1] - z_before + sag
+        test.assertLess(abs(drift), 2.0e-3, f"stack drifted after the switch beyond the law's sag (dz={drift:.4f})")
 
 
 def test_warm_carry_no_kick_after_dt_change_on_impact(test: unittest.TestCase, device):

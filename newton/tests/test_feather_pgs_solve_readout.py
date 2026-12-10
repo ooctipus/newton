@@ -104,6 +104,8 @@ class _SparseCase:
     their one support class in the one store, the change read back from the walk's ``du``."""
 
     def __init__(self, device, problem, options, omega):
+        from newton.tests.test_feather_pgs_sparse_pgs import _CFM  # noqa: PLC0415
+
         _, indices, rows, _, bias, types, parents, mu, impulses, _, _, incident, diagonal = problem
         if options.get("active_rows"):
             parents[types == 0] = -1  # A linked normal keeps the full sweep.
@@ -142,6 +144,7 @@ class _SparseCase:
             "world_dof_indices": wp.array(np.arange(worlds * dofs).reshape(worlds, dofs), dtype=int, device=device),
             "v_hat": wp.zeros(worlds * dofs, device=device),
             "omega": omega,
+            "cfm": _CFM,
             "walk": self.walk,
         }
         worlds_per_block = 64 // options.get("lanes_per_world", 32)
