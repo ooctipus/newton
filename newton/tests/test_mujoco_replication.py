@@ -257,7 +257,7 @@ class TestMuJoCoReplication(unittest.TestCase):
         SolverMuJoCo.register_custom_attributes(builder)
         builder.replicate(build_prototype(), 1)
         model = builder.finalize(self.device)
-        model.custom_values = wp.array([[2.0, 3.0]], dtype=float, device=self.device)
+        model.custom_values = wp.array([[2.0, 3.0], [0.0, 0.0]], dtype=float, device=self.device)
         model.attribute_specs["custom_values"] = newton.Model.AttributeSpec(newton.Model.AttributeFrequency.WORLD)
         model.attribute_frequency["custom_values"] = newton.Model.AttributeFrequency.WORLD
         prepared = SolverMuJoCo(model, njmax=64, nconmax=32)
@@ -267,7 +267,7 @@ class TestMuJoCoReplication(unittest.TestCase):
                 source.mjw_data.qpos.fill_(0.25)
                 source.mjw_data.efc.id.fill_(21)
                 owner = source.model if source_strided else target.model
-                owner.custom_values = wp.zeros((2 * owner.world_count, 2), dtype=float, device=self.device)[::2]
+                owner.custom_values = wp.zeros((2 * (owner.world_count + 1), 2), dtype=float, device=self.device)[::2]
                 arrays = (target.mjw_data.qpos, target.mjw_data.efc.id, target.model.custom_values)
                 snapshots = [array.numpy().copy() for array in arrays]
                 states = ((source.model.state(), target.model.state()),)
