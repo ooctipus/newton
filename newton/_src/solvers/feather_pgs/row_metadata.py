@@ -7,6 +7,7 @@ import warp as wp
 
 from .device_preludes import CPU_MATH, dual_native
 from .row_laws import ROW_CONTACT, ROW_KINDS
+from .row_records import line_size
 
 _RECORD_MAX_ROWS = 65535  # Parent values 0..65534; 0xffff encodes no parent.
 
@@ -186,6 +187,17 @@ def pack_moving_words(record: str, values: tuple[str, ...] = ("diagonal", "rhs",
         for word, value in zip(MOVING_WORDS, ("diagonal", "rhs", "key", "root"), strict=True)
         if value in values
     )
+
+
+@wp.func_native(
+    dual_native(
+        f"    return __int_as_float(record.data[(size_t)line * {line_size('record')} + at + {MOVING_WORDS[0]}]);\n",
+        preludes=(CPU_MATH,),
+    )
+)
+def record_diagonal(record: wp.array2d[wp.int32], line: int, at: int) -> float:
+    """The diagonal word of the dense row's record at word ``at`` of line ``line``'s records (:data:`MOVING_WORDS`)."""
+    ...
 
 
 # The soft verdict (:func:`.row_laws.contact_rhs`): a contact normal row's rhs word carries its row law's verdict in

@@ -16,7 +16,7 @@ import warp as wp
 from .device_preludes import CPU_MATH, CPU_WORDS, dual_native
 from .projection_laws import idle_key, idle_root
 from .row_laws import ROW_CONTACT, ROW_JOINT_LIMIT, ROW_TORSION
-from .row_metadata import pack_moving_words, pack_row_record, record_words, rhs_soft, rhs_tag
+from .row_metadata import pack_moving_words, pack_row_record, record_diagonal, record_words, rhs_soft, rhs_tag
 from .row_records import DenseRows, line_size
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -148,7 +148,7 @@ def row_idle_key(kind: int, rhs: float, diagonal: float) -> float:
 def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Function]:
     """The records' writers of a line whose records are packed or ``split`` (:func:`.row_metadata.split_records`, fixed
     where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record``,
-    ``write_world_records`` and ``write_row_rhs``."""
+    ``write_world_records`` and ``write_held_record``."""
     store = _record_store(split)
     header, dense = record_words(True, split), record_words(False, split)
 
@@ -230,19 +230,28 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
             for slot in range(lane, wp.min(count, records.base[line]), lanes):
                 write_row_record(records, rows, incident[line, slot], line, slot, False)
 
-    def write_row_rhs(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int):
-        """Store row ``slot``'s record's rhs alone (its rhs plus ``incident``, a contact normal's re-tagged with its
-        law's verdict, :func:`.row_metadata.rhs_tag`; :func:`store_rhs_word`): a free row that a substep holds keeps
-        the rest of its record (``contact_row_life``, :func:`.walk_rows.free_body_contact_rows`)."""
+    def write_held_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int):
+        """Store the record of row ``slot`` that a substep holds (``contact_row_life``): its rhs (its rhs plus
+        ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`) and, for a
+        dense row, the moving words it takes from its record's own diagonal (the row pass zeroes the dense rows'
+        diagonals), its diagonal restored to the row; the rest of its record stays the substep's that formed it."""
         at = record_at(records, line, slot)
         if at >= 0:
             law_rhs = rows.rhs[line, slot]
             rhs = law_rhs + incident
-            if rows.row_type[line, slot] == ROW_CONTACT:
+            kind = rows.row_type[line, slot]
+            if kind == ROW_CONTACT:
                 rhs = rhs_tag(rhs, rhs_soft(law_rhs))
-            store_rhs_word(records.record, line, at, rhs)
+            if slot >= records.base[line]:
+                store_rhs_word(records.record, line, at, rhs)
+            else:
+                diagonal = record_diagonal(records.record, line, at)
+                rows.diag[line, slot] = diagonal
+                store_moving_words(
+                    records.record, line, at, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
+                )
 
-    return write_row_record, wp.func(_name(write_world_records, split)), wp.func(_name(write_row_rhs, split))
+    return write_row_record, wp.func(_name(write_world_records, split)), wp.func(_name(write_held_record, split))
 
 
 def bind_row_records(placement) -> RowRecords:

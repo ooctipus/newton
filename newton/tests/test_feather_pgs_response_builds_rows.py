@@ -257,6 +257,140 @@ def _box_run(device, pins=None, steps: int = 12):
     return rows, solver, state.body_q.numpy(), state.body_qd.numpy()
 
 
+class TestHeldDenseRows(unittest.TestCase):
+    """A tree's contact rows held between the substeps that form them (``contact_row_life``)."""
+
+    @staticmethod
+    def _pair(life: int, substeps: int, box: bool):
+        """A hinged box pair resting on the ground (its contacts the tree's dense rows; ``box``: a free box on its
+        root, :func:`.test_feather_pgs_sweep_colored.add_hinged_pair`) and a solver whose rows live ``life`` substeps
+        of ``substeps``, every row's record streamed (``mf_storage='line'``)."""
+        import newton  # noqa: PLC0415
+        from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair  # noqa: PLC0415
+
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        add_hinged_pair(builder, 0.0, lift=0.0 if box else 5.0)
+        model = builder.finalize(device=DEVICE)
+        solver = newton.solvers.SolverFeatherPGS(
+            model,
+            substeps=substeps,
+            contact_row_life=life,
+            pgs_iterations=8,
+            pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line"),
+        )
+        return model, solver, newton.CollisionPipeline(model, contact_matching="sticky")
+
+    def test_held_row_takes_the_fresh_rows_rhs_where_its_tree_rests(self):
+        """One step of two substeps from rest: rows held on the second substep (``contact_row_life=2``) keep the
+        diagonals the first substep formed (those of a step of that one substep alone, bit for bit; the row's
+        diagonal is its record's, restored over the row pass's clear) and re-form their rhs at the second substep's
+        poses; where the tree barely moved (it starts at rest, one 2 ms substep), each held row's rhs word is the fresh
+        rows' (``contact_row_life=1``) to float rounding of the tree's motion. A fresh friction row's diagonal is not
+        the held one's: it takes the friction point the first substep's impulses moved."""
+        words = {}
+        for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2)):
+            model, solver, pipeline = self._pair(life, substeps, box=False)
+            self.assertEqual(solver.spec.classes.support, "dense")
+            contacts = pipeline.contacts()
+            state, out = model.state(), model.state()
+            pipeline.collide(state, contacts)
+            solver.step(state, out, model.control(), contacts, substeps / 480.0)
+            p = solver.placement
+            self.assertEqual(int(p.world_held.numpy()[0]), int(substeps > 1), "the world keeps its slots")
+            rows = int(p.constraint_count.numpy()[0])
+            self.assertGreater(rows, 0, "the pair must touch the ground")
+            line = int(p.dense_first.numpy()[0])
+            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:rows]
+            np.testing.assert_array_equal(record[:, 1].view(np.float32), p.diag.numpy()[line, :rows])
+            words[name] = record[:, 1:3].view(np.float32)
+        held = words["held"]
+        self.assertTrue(np.isfinite(held).all())
+        np.testing.assert_array_equal(held[:, 0], words["first"][:, 0])
+        self.assertFalse(np.array_equal(held[:, 0], words["fresh"][:, 0]))
+        np.testing.assert_allclose(held[:, 1], words["fresh"][:, 1], rtol=1.0e-4, atol=1.0e-6)
+
+    def test_stack_held_three_substeps_rests_at_its_fresh_rows_depth(self):
+        """A free box on a hinged pair, both resting on the ground (every contact a dense row of the tree), held two
+        substeps of three (``contact_row_life=3``): after 40 frames of six substeps every body rests within 0.2 mm
+        of where rows formed every substep rest it."""
+        settled = []
+        for life in (1, 3):
+            model, solver, pipeline = self._pair(life, 6, box=True)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            control = model.control()
+            for frame in range(40):
+                src, dst = states[frame % 2], states[(frame + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 6.0 / 240.0)
+            settled.append(states[0].body_q.numpy())
+        self.assertTrue(np.isfinite(settled[1]).all())
+        np.testing.assert_allclose(settled[1][:, :3], settled[0][:, :3], rtol=0.0, atol=2.0e-4)
+
+    def test_turned_row_is_formed_again_and_a_resting_row_holds(self):
+        """Two hinged pairs on the ground in one world, the second spun about the vertical at 40 rad/s, one step of two
+        substeps of 1/480 s. Held on the second substep (``contact_row_life=2``), the spinning pair's rows would turn
+        0.083 rad over the hold, past ``contact_row_turn`` (0.05 rad): they are formed again, their entries, diagonal
+        and rhs those of rows formed every substep (``contact_row_life=1``) bit for bit. The resting pair's rows hold:
+        their diagonals are the first substep's (a step of that one substep alone), not the fresh ones."""
+        import newton  # noqa: PLC0415
+        from newton._src.solvers.feather_pgs.row_records import UNIT_CONTACT, UNIT_SHIFT  # noqa: PLC0415
+        from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair  # noqa: PLC0415
+
+        spin = 40.0
+        found = {}
+        for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2)):
+            builder = newton.ModelBuilder()
+            builder.add_ground_plane()
+            add_hinged_pair(builder, 0.0, lift=5.0)
+            add_hinged_pair(builder, 1.0, lift=5.0)
+            model = builder.finalize(device=DEVICE)
+            solver = newton.solvers.SolverFeatherPGS(
+                model,
+                substeps=substeps,
+                contact_row_life=life,
+                pgs_iterations=8,
+                pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line"),
+            )
+            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+            state, out = model.state(), model.state()
+            # The second pair's root (its free joint, after the first pair's two joints and its free box's): spun
+            # about the vertical, its child with it.
+            qd = state.joint_qd.numpy()
+            qd[int(model.joint_qd_start.numpy()[3]) + 5] = spin
+            state.joint_qd.assign(qd)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            self.assertAlmostEqual(float(state.body_qd.numpy()[3][5]), spin, places=3)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            solver.step(state, out, model.control(), contacts, substeps / 480.0)
+            p = solver.placement
+            rows = int(p.constraint_count.numpy()[0])
+            line = int(p.dense_first.numpy()[0])
+            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:rows]
+            source = p.unit_source.numpy()[line, :rows]
+            self.assertTrue(((source >> UNIT_SHIFT) == UNIT_CONTACT).all(), "every row a contact's")
+            contact = (source & ((1 << UNIT_SHIFT) - 1)) // 4
+            bodies = model.shape_body.numpy()[contacts.rigid_contact_shape0.numpy()[contact]]
+            bodies = np.maximum(bodies, model.shape_body.numpy()[contacts.rigid_contact_shape1.numpy()[contact]])
+            found[name] = {
+                "spinning": bodies >= 3,
+                "entries": p.packed_Z.numpy()[line, :rows].copy(),
+                "words": record[:, 1:3].view(np.float32).copy(),
+            }
+        held, fresh, first = found["held"], found["fresh"], found["first"]
+        spinning = held["spinning"]
+        np.testing.assert_array_equal(spinning, fresh["spinning"])
+        np.testing.assert_array_equal(spinning, first["spinning"])
+        self.assertTrue(spinning.any() and not spinning.all(), "both pairs must touch the ground")
+        np.testing.assert_array_equal(held["entries"][spinning], fresh["entries"][spinning])
+        np.testing.assert_array_equal(held["words"][spinning], fresh["words"][spinning])
+        np.testing.assert_array_equal(held["words"][~spinning, 0], first["words"][~spinning, 0])
+        self.assertFalse(np.array_equal(held["words"][~spinning, 0], fresh["words"][~spinning, 0]))
+
+
 class TestLineImpulses(unittest.TestCase):
     """The line's impulses read and written in place, where the line is past the sweep's stage."""
 

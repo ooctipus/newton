@@ -868,14 +868,22 @@ class RowLaws:
         return bias
 
     def write_walked(
-        self, solver, state_in, contacts: Contacts | None, dt: float, part: int = walk_rows.WRITE_ROWS
+        self,
+        solver,
+        state_in,
+        contacts: Contacts | None,
+        dt: float,
+        part: int = walk_rows.WRITE_ROWS,
+        rows_held: bool = False,
     ) -> None:
         """The one writer, after the row pass: every dense row's seed walked into its placement's sink, its diagonal,
         incident velocity and rhs, once the predictor's ``v_hat`` and its decided set are known. The general
         placement's (:func:`.walk_rows.walked_rows_kernel`): a world's lanes release its trees' slips, write and close
         its bilateral blocks, then walk every other row into the packed rows, corrected on the blocks it touches;
-        ``part`` its rows (every row, the topology's, or the rest). The support placement's (case K1,
-        :meth:`write_support`); the sparse diagonal's (case K2, :meth:`write_slot_rows`)."""
+        ``part`` its rows (every row, the topology's, or the rest); a substep that holds the rows (``rows_held``, the
+        ``contact_row_life`` option) re-forms each one's rhs alone where its bodies turn within ``contact_row_turn``.
+        The support placement's (case K1, :meth:`write_support`); the sparse diagonal's (case K2,
+        :meth:`write_slot_rows`)."""
         contact_input = (
             bind_contact_input(solver, state_in, solver.factor, contacts, dt)
             if contacts is not None
@@ -890,7 +898,7 @@ class RowLaws:
         elif solver.spec.classes.support == "diagonal":
             self.write_slot_rows(solver, contacts, contact_input, dt)
         else:
-            self.write_general(solver, state_in, contact_input, dt, part)
+            self.write_general(solver, state_in, contact_input, dt, part, rows_held)
 
     def joint_seeds(self, solver, state_in) -> walk_rows.JointSeeds:
         """What the one writer's seeds read besides the contact input (:class:`.walk_rows.JointSeeds`): the mimics' and
@@ -910,8 +918,11 @@ class RowLaws:
         seeds.body_com = model.body_com
         return seeds
 
-    def write_general(self, solver, state_in, contact_input: ContactInput, dt: float, part: int) -> None:
-        """The general placement's one writer (:func:`.walk_rows.walked_rows_kernel`), the rows of ``part``."""
+    def write_general(
+        self, solver, state_in, contact_input: ContactInput, dt: float, part: int, rows_held: bool
+    ) -> None:
+        """The general placement's one writer (:func:`.walk_rows.walked_rows_kernel`), the rows of ``part``, held
+        where ``rows_held`` while their bodies turn within ``contact_row_turn``."""
         placement, factor, model = solver.placement, solver.factor, solver.model
         dummy_int = placement.dummy_is_free_rigid
         blocks = factor.block_capacity if factor.eliminates else 0
@@ -943,6 +954,10 @@ class RowLaws:
             *law[3:],
             placement.topology_rows,
             int(part),
+            # The hold's substeps where the substep holds its rows, and the turn a held row's bodies may make over it.
+            solver.options.contact_row_life - 1 if rows_held else 0,
+            solver.options.contact_row_turn,
+            placement.world_held,
             self.row_seeds(solver, dt, *law),
             placement.world_acts,
             bind_row_records(placement),

@@ -373,9 +373,9 @@ class Step:
         self.event = event
         # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
         self.held = held
-        # A substep that holds its collision pass's free-body contact rows (the ``contact_row_life`` option): it re-forms
-        # each row's rhs alone (.walk_rows.free_body_contact_rows), the colored slots take only the rhs, and the colored
-        # friction records ahead of the sweep stay the forming substep's.
+        # A substep that holds its collision pass's contact rows (the ``contact_row_life`` option): it re-forms each row's
+        # rhs alone (.walk_rows.free_body_contact_rows, .walk_rows.walked_rows_kernel), the colored slots take only the
+        # rhs, and the colored friction records ahead of the sweep stay the forming substep's.
         self.rows_held = rows_held
         # The substep's place in the step (the stages only some substeps run, :data:`WHEN`); on the first, the other
         # caller's states the step's later substeps write, which the enter passes the bodies no tree holds into.
@@ -684,8 +684,8 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # kind and each row's streamed record once the row is final; only the free bodies' regions, whose rows their
         # fill writes, are linked here, before their listing reads the rings. The sparse diagonal's schedule reads the
         # rows the writer wrote and the marks of their slots.
-        (s4r, "write_walked", holds and not beside_rest, *join, (*walk, rest_part)),
-        (s4r, "write_walked_beside", beside_rest, (STEP, "beside", topology, *walk, WRITE_REST)),
+        (s4r, "write_walked", holds and not beside_rest, *join, (*walk, rest_part, ROWS_HELD)),
+        (s4r, "write_walked_beside", beside_rest, (STEP, "beside", topology, *walk, WRITE_REST, ROWS_HELD)),
         (s4r, "link_regions", regions, (laws, "link_regions", solver, CONTACTS)),
         # The free bodies' regions follow the rings the link made, from their bases.
         (s4r, "join_bases", regions, (bases, "join")),

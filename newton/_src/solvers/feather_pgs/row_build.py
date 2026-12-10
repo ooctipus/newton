@@ -71,6 +71,45 @@ def incident_projection(data: ContactInput, body: int, art: int, row: int, point
 
 
 @wp.func
+def body_twist(data: ContactInput, body: int, art: int):
+    """``body``'s predicted twist (linear part first) about its tree's origin: its current motion columns times the
+    frozen incident velocity (the predictor's ``v_hat``) over the coordinates its response mask sets, in ascending
+    order; zero off a tree. A held contact row's incident velocity and its bodies' turn over the hold read it
+    (:func:`twist_incident`, ``contact_row_turn``)."""
+    twist = wp.spatial_vector()
+    if art >= 0 and body >= 0:
+        mask = data.body_mask[body]
+        first = data.dof_start[art]
+        for dof in range(data.response_dofs[art]):
+            if (mask & (wp.uint32(1) << wp.uint32(dof))) != wp.uint32(0):
+                twist += data.motion[first + dof] * data.incident[first + dof]
+    return twist
+
+
+@wp.func
+def twist_incident(
+    data: ContactInput,
+    twist_a: wp.spatial_vector,
+    art_a: int,
+    twist_b: wp.spatial_vector,
+    art_b: int,
+    row: int,
+    point: wp.vec3,
+    direction: wp.vec3,
+):
+    """Contact row ``row``'s incident velocity ``J v_hat`` at ``point`` along ``direction`` from its bodies' twists
+    (:func:`body_twist`): its first body's entry less its second's (:func:`.contact_laws.contact_row_entry`)."""
+    incident = float(0.0)
+    if art_a >= 0:
+        incident = contact_row_entry(row, twist_a, direction, point, data.origin[art_a])
+    other = float(0.0)
+    if art_b >= 0:
+        other = contact_row_entry(row, twist_b, direction, point, data.origin[art_b])
+    incident -= other
+    return incident
+
+
+@wp.func
 def contact_torsion_mu(data: ContactInput, c: int) -> float:
     """Contact ``c``'s authored torsional coefficient ``mu_t`` [m]: under contact torsion its shapes' torsional
     friction combined as the friction coefficient is (:func:`.contact_laws.contact_friction`), else 0. A region's

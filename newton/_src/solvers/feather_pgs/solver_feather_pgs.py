@@ -239,6 +239,7 @@ class SolverFeatherPGS(SolverBase):
         *,
         substeps: int = 1,
         contact_row_life: int = 1,
+        contact_row_turn: float = 0.05,
         angular_damping: float = 0.0,
         update_mass_matrix_interval: int = 1,
         enable_contact_friction: bool = True,
@@ -278,14 +279,26 @@ class SolverFeatherPGS(SolverBase):
                 (``state_in.body_f``). A step that collides each time takes 1. The free-body contact rows' spring is at
                 most twice the pass's rate, ``min(pi, 4 pi / substeps)`` times the substep
                 (:func:`.row_laws.contact_omega_dt`). Must be positive. Defaults to 1.
-            contact_row_life (int, optional): The substeps a free-body contact row lives. Substep ``k`` of a step with
-                ``k % contact_row_life == 0`` forms the free bodies' contact rows; the substeps between hold them: each
-                row keeps its entries, diagonal, record and friction record from the substep that formed it and
-                re-forms its right-hand side alone at the bodies' current poses and predicted velocities (the
-                Jacobian at the row's held normal, tangents and point is current; its effective mass lags by up to
-                ``contact_row_life - 1`` substeps). A world that reserves its contacts' rows anew forms them; the free
-                bodies' friction regions (a plan without contact identity) form their rows every substep. 1 forms
+            contact_row_life (int, optional): The substeps a contact row lives. Substep ``k`` of a step with
+                ``k % contact_row_life == 0`` forms the contact rows; the substeps between hold them: each row keeps
+                its entries, diagonal, record and friction record from the substep that formed it and re-forms its
+                right-hand side alone at the bodies' current poses and predicted velocities (the Jacobian at the
+                row's held normal, tangents and point is current; its effective mass lags by up to
+                ``contact_row_life - 1`` substeps), a free body's row and a tree's alike; a tree's row only while its
+                bodies turn within ``contact_row_turn``. A world that reserves its contacts' rows anew forms them, a
+                world with bilateral blocks (whose closure reads every row) writes its rows every substep, and the
+                free bodies' friction regions (a plan without contact identity) form their rows every substep. 1 forms
                 every row every substep. Must be positive. Defaults to 1.
+            contact_row_turn (float, optional): The turn [rad] a held tree contact row's bodies may make over the
+                hold. A tree's row holds its whole walked response (its tree's coordinates), exact only at the
+                configuration that formed it: on a substep that holds the rows, a row whose bodies' predicted angular
+                speed times the hold (``(contact_row_life - 1)`` substeps) exceeds this bound is formed again, the
+                others hold. Measured on the 32,000-ragdoll pile at ``contact_row_life=3`` (2.08 ms substeps): with
+                every tree row held, one limb's contact pumped its spin from about 100 to 1,345 rad/s and went
+                non-finite; at 0.05 rad (12 rad/s) every perturbed run stays finite, the fall's fast-spinning bodies
+                are as few as with rows formed every substep, and the resting piles keep the held rows' shallower
+                depth; 0.02 rad reads the same physics at a higher cost. Must be finite and non-negative. Defaults
+                to 0.05.
             contact_torsion: Resist spin about each contact's normal: a friction contact takes a spin row beside its
                 friction pair, and the pair and the spin row share the elliptic cone
                 ``|(t1 / mu, t2 / mu, s / mu_t)| <= lambda_n`` (the soft-finger contact). ``mu_t`` [m] is the

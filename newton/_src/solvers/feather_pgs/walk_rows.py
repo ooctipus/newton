@@ -70,7 +70,15 @@ from .kernel_template import python_kernel
 from .packed_rows import RowClasses, class_rank
 from .projection_laws import friction_record
 from .response_builds_rows import RowRecords, record_writers
-from .row_build import contact_row_kind, contact_row_law, incident_projection, member_row_law, write_contact_row
+from .row_build import (
+    body_twist,
+    contact_row_kind,
+    contact_row_law,
+    incident_projection,
+    member_row_law,
+    twist_incident,
+    write_contact_row,
+)
 from .row_kernels import RowBias, row_bias, row_bias_words
 from .row_laws import LINK_ROWS
 from .row_records import (
@@ -207,6 +215,12 @@ def emits(seeds: RowSeeds, world: int, rows: int) -> bool:
 def world_sync(lanes: int):
     """Synchronize this thread's world group of ``lanes`` lanes (a power of two up to 32, within a warp; nothing on the
     CPU, where one thread runs the world)."""
+
+
+@wp.func_native(dual_native("    return ANY(flag);\n", preludes=(lane_group("lanes"),)))
+def group_any(flag: bool, lanes: int) -> bool:
+    """Whether any lane of this thread's world group of ``lanes`` lanes has ``flag`` (:func:`world_sync`'s group;
+    ``flag`` itself on the CPU, where one thread runs the world)."""
 
 
 def writer_lanes(rows: int, capacity: int, device, worlds: int = 0, entries: int = 0) -> int:
@@ -410,6 +424,50 @@ def unit_reader(links: bool, unit_rows: int = 1, contacts: bool = True, kinds: b
 
 
 @cache
+def held_row_writer(split: bool = False) -> wp.Function:
+    """The one writer's held row (``contact_row_life``) for a line whose records are packed or ``split``
+    (:func:`.response_builds_rows.record_writers`): ``held_row``."""
+    _, _, write_held_record = record_writers(split)
+
+    def held_row(
+        rows: DenseRows,
+        data: ContactInput,
+        bias: RowBias,
+        sink: RowSink,
+        records: RowRecords,
+        unit: RowUnit,
+        line: int,
+        slot: int,
+        hold: int,
+        row_turn: float,
+    ):
+        """Whether row ``slot`` (``unit``) holds on a substep of a hold of ``hold`` substeps: a contact row whose
+        bodies' predicted spin (:func:`.row_build.body_twist`) turns them at most ``row_turn`` over the hold. A row the
+        writer formed is exact only at the configuration that formed it (its whole walked response, the tree's
+        coordinates), so a turned one is formed again. A row that holds keeps its entries, diagonal and friction
+        record and re-forms its rhs alone: its law's words at the current poses (the unit reader's), its incident
+        velocity at its point from its bodies' twists (:func:`.row_build.twist_incident`) and its record's moving
+        words (:func:`.response_builds_rows.record_writers`' ``write_held_record``)."""
+        if unit.dof0 >= 0:
+            return False
+        twist_a = body_twist(data, unit.body_a, unit.art_a)
+        twist_b = body_twist(data, unit.body_b, unit.art_b)
+        spin = wp.max(wp.length(wp.spatial_bottom(twist_a)), wp.length(wp.spatial_bottom(twist_b)))
+        if spin <= row_turn / (float(hold) * bias.dt):
+            incident = twist_incident(
+                data, twist_a, unit.art_a, twist_b, unit.art_b, unit.row, unit.point, unit.frame[0]
+            )
+            sink.row_incident[line, slot] = incident
+            row_bias(rows, bias, line, slot, incident)
+            write_held_record(records, rows, incident, line, slot)
+            return True
+        return False
+
+    held_row.__name__ = held_row.__qualname__ = "held_row" + ("_split" if split else "")
+    return wp.func(held_row)
+
+
+@cache
 def walked_rows_kernel(
     blocks: int,
     mimic_blocks: bool,
@@ -451,6 +509,14 @@ def walked_rows_kernel(
     :meth:`.rows.RowLaws.bound_topology`) are known before the contacts, so a launch writes them alone, beside the
     contact pass, a second the rest and the closure (``emit``: only a few, :data:`TOPOLOGY_BESIDE`; its tier the rest).
 
+    ``hold``: on a substep that holds its rows (``contact_row_life``), the substeps of the hold
+    (``contact_row_life - 1``; 0 on a substep that forms them). Where its world keeps its contacts' slots
+    (``world_held``, :data:`.placement.CONTACT_PASS`) and has no closure, the rest part holds each contact row whose
+    bodies' predicted turn over the hold is within ``row_turn`` (``contact_row_turn``, :func:`held_row`): it keeps its
+    entries, diagonal and friction record and re-forms its rhs alone, as the free bodies' writer does
+    (:func:`free_body_contact_rows`); every other row walks as on a substep that forms them. A lane group none of whose
+    rows walks skips the walk (:func:`group_any`).
+
     ``side``: whether the model's records can have a side (:attr:`.tree_factor.TreeFactor.walk_side`); ``tables``: the
     walking classes' path tables (:func:`.factor.walk.walk_prelude`), each tree's path read from constant memory by its
     class.
@@ -480,6 +546,7 @@ def walked_rows_kernel(
     group stores its consecutive rows as one block (:func:`row_stage_place`): the group's lanes then take the world's
     rows in turns, every lane at every turn (0: each lane its rows, each entry stored in place)."""
     write_row_record, write_world_records, _ = record_writers(split)
+    held_row = held_row_writer(split)
     has_blocks = blocks > 0
     if has_blocks:
         close = close_world(blocks, entries, mimic_blocks, WRITERS["packed_blocks"].block, closure)
@@ -507,6 +574,9 @@ def walked_rows_kernel(
         bias: RowBias,
         topology: wp.array[int],
         part: int,
+        hold: int,
+        row_turn: float,
+        world_held: wp.array[int],
         sink_seeds: RowSeeds,
         acts: wp.array[int],
         records: RowRecords,
@@ -580,16 +650,25 @@ def walked_rows_kernel(
         if part != WRITE_TOPOLOGY and lane == 0:
             records.writes[1, world] = 1
         held = records.writes[0, world] != 0 and part != WRITE_TOPOLOGY
+        # A substep that holds the rows of a world that keeps its contacts' slots and has no closure: each contact row
+        # whose bodies turn within ``row_turn`` over the hold holds (held_row), every other row walks.
+        holding = False
+        if wp.static(not has_blocks):
+            holding = hold != 0 and world_held[world] != 0 and part != WRITE_TOPOLOGY
         if wp.static(stage > 0):
             forms = metric.shape[2] > 1
             base = records.base[line]
             # The world's rows in turns of its lanes, every lane at every turn (the group stores the turn's rows
-            # together); a lane past the rows reads the last one and walks none.
+            # together); a lane past the rows reads the last one and walks none. A row that holds does its work
+            # before the turn's walk.
             for turn in range(first, end, lanes):
                 slot = turn + lane
                 source = support.units[line, wp.min(slot, end - 1)]
                 unit = read_unit(rows, data, law, seeds, line, wp.min(slot, end - 1), source)
                 active = slot < end and unit.rows > 0
+                if holding and active:
+                    if held_row(rows, data, bias, sink, records, unit, line, slot, hold, row_turn):
+                        active = False
                 # Each friction contact's record where its rows are written (where the sweep reads them by row: a dense
                 # contact's, below the line's body base, past which the colored units keep the free bodies' by place):
                 # the walk gives the lane that forms it the contact's Gram, its rows' count in place of the flag.
@@ -598,9 +677,10 @@ def walked_rows_kernel(
                     row = source & ((1 << UNIT_SHIFT) - 1)
                     if slot - (row & 3) >= base:
                         row = -1
-                gram = walk(sink, unit, active, lanes, line, slot, row, data.slots_needed, arrivals)
-                if gram[1, 2] != 0.0:
-                    store_contact_record(rows, metric, line, slot - (row & 3), int(gram[1, 2]), gram)
+                if not holding or group_any(active, lanes):
+                    gram = walk(sink, unit, active, lanes, line, slot, row, data.slots_needed, arrivals)
+                    if gram[1, 2] != 0.0:
+                        store_contact_record(rows, metric, line, slot - (row & 3), int(gram[1, 2]), gram)
                 if active:
                     incident = sink.row_incident[line, slot]
                     row_bias(rows, bias, line, slot, incident)
@@ -610,12 +690,17 @@ def walked_rows_kernel(
                 source = support.units[line, slot]
                 unit = read_unit(rows, data, law, seeds, line, slot, source)
                 if unit.rows > 0:
-                    walk(sink, unit)
-                    incident = sink.row_incident[line, slot]
-                    row_bias(rows, bias, line, slot, incident)
-                    # A row no closure follows is final here: its lane stores its record.
-                    if wp.static(not has_blocks):
-                        write_row_record(records, rows, incident, line, slot, held)
+                    walks = True
+                    if holding:
+                        if held_row(rows, data, bias, sink, records, unit, line, slot, hold, row_turn):
+                            walks = False
+                    if walks:
+                        walk(sink, unit)
+                        incident = sink.row_incident[line, slot]
+                        row_bias(rows, bias, line, slot, incident)
+                        # A row no closure follows is final here: its lane stores its record.
+                        if wp.static(not has_blocks):
+                            write_row_record(records, rows, incident, line, slot, held)
         if wp.static(has_blocks):
             # The closure reads every row of the world: the launch that writes the last of them closes.
             if part != WRITE_TOPOLOGY:
@@ -2133,9 +2218,10 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     (``world_held``, :data:`.placement.CONTACT_PASS`) re-forms each row's rhs alone: its law's words at the current
     poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' current motion columns at the
     row's point (:func:`.row_build.incident_projection`, stored as the walk's), its rhs by the row law
-    (:func:`.row_kernels.row_bias_words`) and its record's rhs word; its entries, diagonal and the rest of its record
-    stay the substep's that formed them."""
-    write_row_record, _, write_row_rhs = record_writers(split)
+    (:func:`.row_kernels.row_bias_words`) and its record's rhs (:func:`.response_builds_rows.record_writers`'
+    ``write_held_record``, the one writer's held row's); its entries, diagonal and the rest of its record stay the
+    substep's that formed them."""
+    write_row_record, _, write_held_record = record_writers(split)
 
     def free_body_contact_rows(
         sink: RowSink,
@@ -2172,7 +2258,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
                 incident -= incident_projection(data, frame.body_b, data.art1[c], row, point, direction)
                 sink.row_incident[line, slot + row] = incident
                 row_bias_words(rows, bias, line, slot + row, incident, phi, beta, target, restitution)
-                write_row_rhs(records, rows, incident, line, slot + row)
+                write_held_record(records, rows, incident, line, slot + row)
             return
         for row in range(first, count, lanes):
             walk_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
