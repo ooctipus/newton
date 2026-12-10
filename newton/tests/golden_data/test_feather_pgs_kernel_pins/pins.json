@@ -97,7 +97,7 @@
   "row_kernels.allocate_link_slots": "ef48bb1c04b4d9bf872d94e346dcf59bcba1d69b53c485a8a5ea4a8291ea0a82",
   "row_kernels.prepare_fused_diagonal_joint_limits": "2f91a74cd6c4f9d4d220a8f495bb1da90270e12193207d938aa7b024c5ae5780",
   "row_kernels.write_link_rows": "f8ab78d3ef09e272c4a2a1a41dcba0ff76c94217288ec15e8a80464452635a23",
-  "row_slots.admit_world_contacts": "4f8b1b02abc3ecb6b5a50d3f4396a7dc8aecc1205e2e3b49199dae22a473bba1",
+  "row_slots.admit_world_contacts": "3b623228f6defd4b8d0ebac2e4b747561ab2d9b79e2cee0a19a23bcd8b1c3ce2",
   "row_slots.reserve_world_rows_kernel(False)": "e8fc4b65af6980d3a4a43441d40760968e0e933fbb827339036344f32a955777",
   "row_slots.reserve_world_rows_kernel(True)": "bd4d956e71756eff8ccc281f0ec3b8589130403bfa4b5d92f84c53fb67ef276e",
   "sleep._contact_load": "b5de0168fc56f9390975924c689c5d461f6561f71e61dd9be650f3b0d1f7ef4a",
@@ -395,7 +395,7 @@
   "walk_rows.write_free_body_rows('120')": "148d15a6ac13a1b065e2897ddf6fc3a488a458f61de89cd2c009d21123ea5948",
   "warm_start.carry_contacts": "36d9376ad8ff991a5dd8d78f5cf2391bc436bcc9fc029d76ce6132eea4ac27ae",
   "warm_start.forget_carried_contacts": "b5f1b662d29016bfb5e58b9e9dca88dba7a3a3f65e975c07b5c6375322687311",
-  "warm_start.gather_carried_normals": "87defa6be3e3e4051182e8d2b0ed8331ed912c5d4bb855287e4e1e76beb1eb3b",
+  "warm_start.gather_carried_normals": "f27445bd7a36bc9dffd6ef0aea2958b05c2b917997630f5692e2c0e1553b858e",
   "warm_start.prepare_world_impulses": "b45c2587adf6b748a4962d496721529919de2ec67c8d11ca4988d90159eb4a3c",
   "warm_start.reset_world_impulses": "84edef2e2ab061e57491658415c4febee6fc2a5739a234ae2d41802e3b79c80b"
  },

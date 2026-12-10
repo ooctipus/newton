@@ -126,6 +126,16 @@ class ContactFrame:
 
 
 @wp.func
+def contact_free_bodies(art_a: int, art_b: int, response_dofs: wp.array[int], is_free_rigid: wp.array[int]) -> bool:
+    """Whether a contact between articulations ``art_a`` and ``art_b`` touches free bodies only: each side a free rigid
+    body (``is_free_rigid``) or without responding coordinates (the world, a prescribed or asleep tree). A contact that
+    touches a multi-body tree is a tree contact: the row classes' physical split, whichever run its rows take."""
+    free_a = not (art_a >= 0 and response_dofs[art_a] > 0) or is_free_rigid[art_a] != 0
+    free_b = not (art_b >= 0 and response_dofs[art_b] > 0) or is_free_rigid[art_b] != 0
+    return free_a and free_b
+
+
+@wp.func
 def contact_front_end(
     at: int,
     shape0: wp.array[int],

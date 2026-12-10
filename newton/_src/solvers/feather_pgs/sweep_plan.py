@@ -1116,6 +1116,7 @@ class Sweep:
                 patch_row_law(solver),
                 self.factor.walk_view(),
                 self.forest.articulation_response_dof_count,
+                self.forest.is_free_rigid if self.forest.is_free_rigid is not None else placement.dummy_is_free_rigid,
             ],
             outputs=[placement.impulses, self.carried_wrench],
             extent=contacts.rigid_contact_count,

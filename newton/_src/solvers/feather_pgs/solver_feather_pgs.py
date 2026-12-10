@@ -160,8 +160,8 @@ class SolverFeatherPGS(SolverBase):
 
     Where the collision pipeline gives contacts identity (``contact_matching="latest"`` or ``"sticky"``: each contact
     matched to one of its last pass), each contact's normal row starts the step from the share of its last normal
-    impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the row's gap rate (``1 / (1 + beta)`` for a
-    hard row; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
+    impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the row's gap rate (the whole impulse where it
+    touches a multi-body tree, ``1 / (1 + beta)`` on free bodies; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
     start every step cold. The solver takes the identity from the model's collision pipeline at construction, and a
     step whose contacts differ in it plans the step anew (outside graph capture; under capture it raises).
 

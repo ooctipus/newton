@@ -7,7 +7,8 @@
 
 It runs wherever the steps' contacts carry identity (the collision pipeline matches each contact to one of its last
 pass: ``contact_matching="latest"`` or ``"sticky"``), and a carried contact starts from the share of its last normal
-impulse its own row law keeps stable (:func:`carry_share`). Contacts without identity start every step cold.
+impulse its own row law keeps stable (:func:`carry_share`): the whole of it where it touches a multi-body tree.
+Contacts without identity start every step cold.
 
 The warm start carries the contact normals only. A contact's friction (its tangent pair and spin row) starts every step
 cold: under the friction law its history is the anchor, whose displacement the rows' targets already carry
@@ -21,7 +22,7 @@ import warp as wp
 
 from ...core.execution import fill_lanes
 from . import field_group
-from .contact_input import ContactFrame, ContactInput, ContactRoutes, contact_frame
+from .contact_input import ContactFrame, ContactInput, ContactRoutes, contact_frame, contact_free_bodies
 from .factor.kernels import Clock, clock_dt_ratio
 from .factor.walk import CARRY_UNIT, WALK_FRAME, WalkTrees
 from .field_group import Field
@@ -196,25 +197,27 @@ def carry_side(wrench: wp.array2d[wp.int64], walk: WalkTrees, art: int, body: in
 
 
 @wp.func
-def carry_share(data: ContactInput, c: int, frame: ContactFrame) -> float:
-    """The share ``r = 1 / (1 + dt rho)`` of its last normal impulse contact ``c`` starts the step from, ``rho`` its
-    normal row's gap rate in penetration (:func:`.row_build.contact_gap_rate` at its capped beta,
-    :func:`.row_build.contact_normal_beta`, the bias scale the region sweep passes): ``1 / (1 + beta)`` for a hard row,
-    0.8333 at FeatherPGS's push-out factor 0.2; a material row's from its spring's rate.
+def carry_share(data: ContactInput, c: int, frame: ContactFrame, free: bool) -> float:
+    """The share ``r = 1 / (1 + dt rho)`` of its last normal impulse contact ``c`` starts the step from, ``rho`` the
+    rate at which its normal row's push-out undoes a carried impulse (:func:`.row_build.contact_gap_rate` at its
+    capped beta, :func:`.row_build.contact_normal_beta`, and the push-out's scale): a material row's from its
+    spring's rate; a contact that touches a multi-body tree (not ``free``, :func:`.contact_input.contact_free_bodies`)
+    takes no push-out, ``r = 1``: it starts from its whole last impulse, the reference solver's warm start, whose growth the soft
+    law's own leak ``g`` bounds; a free-body contact ``1 / (1 + beta)``.
 
     A warm-started Gauss-Seidel substep keeps ``r`` of the push-out the carried impulse was driving (``r beta`` of the
     gap) and lets ``1 - r`` go. Along a structure's slow motions (a mode a row's correction reaches by a small share
-    ``d``: a column, a stack, a pile) the amplitude changes by ``d K (r beta - (1 - r)) / (2 (1 - r)^2)`` a substep
-    over ``K`` sweeps, so it grows exactly when ``r beta > 1 - r``, for any sweep count: ``1 / (1 + beta)`` is the
-    largest share every structure holds. Measured (a 20-box column, 4 sweeps, 1/480 s): its fastest box moves at
-    0.037 m/s at the share, 0.164 at 0.9 and 0.279 with the full carry, which bounce, and the cold solve drops the
-    column; the bound moves with beta as predicted (0.1: 0.9 calm, 0.95 bounces; 0.3: 0.75 calm, 0.8333 bounces).
-    The reference solver derives its sweep schedule from the same condition for its soft rows
-    (``phoenx.constraint_container.contact_spring_omega_dt``: ``beta r <= 1 - r + V i / m``); a hard row is its case
-    ``i = 0``."""
+    ``d``: a column, a stack, a pile) a hard row's amplitude changes by ``d K (r beta - (1 - r)) / (2 (1 - r)^2)`` a
+    substep over ``K`` sweeps, so it grows exactly when ``r beta > 1 - r``: ``1 / (1 + beta)`` is the largest share a
+    hard row holds (a 20-box column, 4 sweeps, 1/480 s, bounced with the whole carry under the rigid law). A soft row
+    leaks ``g`` of its impulse a visit, which bounds the whole carry: the reference solver carries every matched
+    contact's whole impulse (``phoenx.contact_ingest``) and keeps its reduced-coordinate contacts at the Nyquist
+    spring. Measured on the 64-ragdoll pile (8 perturbed runs): the whole carry rests it 21% shallower than the share
+    and calms its fall."""
     phi = frame.phi
     beta = contact_normal_beta(data, c, frame.body_a, frame.body_b, phi)
-    return 1.0 / (1.0 + data.dt * contact_gap_rate(data, c, wp.min(phi, 0.0), beta, 1.0, False))
+    push = wp.where(free, 1.0, 0.0)
+    return 1.0 / (1.0 + data.dt * contact_gap_rate(data, c, wp.min(phi, 0.0), beta, push, False))
 
 
 @wp.kernel
@@ -230,6 +233,7 @@ def gather_carried_normals(
     law: PatchRowLaw,
     walk: WalkTrees,
     response_dofs: wp.array[int],
+    is_free_rigid: wp.array[int],
     # in-out
     impulses: wp.array2d[float],
     wrench: wp.array2d[wp.int64],
@@ -274,7 +278,11 @@ def gather_carried_normals(
     line = first[world]
     frame = contact_frame(data, law, c)
     impulse = carried_normal(
-        carry_share(data, c, frame) * clock_dt_ratio(clock[0]) * carry.impulse[mi], routes.normal[c], carry.normal[mi]
+        carry_share(data, c, frame, contact_free_bodies(data.art0[c], data.art1[c], response_dofs, is_free_rigid))
+        * clock_dt_ratio(clock[0])
+        * carry.impulse[mi],
+        routes.normal[c],
+        carry.normal[mi],
     )
     impulses[line, slot] = impulse
     if impulse == 0.0:

@@ -238,6 +238,7 @@ def gather_rows(
             law,
             WalkTrees(),
             wp.zeros(1, dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),  # no free rigid body: every side the world's
         ],
         outputs=[impulses, wp.zeros((1, 6), dtype=wp.int64, device=device)],
         device=device,

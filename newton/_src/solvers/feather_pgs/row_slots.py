@@ -14,7 +14,7 @@ from ...core import union_find
 from ...core.execution import fill_lanes
 from ...sim import BodyFlags
 from .contact_filters import contact_normal_gap_limit
-from .contact_input import ContactInput
+from .contact_input import ContactInput, contact_free_bodies
 from .contact_laws import (
     contact_authored,
     contact_endpoints,
@@ -172,9 +172,7 @@ def _admit_contact(
         admitted = kept != 0 or not (phi > normal_gap_limit)
         if admitted and twists.shape[0] > 0:
             # The free bodies' law where neither side has coordinates of a tree that is not a free body.
-            free = (not (art_a >= 0 and data.response_dofs[art_a] > 0) or not a_non_free) and (
-                not (art_b >= 0 and data.response_dofs[art_b] > 0) or not b_non_free
-            )
+            free = contact_free_bodies(art_a, art_b, data.response_dofs, is_free_rigid)
             # The normal row's own frame (.contact_input.contact_frame): its point, B's share of the separation from
             # A's surface point (contact_point), and its direction, its region's normal where it is a region's member.
             point = contact_point(translation_a, offset_a, separation, data.point_share[c])
@@ -327,15 +325,10 @@ def _admit_world_contact(
         return world
     if not separating and acts.shape[0] > 0:
         acts[world] = 1
-    a_has_dofs = art_a >= 0 and data.response_dofs[art_a] > 0
-    b_has_dofs = art_b >= 0 and data.response_dofs[art_b] > 0
-    # Classify: MF path if both sides are free rigid or ground.
+    # Classify: the free bodies' run where it is taken and the contact touches free bodies only.
     is_mf = 0
-    if has_free_rigid != 0:
-        a_is_mf_compatible = not a_has_dofs or is_free_rigid[art_a] != 0
-        b_is_mf_compatible = not b_has_dofs or is_free_rigid[art_b] != 0
-        if a_is_mf_compatible and b_is_mf_compatible:
-            is_mf = 1
+    if has_free_rigid != 0 and contact_free_bodies(art_a, art_b, data.response_dofs, is_free_rigid):
+        is_mf = 1
 
     # Every normal survives; only the selected patch anchors receive tangent rows.
     slots_needed = 1

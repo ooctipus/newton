@@ -111,13 +111,17 @@ class TestFeatherPGSSparseWarmstart(unittest.TestCase):
                 self.assertLess(float(np.abs(body_qd).max()), 0.05)
 
     def test_warm_start_improves_a_small_iteration_budget(self):
-        """Carried impulses leave less residual stance velocity than a cold two-sweep solve."""
-        _, _, cold_qd, _ = self._rollout(2, warmstart=False)
-        _, _, warm_qd, _ = self._rollout(2, warmstart=True)
-        _, _, reference_qd, _ = self._rollout(32, warmstart=False)
-        cold_error = float(np.abs(cold_qd - reference_qd).max())
-        warm_error = float(np.abs(warm_qd - reference_qd).max())
-        self.assertLess(warm_error, cold_error)
+        """Carried impulses leave less residual stance velocity than a cold two-sweep solve, and the torso nearer the
+        converged stance's height. A resting stance's every velocity is error; a cold 32-sweep solve keeps a residual
+        of its own (its four feet's load split stays open under the soft law), so the stance is judged by its own
+        speed and the converged height, not by its velocities' distance from that solve's."""
+        _, cold_torso, cold_qd, _ = self._rollout(2, warmstart=False)
+        _, warm_torso, warm_qd, _ = self._rollout(2, warmstart=True)
+        _, reference_torso, _, _ = self._rollout(32, warmstart=False)
+        self.assertLess(float(np.abs(warm_qd).max()), float(np.abs(cold_qd).max()))
+        self.assertLess(
+            float(np.abs(warm_torso - reference_torso).max()), float(np.abs(cold_torso - reference_torso).max())
+        )
 
     def test_early_exit_with_warm_start(self):
         """A warm-started sweep that the exit law stops early stays close to a long solve."""

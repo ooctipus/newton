@@ -66,12 +66,23 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
             self.assertTrue(np.all(matches[worlds == selected] < 0))
             self.assertTrue(np.all(matches[worlds == 1 - selected] >= 0))
 
-    def _carry_contact(self, *, rotated=False, device="cpu"):
+    def _carry_contact(self, *, rotated=False, tree=False, device="cpu"):
         """Step a resting box contact once, give it a carried normal impulse, turn its normal, and step it again
-        without a sweep: the rows hold what the warm start seeded."""
+        without a sweep: the rows hold what the warm start seeded. With ``tree`` the box roots a two-body tree (a
+        second box hinged on it, clear of the ground)."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.X, gravity=wp.vec3(0.0))
         builder.add_ground_plane()
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()))
+        if tree:
+            body = builder.add_link(xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()))
+            tail = builder.add_link(xform=wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity()))
+            builder.add_shape_box(tail, hx=0.1, hy=0.1, hz=0.1)
+            root = builder.add_joint_free(body)
+            hinge = builder.add_joint_revolute(
+                body, tail, axis=newton.Axis.Z, parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity())
+            )
+            builder.add_articulation([root, hinge])
+        else:
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()))
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
         model.shape_material_mu.fill_(1.0)
@@ -108,16 +119,18 @@ class TestFeatherPGSPersistentContacts(unittest.TestCase):
         return solver.placement.impulses.numpy()[0, slot : slot + 3]
 
     def test_carried_contact_seeds_only_its_normal(self):
-        """A matched contact starts from its row law's share of its carried normal impulse (1 / (1 + CONTACT_PUSH_OUT)),
-        across a basis seam and a 30-degree turn of its normal; its friction pair starts cold (the carry holds none): the anchor's displacement is the friction's
-        history."""
+        """A matched contact starts from its row law's share of its carried normal impulse, across a basis seam and a
+        30-degree turn of its normal: a free body's ``1 / (1 + CONTACT_PUSH_OUT)``, a multi-body tree's the whole
+        impulse (:func:`.warm_start.carry_share`); its friction pair starts cold (the carry holds none): the anchor's
+        displacement is the friction's history."""
         devices = ["cpu", wp.get_cuda_device()] if wp.is_cuda_available() else ["cpu"]
         for device in devices:
             for rotated in (False, True):
-                with self.subTest(device=str(device), rotated=rotated):
-                    impulses = self._carry_contact(rotated=rotated, device=device)
-                    self.assertAlmostEqual(float(impulses[0]), 1.0 / (1.0 + float(CONTACT_PUSH_OUT)), delta=1.0e-6)
-                    np.testing.assert_array_equal(impulses[1:], np.zeros(2, dtype=np.float32))
+                for tree, share in ((False, 1.0 / (1.0 + float(CONTACT_PUSH_OUT))), (True, 1.0)):
+                    with self.subTest(device=str(device), rotated=rotated, tree=tree):
+                        impulses = self._carry_contact(rotated=rotated, tree=tree, device=device)
+                        self.assertAlmostEqual(float(impulses[0]), share, delta=1.0e-6)
+                        np.testing.assert_array_equal(impulses[1:], np.zeros(2, dtype=np.float32))
 
     def test_matching_retains_world_distance_policy(self):
         """Moving beyond the existing world-distance threshold must cold-start."""
