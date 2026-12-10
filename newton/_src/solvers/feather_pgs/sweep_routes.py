@@ -134,6 +134,7 @@ MF_GS_ABI = kernel_template.params(
     ("walk", WalkTrees),
     ("iterations", int),
     ("omega", float),
+    ("cfm", float),
 )
 """The matrix-free sweep's native ABI: one world per call (the world queue's dispatch). The free bodies' run's rows are
 the row store's (the ``world_*`` records) and the packed rows' (``packed_Z``), from the line's body base

@@ -49,7 +49,7 @@ from .law_source import law_preludes
 from .projection_laws import CONE_LAW, PROJECTION_LAW, RECORD_LAW
 from .response_operator import Lanes, ResponseOperator, Velocity
 from .row_inputs import RowArgument
-from .row_laws import CONTACT_SOFT_W, ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
+from .row_laws import CONTACT_SOFT_G, CONTACT_SOFT_W, ROW_CONTACT, ROW_FRICTION, ROW_JOINT_LIMIT, ROW_TORSION
 from .row_metadata import (
     RECORDS,
     load_row_record,
@@ -769,6 +769,16 @@ def soft_weight(rhs: str) -> str:
     return f"({soft_bit(rhs)} ? {SOFT_WEIGHT} : 1.0f)"
 
 
+def soft_rest(rhs: str, impulse: str) -> str:
+    """What a contact normal's step reads less of its residual at ``impulse``, by the verdict its rhs word ``rhs``
+    carries: ``g cfm lambda`` for a soft row, 0 for a rigid one.
+
+    A row steps on its stored diagonal ``A_ii = d + cfm`` (``cfm`` the sweeps' operand, the rows' step
+    regularization), so the regularized step alone rests at ``r = -g A_ii lambda``; read less ``g cfm lambda`` it rests
+    at the law's ``-g d lambda`` whatever ``cfm``, as the region sweep's relative compliance does."""
+    return f"({soft_bit(rhs)} ? {float(CONTACT_SOFT_G)!r}f * cfm * {impulse} : 0.0f)"
+
+
 def row_weight(law: str, eps: str, diagonal: str, stored: str) -> str:
     """A contact row's weight where the laws have material contacts: ``d / (d + eps)`` for a material row of
     compliance ``eps > 0`` and diagonal ``d``, an authored one's ``stored`` weight (``eps < 0``), else its law's
@@ -1015,10 +1025,11 @@ def row_update(ctx: RowContext, laws: RowLaws, *, residual: str, pad: str) -> st
         weight = soft_weight(ctx.rhs(row))
         if laws.material:
             weight = row_weight(weight, ctx.eps(row), diag.value(row), ctx.weight(row))
+        rest = diag.step(f"(residual - {soft_rest(ctx.rhs(row), 'old_impulse')})", row)
         lines += [
             f"float delta = {step};",
             f"if ({kind} == {ROW_CONTACT})",
-            f"    delta = ProjectionLaw::regularized_delta(delta, {weight}, old_impulse);",
+            f"    delta = ProjectionLaw::regularized_delta({rest}, {weight}, old_impulse);",
             "float new_impulse = ProjectionLaw::relaxed_step(old_impulse, delta, omega);",
         ]
     else:
@@ -1795,7 +1806,8 @@ def ring_visit(rows: WorldRows, op, laws: RowLaws, *, end: str, pad: str) -> str
         weight = soft_weight(rows.rhs_of("row"))
         if laws.material:
             weight = row_weight(weight, rows.eps("row"), "rdenom", rows.weight("row"))
-        regularized = [f"const float delta = ProjectionLaw::regularized_delta({step}, {weight}, old_impulse);"]
+        rest = diagonal.step(f"(residual - {soft_rest(rows.rhs_of('row'), 'old_impulse')})", "row")
+        regularized = [f"const float delta = ProjectionLaw::regularized_delta({rest}, {weight}, old_impulse);"]
         step = "delta"
     change = diagonal.change("c", "row_bound", str(ROW_CONTACT), "row")
     lines = [
@@ -3353,8 +3365,8 @@ class JacobiRows:
         )
 
     def registers(self) -> tuple[tuple[str, str], ...]:
-        """Each lane's registers of its row: its diagonal, frozen flag and weight, its residual at zero impulse and
-        step, and a sweep's update (:func:`jacobi_sweeps`)."""
+        """Each lane's registers of its row: its diagonal, frozen flag, weight and soft rest (:func:`soft_rest`), its
+        residual at zero impulse and step, and a sweep's update (:func:`jacobi_sweeps`)."""
         floats = (
             "row_diag",
             "row_rhs",
@@ -3372,6 +3384,7 @@ class JacobiRows:
             ("int", "row_joins"),
             ("int", "row_contact"),
             ("float", "row_w"),
+            ("float", "row_rest"),
         )
 
     @property
@@ -3598,12 +3611,13 @@ def _jacobi_step(rows: JacobiRows, op, laws: RowLaws, pad: str) -> str:
 
     Weighted laws step a row by its regularized step (:func:`.projection_laws.regularized_delta`) relaxed by its
     share ``s = omega w_i`` of a Gauss-Seidel step: ``y + s ((-r / d) w - (1 - w) y)``, with the delta and the impulse
-    both scaled by ``s`` (the law is linear in them). For a material row of weight ``d / (d + eps)`` that is
+    both scaled by ``s`` (the law is linear in them), a soft row's residual read less ``g cfm y`` (:func:`soft_rest`).
+    For a material row of weight ``d / (d + eps)`` that is
     ``y - s (r + eps y) / (d + eps)``, whose fixed point is the row's ``r + eps lambda = 0`` whatever ``s``.
     """
     step = "value = s_y[i] - s_step[i] * r;"
     if laws.regularize:
-        step = "value = s_y[i] + ProjectionLaw::regularized_delta(-row_step * r, row_w, row_share * s_y[i]);"
+        step = "value = s_y[i] + ProjectionLaw::regularized_delta(-row_step * (r - row_rest * s_y[i]), row_w, row_share * s_y[i]);"
     update = [
         step,
         f"if {rows.clamps('i')} value = ProjectionLaw::unilateral(value);",
@@ -3801,6 +3815,9 @@ def jacobi_sweeps(rows: JacobiRows, op, laws: RowLaws, *, sweeps: int, pooled: b
         if laws.material:
             law = row_weight(law, rows.eps("lane"), "row_diag", rows.weight("lane"))
         weight = f"{pad}{group.declare('const float', ('row_w', f'row_contact ? {law} : 1.0f'))}"
+        # A soft row's residual is read less g cfm y (soft_rest): it rests at the law's -g d y on the tier's A_ii + cfm.
+        rest = soft_rest("row_rhs", "1.0f")
+        weight += f"\n{pad}{group.declare('const float', ('row_rest', f'row_contact ? {rest} : 0.0f'))}"
     inner = pad + "    "
     hot = inner + "    "
     change = Change("x_new - x_from", "row_bound", "s_type[i]" if rows.types else "-1", "row_inv_step")

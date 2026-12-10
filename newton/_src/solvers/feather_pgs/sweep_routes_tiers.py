@@ -43,12 +43,11 @@ from .walk_rows import TOPOLOGY_BESIDE, RowSeeds, emit_rows
 PARALLEL_ABI = kernel_template.params(
     *MF_GS_ABI,
     ("ink_meta", wp.array[int]),
-    ("cfm", float),
     ("v_out", wp.array[float]),
 )
-"""The parallel tiers' native ABI: the matrix-free sweep's (the walk among it), then the worlds' trees (``ink_meta``:
-each world's articulation of each size and its first coordinate) and the rows' law's cfm before ``v_out``; a tier that
-walks its rows inserts their seeds after ``cfm``."""
+"""The parallel tiers' native ABI: the matrix-free sweep's (the walk and the rows' law's cfm among it), then the
+worlds' trees (``ink_meta``: each world's articulation of each size and its first coordinate) before ``v_out``; a tier
+that walks its rows inserts their seeds after ``ink_meta``."""
 
 # The parallel tiers' automatic budget (tier_sweeps) grows with the serial sweep's iteration count, whose accuracy
 # every tier must match, and with the square root of a tier's row bound, as Jacobi sweeps with momentum need more passes
@@ -343,7 +342,7 @@ class TierSweep(SweepConfig):
         return dataclasses.replace(queue, body=body, constants=(*queue.constants, ("emit_rows", emit_rows)))
 
     def operands(self) -> tuple[RowArgument, ...]:
-        seeds = (RowArgument("row_seeds", RowSeeds, after="cfm"),) if self.emit else ()
+        seeds = (RowArgument("row_seeds", RowSeeds, after="ink_meta"),) if self.emit else ()
         return (*seeds, *self.law_operands())
 
     def work(self, items: int = 0, shared: int = 0) -> Work:

@@ -289,7 +289,7 @@ class TestSolvePolicy(unittest.TestCase):
 
         counted, plain = template(SWEEPS), template(DEFAULT_POLICY)
         for names in ([name for name, _ in counted.signature], [name for name, _ in counted.native_params]):
-            self.assertEqual(names[-2:], ["omega", "readout"])
+            self.assertEqual(names[-2:], ["cfm", "readout"])
         self.assertIs(counted.signature[-1][1], SolveReadout)
         self.assertEqual(plain.signature, counted.signature[:-1])
         self.assertEqual(plain.native_params, counted.native_params[:-1])

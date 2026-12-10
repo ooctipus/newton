@@ -84,7 +84,7 @@ SPARSE_DIAGONAL_ABI = kernel_template.params(
     ("fused_limit_lower_rhs", wp.array2d[float]),
     ("fused_limit_upper_rhs", wp.array2d[float]),
     ("diagonal_inverse_mass", wp.array[float]),
-    ("fused_limit_cfm", float),
+    ("cfm", float),
     ("iterations", int),
     ("omega", float),
     ("fused_limit_lower_lambda", wp.array2d[float]),
@@ -198,7 +198,7 @@ def _diagonal_limits(dofs: int, dense_dofs: int, laws: RowLaws, lanes: int = 32)
             )
         rows.append(
             f"        if ({d} < {dofs} && limit_scale_{k} > 0.0f) {{\n"
-            f"            const float limit_denom = limit_scale_{k} * limit_scale_{k} + fused_limit_cfm;\n"
+            f"            const float limit_denom = limit_scale_{k} * limit_scale_{k} + cfm;\n"
             + "\n".join(sides)
             + "\n        }"
         )

@@ -101,14 +101,15 @@ world's acts word (:data:`.placement.WORLD_ACTS`)."""
 
 
 @wp.func
-def contact_compliance(weight: float, eps: float, diagonal: float) -> float:
+def contact_compliance(weight: float, eps: float, diagonal: float, cfm: float) -> float:
     """A contact normal's ``eps_i``: a material contact's (positive), an authored one's ``rho d`` (stored ``-rho``),
-    else ``g d`` from its weight ``1 / (1 + g)`` (a soft row's, :data:`.row_laws.CONTACT_SOFT_W`; 0 for a rigid one)."""
+    else ``g d`` from its weight ``1 / (1 + g)`` (a soft row's, :data:`.row_laws.CONTACT_SOFT_W`; 0 for a rigid one),
+    ``d`` its stored diagonal less the rows' ``cfm`` (:func:`.sweep.soft_rest`)."""
     if eps > 0.0:
         return eps
     if eps < 0.0:
         return -eps * diagonal
-    return (1.0 / weight - 1.0) * diagonal
+    return (1.0 / weight - 1.0) * (diagonal - cfm)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -441,7 +442,7 @@ def audit_store(
             eps = float(0.0)
             if a.material != 0:
                 eps = rows.row_eps[line, r]
-            term += contact_compliance(weight, eps, diagonal) * impulse
+            term += contact_compliance(weight, eps, diagonal, rows.cfm) * impulse
         residual = term + bias
         work -= impulse * bias
         if kind == ROW_FRICTION or kind == ROW_TORSION:

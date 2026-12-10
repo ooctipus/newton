@@ -116,6 +116,8 @@ def sweep_free_body_rows(device, Z, rhs, types, parents, mu, *, impulses=None, s
         "walk": walk,
         "iterations": int(iterations),
         "omega": 1.0,
+        # The rows' diagonals are |Z|^2 alone: no step regularization.
+        "cfm": 0.0,
     }
     kernel = sweep_kernel(
         sweep_routes.GeneralSweep(

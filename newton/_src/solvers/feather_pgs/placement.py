@@ -1406,8 +1406,8 @@ class Placement:
         return support
 
     def inkernel_response_inputs(self) -> dict:
-        """The parallel tiers' operands beside the walk: the worlds' trees (``ink_meta``) and the rows' law's cfm."""
-        return {"ink_meta": self.ink_meta, "cfm": self.options.pgs_cfm}
+        """The parallel tiers' operands beside the walk: the worlds' trees (``ink_meta``)."""
+        return {"ink_meta": self.ink_meta}
 
     # ---------------------------------------------------------------------------------------------------------------
     # Step: the whitening and the diagonals

@@ -1170,6 +1170,7 @@ class Sweep:
             "dense_run_rows": self.dense_run_rows,
             "iterations": self.options.pgs_iterations,
             "omega": self.options.pgs_omega,
+            "cfm": self.options.pgs_cfm,
             "friction_metric": placement.friction_metric,
             "v_hat": v_hat,
             "v_out": v_out,
@@ -1517,7 +1518,6 @@ class Sweep:
             "fused_limit_lower_rhs": placement.fused_diagonal_limit_lower_rhs,
             "fused_limit_upper_rhs": placement.fused_diagonal_limit_upper_rhs,
             "diagonal_inverse_mass": self.factor.diagonal_inverse_mass,
-            "fused_limit_cfm": self.options.pgs_cfm,
             "fused_limit_lower_lambda": placement.fused_diagonal_limit_lower_lambda,
             "fused_limit_upper_lambda": placement.fused_diagonal_limit_upper_lambda,
         }

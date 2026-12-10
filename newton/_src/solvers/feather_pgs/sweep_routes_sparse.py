@@ -107,6 +107,7 @@ SPARSE_ABI = kernel_template.params(
     ("v_hat", wp.array[float]),
     ("iterations", int),
     ("omega", float),
+    ("cfm", float),
     ("walk", WalkTrees),
 )
 """The sparse sweep's native ABI (one world per call): the packed rows with their sides and classes, and the walk, whose
