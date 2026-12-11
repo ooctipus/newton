@@ -16,25 +16,14 @@ import unittest
 import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 import warp as wp
-from gpu_components import backing as backing_ops
-from gpu_components import directory as directory_ops
-from gpu_components import fields as field_ops
-from gpu_components import graph as graph_ops
-from gpu_components.backing_data import VirtualReservation
-from gpu_components.directory_data import (
-    InstanceBatchResult,
-    InstanceCommands,
-    InstanceOperation,
-    InstancePhase,
-    InstanceStatus,
-)
-from gpu_components.field_data import FieldStorage
+import warp.experimental.virtual_memory as vm
 from warp._src import capture_allocation
 
 import newton.solvers
@@ -57,11 +46,21 @@ from newton.solvers import (
     mujoco_worlds_withdraw_backing,
 )
 from newton.tests.unittest_utils import patch_sys_module
+from newton.worlds import (
+    WorldBatchResult,
+    WorldCommands,
+    WorldDirectory,
+    WorldOperation,
+    WorldPhase,
+    WorldStatus,
+    create_world_commands,
+    create_world_results,
+)
 
 _CREATE, _REPLACE, _DESTROY = (
-    int(value) for value in (InstanceOperation.CREATE, InstanceOperation.REPLACE, InstanceOperation.DESTROY)
+    int(value) for value in (WorldOperation.CREATE, WorldOperation.REPLACE, WorldOperation.DESTROY)
 )
-_OK, _INVALID = int(InstanceStatus.OK), int(InstanceStatus.INVALID)
+_OK, _INVALID = int(WorldStatus.OK), int(WorldStatus.INVALID)
 _STATE = (
     "qpos",
     "qvel",
@@ -91,12 +90,95 @@ def _population_view(group, prototype_index=0):
         group.world_storage.capacity,
         group.contact_storage.capacity,
         wp.upper_bound(group.count_parameters[2]),
-        group.world_storage.protected_count,
-        group.world_storage.ready_count,
+        group.world_storage.protected,
+        group.world_storage.ready,
         group.contact_count,
         group.ccd_count,
         weakref.ref(group),
     )
+
+
+def _table_row_widths(table):
+    """Bytes per row of each reservation a virtual table maps in step: its packed rows, then each dense field."""
+    dense = (
+        table.arrays[name].strides[0]
+        for name, spec in table.fields.items()
+        if not spec.packed and table.arrays[name].size
+    )
+    return tuple(width for width in (table.row_stride_bytes, *dense) if width)
+
+
+class _HostTable:
+    """Host stand-in for the :class:`vm.Table` surface that the composition root reads and calls.
+
+    Service methods forward to ``service`` with this table first, so one mock observes ordering and injects
+    failures across tables. ``retirement`` mirrors the table property: only a pending withdrawal is visible.
+    """
+
+    def __init__(self, service, name, *, ready_rows=0, capacity=0, mapped_rows=None, **attributes):
+        self.service, self.name = service, name
+        self.ready_rows, self.capacity = ready_rows, capacity
+        self.mapped_rows = ready_rows if mapped_rows is None else mapped_rows
+        self.arrays, self.ready, self.protected, self.device = {}, object(), object(), "cpu"
+        self.is_virtual, self.closed, self.failed = True, False, False
+        self.latest_retirement = None
+        for key, value in attributes.items():
+            setattr(self, key, value)
+
+    @property
+    def retirement(self):
+        retirement = self.latest_retirement
+        return retirement if retirement is not None and retirement.pending else None
+
+    def map(self, rows):
+        return self.service.map(self, rows)
+
+    def publish(self, rows):
+        return self.service.publish(self, rows)
+
+    def withdraw(self, rows, **kwargs):
+        return self.service.withdraw(self, rows, **kwargs)
+
+    def resize(self, rows, **kwargs):
+        return self.service.resize(self, rows, **kwargs)
+
+    def close(self, **kwargs):
+        return self.service.close(self, **kwargs)
+
+    def memory_report(self):
+        return self.service.memory_report(self)
+
+
+class _HostColumn:
+    """Fake table column whose row-range fills forward to the owning table's service."""
+
+    size = 1
+
+    def __init__(self, table):
+        self.table = table
+
+    def __getitem__(self, rows):
+        table = self.table
+        return SimpleNamespace(fill_=lambda value: table.service.fill(table, value, start=rows.start, stop=rows.stop))
+
+
+def _attach_retirements(group, service):
+    """Give every W/C/D table one pending withdrawal whose reclaim and cancel forward to ``service``."""
+    retirements = []
+    for owner, _ in native._storage_domains(group):
+        retirement = SimpleNamespace(pending=True, rows=0, reclaim_started=False)
+        retirement.reclaim = partial(service.reclaim, retirement)
+        retirement.cancel = partial(service.cancel, retirement)
+        owner.latest_retirement = retirement
+        retirements.append(retirement)
+    return tuple(retirements)
+
+
+def _service_directory(live_counts=(0,)):
+    """Mock directory exposing the live counts a joined resize reads back."""
+    directory = Mock(spec=WorldDirectory)
+    directory.data = SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.asarray(live_counts)))
+    return directory
 
 
 class MuJoCoWorldsHostTests(unittest.TestCase):
@@ -109,7 +191,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
 
         def owner(capacity):
             return SimpleNamespace(
-                capacity=capacity, ready_rows=capacity, device=scalar.device, protected_count=scalar, ready_count=scalar
+                capacity=capacity, ready_rows=capacity, device=scalar.device, protected=scalar, ready=scalar
             )
 
         group = _MuJoCoWorldPopulation(
@@ -142,15 +224,13 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
         )
         allocations = []
 
-        def allocate(capacity, protected_count, *, fields, **kwargs):
+        def allocate(capacity, fields, *, protected, **kwargs):
             allocations.append(fields)
-            arrays = {
-                spec.name: wp.empty((capacity, *spec.inner_shape), dtype=spec.dtype, device="cpu") for spec in fields
-            }
+            arrays = {spec.name: wp.empty((capacity, *spec.shape), dtype=spec.dtype, device="cpu") for spec in fields}
             return SimpleNamespace(
                 capacity=capacity,
-                protected_count=protected_count,
-                ready_count=scalar,
+                protected=protected,
+                ready=scalar,
                 device=scalar.device,
                 ready_rows=capacity,
                 arrays=arrays,
@@ -167,7 +247,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
                     for left, right in pairs
                 ),
             ) as order,
-            patch.object(field_ops, "allocate", side_effect=allocate),
+            patch.object(vm, "Table", side_effect=allocate),
         ):
             bindings = native._prepare_transient_storage(worlds, object(), [(0, 1, 2)])
             self.assertEqual(order.call_count, 1, "Batch native dependency queries before allocating slots")
@@ -203,7 +283,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
 
     def test_transient_readiness_limits_execution_without_changing_live_counts(self):
         """Block physics until every scratch domain and published count fits its accessible prefix."""
-        directory = directory_ops.allocate((2,), id_capacity=2, command_capacity=2, device="cpu")
+        directory = WorldDirectory((2,), id_capacity=2, command_capacity=2, device="cpu")
         directory.data.live_count.fill_(2)
         directory.batch_result.advance_allowed.fill_(1)
         ready, enabled = (wp.full(1, n, dtype=int, device="cpu") for n in (2, 1))
@@ -246,13 +326,17 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
             count_parameters=tuple(wp.CountParameter(n) for n in (4, 8, 12)),
             contact_count=wp.zeros(1, dtype=int, device="cpu"),
             ccd_count=wp.zeros(1, dtype=int, device="cpu"),
-            world_storage=SimpleNamespace(ready_rows=4),
-            contact_storage=SimpleNamespace(ready_rows=7),
+            world_storage=SimpleNamespace(ready_rows=4, retirement=None),
+            contact_storage=SimpleNamespace(ready_rows=7, retirement=None),
         )
         native._publish_native_counts(group)
         np.testing.assert_array_equal(group.ccd_count.numpy(), [0])
         self.assertEqual(native._world_ready_capacity(group), 0)
-        group.transient_storages = (None, SimpleNamespace(ready_rows=5), SimpleNamespace(ready_rows=4))
+        group.transient_storages = (
+            None,
+            SimpleNamespace(ready_rows=5, retirement=None),
+            SimpleNamespace(ready_rows=4, retirement=None),
+        )
         native._publish_native_counts(group)
         np.testing.assert_array_equal(group.contact_count.numpy(), [5])
         np.testing.assert_array_equal(group.ccd_count.numpy(), [4])
@@ -262,37 +346,64 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
         np.testing.assert_array_equal(group.contact_count.numpy(), [7])
         np.testing.assert_array_equal(group.ccd_count.numpy(), [12])
 
-    def test_generic_components_are_external_and_native_bindings_have_one_authority(self):
+    def test_generic_mechanisms_come_from_warp_and_native_bindings_have_one_authority(self):
         """Reject retained generic owners, compatibility namespaces and duplicate stage ledgers."""
+
+        def imported_modules(tree):
+            """Absolute import targets, with relative ImportFrom modules prefixed by their level dots."""
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    yield from (alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    yield "." * node.level + (node.module or "")
+
         root = Path(__file__).resolve().parents[1]
+        # Paging, typed tables and capture helpers belong to Warp; Newton keeps only the world directory.
         for name in (
-            "worlds.py",
-            "_src/sim/worlds.py",
             "_src/utils/field_storage.py",
             "_src/utils/cuda_vmm.py",
             "_src/utils/cuda_graph.py",
             "_src/utils/cuda_graph.cu",
         ):
             self.assertFalse((root / name).exists(), name)
-        self.assertNotIn("worlds", newton.__all__)
+        for name in ("worlds.py", "_src/sim/worlds.py"):
+            self.assertTrue((root / name).is_file(), name)
+        self.assertIn("worlds", newton.__all__)
         self.assertFalse(hasattr(newton.solvers.SolverMuJoCo, "_set_const_0_with_physical_meaninertia"))
         self.assertFalse(hasattr(newton.solvers.SolverMuJoCo, "_prepare_generated_kernels"))
         source = ast.parse(inspect.getsource(native))
         self.assertFalse({"_data_arrays", "_replace_data"} & vars(native).keys())
-        generic_imports = [
+        # The composition root borrows Warp's public virtual-memory module and Newton's world directory only.
+        modules = set(imported_modules(source))
+        self.assertIn("warp.experimental.virtual_memory", modules)
+        self.assertIn("...sim.worlds", modules)
+        for module in modules:
+            self.assertNotEqual(module.split(".")[0], "gpu_components", module)
+            if module.split(".")[0] == "warp":
+                self.assertFalse(any(part.startswith("_") for part in module.split(".")), module)
+        directory_imports = [
             node
             for node in ast.walk(source)
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("gpu_components")
+            if isinstance(node, ast.ImportFrom) and node.level == 3 and node.module == "sim.worlds"
         ]
-        self.assertTrue(generic_imports)
-        for node in generic_imports:
-            self.assertFalse(any(part.startswith("_") for part in node.module.split(".")))
+        self.assertTrue(directory_imports)
+        for node in directory_imports:
             self.assertTrue(all(not item.name.startswith("_") for item in node.names))
+        # The directory owns numeric relations only: no physics engine, generic component or solver import.
+        directory_source = ast.parse((root / "_src/sim/worlds.py").read_text())
+        for module in imported_modules(directory_source):
+            self.assertIn(module.split(".")[0], {"__future__", "weakref", "enum", "numpy", "warp"}, module)
+        # MuJoCo Warp stays independent of both Newton and the retired GPU Components package.
+        import mujoco_warp
+
+        for path in Path(mujoco_warp.__file__).parent.rglob("*.py"):
+            for module in imported_modules(ast.parse(path.read_text(), filename=str(path))):
+                self.assertNotIn(module.split(".")[0], {"newton", "gpu_components"}, f"{path}: {module}")
         for node in ast.walk(source):
             if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
                 receiver = ast.unparse(node.value)
-                if receiver in ("worlds._directory", "self._backing", "owner") or receiver.endswith(
-                    ("_storage", ".updates")
+                if receiver in ("worlds._directory", "worlds._pages", "owner", "retirement", "vm") or receiver.endswith(
+                    ("_storage", "_transfer", ".updates")
                 ):
                     self.fail(f"Native composition reads private component data: {ast.unparse(node)}")
         for record in (MuJoCoWorlds, MuJoCoWorldPopulation, _MuJoCoWorldPopulation):
@@ -342,7 +453,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
         self.assertIn("group.application_ranges = None", capture_source)
 
     def test_base_import_does_not_require_optional_native_components(self):
-        """Base Newton must import even when standalone components and physics backends are unavailable."""
+        """Base Newton and its world directory import without retired components or physics backends."""
         probe = """
 import builtins
 import sys
@@ -354,8 +465,9 @@ def independent(name, *args, **kwargs):
     return original(name, *args, **kwargs)
 builtins.__import__ = independent
 import newton
+import newton.worlds
 assert not blocked.intersection(sys.modules)
-assert 'worlds' not in newton.__all__
+assert 'worlds' in newton.__all__
 """
         subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
 
@@ -387,9 +499,9 @@ assert 'worlds' not in newton.__all__
         )
         template = SimpleNamespace(nworld=1, qpos=model.qpos0, naconmax=1, naccdmax=1)
         with (
-            patch.object(directory_ops, "allocate", side_effect=AssertionError("Unexpected directory allocation")),
-            patch.object(field_ops, "allocate", side_effect=AssertionError("Unexpected field allocation")),
-            patch.object(backing_ops, "prepare", side_effect=AssertionError("Unexpected virtual allocation")),
+            patch.object(native, "WorldDirectory", side_effect=AssertionError("Unexpected directory allocation")),
+            patch.object(vm, "Table", side_effect=AssertionError("Unexpected table allocation")),
+            patch.object(vm, "PagePool", side_effect=AssertionError("Unexpected virtual allocation")),
         ):
             for owner, name, shape in (
                 (model, "body_mass", (2, 3)),
@@ -417,12 +529,10 @@ assert 'worlds' not in newton.__all__
     def test_public_relations_exclude_mutators_and_survive_failure_and_close(self):
         """Expose observation records without leaking directory protocol or hiding diagnostics."""
         population = MuJoCoWorlds()
-        directory = population._directory = directory_ops.allocate(
-            (2,), id_capacity=2, command_capacity=2, device="cpu"
-        )
+        directory = population._directory = WorldDirectory((2,), id_capacity=2, command_capacity=2, device="cpu")
         population.directory, population.batch_result = directory.data, directory.batch_result
         population._closed = population._service_failed = False
-        population._backing, population._populations = None, []
+        population._pages, population._populations = None, []
         population._healthy = population._always_permit = population._lifecycle_needed = wp.zeros(
             1, dtype=int, device="cpu"
         )
@@ -436,6 +546,9 @@ assert 'worlds' not in newton.__all__
             "plan_compaction",
             "publish_compaction",
             "publish_ready_slots",
+            "publish_admissible_slots",
+            "withdraw_admissible_slots",
+            "retain_graph",
             "close",
         ):
             self.assertFalse(hasattr(population.directory, name), name)
@@ -444,7 +557,7 @@ assert 'worlds' not in newton.__all__
             self.assertIs(population.directory, directory.data)
             self.assertIs(population.batch_result, directory.batch_result)
             self.assertGreater(mujoco_worlds_memory_report(population)["directory"]["directory_metadata_bytes"], 0)
-        directory_ops.close(directory, streams=())
+        directory.close(streams=())
         self.assertGreater(mujoco_worlds_memory_report(population)["directory"]["directory_metadata_bytes"], 0)
 
     def test_payload_callbacks_receive_only_their_permitted_output_arrays(self):
@@ -466,7 +579,7 @@ assert 'worlds' not in newton.__all__
             ast.unparse(calls["initialize"].args[-2]), "worlds._directory.transaction.initialized_sequence"
         )
         for kernel in (_validate_payload, _initialize_payload):
-            self.assertNotIn("InstanceTransaction", inspect.getsource(kernel.func))
+            self.assertNotIn("WorldTransaction", inspect.getsource(kernel.func))
         for call in calls.values():
             self.assertFalse(any(isinstance(arg, ast.Attribute) and arg.attr == "transaction" for arg in call.args))
 
@@ -475,8 +588,8 @@ assert 'worlds' not in newton.__all__
         population = MuJoCoWorlds()
         population.device = wp.get_device("cpu")
         population._closed = population._service_failed = False
-        population._graph = population._backing = None
-        population._directory = directory_ops.allocate((2,), id_capacity=2, command_capacity=2, device="cpu")
+        population._graph = population._pages = None
+        population._directory = WorldDirectory((2,), id_capacity=2, command_capacity=2, device="cpu")
         population.directory = population._directory.data
         population.batch_result = population._directory.batch_result
         scalar = wp.zeros(1, dtype=int, device="cpu")
@@ -490,14 +603,12 @@ assert 'worlds' not in newton.__all__
             ccd_count=scalar,
             count_parameters=tuple(wp.CountParameter(2) for _ in range(3)),
         )
+        tables = Mock()
+        tables.memory_report.side_effect = lambda owner: {"owner": owner.name}
         for name in ("world_storage", "contact_storage", "default_storage"):
-            setattr(
-                group,
-                name,
-                SimpleNamespace(name=name, capacity=2, ready_rows=2, ready_count=scalar, protected_count=scalar),
-            )
+            setattr(group, name, _HostTable(tables, name, capacity=2, ready_rows=2, ready=scalar, protected=scalar))
         group.transient_storages = tuple(
-            SimpleNamespace(name=name, capacity=2, ready_rows=2, ready_count=scalar, protected_count=scalar)
+            _HostTable(tables, name, capacity=2, ready_rows=2, ready=scalar, protected=scalar)
             for name in ("world_scratch", "candidate_scratch", "ccd_scratch")
         )
         group.view = _population_view(group)
@@ -513,8 +624,12 @@ assert 'worlds' not in newton.__all__
             if owner is group.contact_storage and attempts.count(owner) == 1:
                 raise RuntimeError("retirement failed")
 
+        tables.close.side_effect = close_storage
+        transfers = Mock()
         for name in ("initialization_transfer", "compaction_transfer"):
-            setattr(group, name, SimpleNamespace(bindings=group, field_names=("qpos",)))
+            transfer = SimpleNamespace(fields=("qpos",), source=group.default_storage, destination=group.world_storage)
+            transfer.close = transfers.close
+            setattr(group, name, transfer)
         for name in (
             "request_indices",
             "source_rows",
@@ -527,15 +642,15 @@ assert 'worlds' not in newton.__all__
             setattr(group, name, scalar)
         relations, batch_result = population.directory, population.batch_result
         stream = Mock(spec=wp.Stream, device=population.device, cuda_stream=11)
-        with (
-            patch.object(native.wp, "synchronize_stream"),
-            patch.object(field_ops, "close", side_effect=close_storage),
-            patch.object(field_ops, "memory_report", side_effect=lambda owner: {"owner": owner.name}),
-            patch.object(field_ops, "transfer_memory_report", return_value={}),
-        ):
-            self.assertEqual(mujoco_worlds_memory_report(population)["populations"][0]["retired_subowners"], [])
+        with patch.object(native.wp, "synchronize_stream"):
+            report = mujoco_worlds_memory_report(population)["populations"][0]
+            self.assertEqual(report["retired_subowners"], [])
+            self.assertEqual(
+                report["initialization"], {"fields": ["qpos"], "source_capacity": 2, "destination_capacity": 2}
+            )
             with self.assertRaisesRegex(RuntimeError, "retirement failed"):
                 mujoco_worlds_close(population, streams=(stream,))
+            self.assertEqual(transfers.close.call_count, 2, "Retirement closes both prepared transfers first")
             gc.collect()
             for reference in retired_buffers:
                 self.assertIsNone(reference(), "An invalid borrowed view must not retain retired program buffers")
@@ -560,6 +675,7 @@ assert 'worlds' not in newton.__all__
         self.assertEqual(attempts.count(group.contact_storage), 2)
         self.assertEqual(attempts.count(group.transient_storages[2]), 1)
         self.assertEqual(attempts.count(group.transient_storages[0]), 1)
+        self.assertEqual(transfers.close.call_count, 2, "Retired transfers are not closed again")
         self.assertEqual(mujoco_worlds_memory_report(population)["populations"], [])
         self.assertIs(population.directory, relations)
 
@@ -568,10 +684,10 @@ assert 'worlds' not in newton.__all__
         population = MuJoCoWorlds()
         population.device = wp.get_device("cpu")
         population._closed = population._service_failed = population._capture_attempted = False
-        population._directory = directory_ops.allocate((2, 2), id_capacity=2, command_capacity=2, device="cpu")
+        population._directory = WorldDirectory((2, 2), id_capacity=2, command_capacity=2, device="cpu")
         scalar = wp.ones(1, dtype=int, device="cpu")
         population._healthy = population._always_permit = scalar
-        storage = SimpleNamespace(protected_count=scalar, ready_count=scalar, capacity=2, device=population.device)
+        storage = SimpleNamespace(protected=scalar, ready=scalar, capacity=2, device=population.device)
         population._populations = [
             _MuJoCoWorldPopulation(
                 None,
@@ -595,8 +711,8 @@ assert 'worlds' not in newton.__all__
         task = Task()
         task_reference = weakref.ref(task)
         commands, results = (
-            directory_ops.allocate_commands(2, device="cpu"),
-            directory_ops.allocate_results(2, device="cpu"),
+            create_world_commands(2, device="cpu"),
+            create_world_results(2, device="cpu"),
         )
         with (
             patch.object(native.wp, "load_module", side_effect=RuntimeError("preparation failed")),
@@ -619,13 +735,13 @@ assert 'worlds' not in newton.__all__
         population = MuJoCoWorlds()
         population.device = wp.get_device("cpu")
         population._closed = population._service_failed = population._capture_attempted = False
-        population._directory = directory_ops.allocate((2,), id_capacity=2, command_capacity=2, device="cpu")
+        population._directory = WorldDirectory((2,), id_capacity=2, command_capacity=2, device="cpu")
         scalar = population._always_permit = wp.ones(1, dtype=int, device="cpu")
         original, cleanup = RuntimeError("preparation failed"), KeyboardInterrupt("health publication failed")
         population._healthy = SimpleNamespace(fill_=Mock(side_effect=cleanup))
         group = _MuJoCoWorldPopulation(
             None,
-            world_storage=SimpleNamespace(protected_count=scalar, capacity=2),
+            world_storage=SimpleNamespace(protected=scalar, capacity=2),
         )
         population._populations = [group]
         with (
@@ -634,8 +750,8 @@ assert 'worlds' not in newton.__all__
         ):
             mujoco_worlds_capture(
                 population,
-                directory_ops.allocate_commands(2, device="cpu"),
-                directory_ops.allocate_results(2, device="cpu"),
+                create_world_commands(2, device="cpu"),
+                create_world_results(2, device="cpu"),
                 before_step=Mock(),
             )
         self.assertEqual(caught.exception.exceptions, (original, cleanup))
@@ -652,7 +768,7 @@ assert 'worlds' not in newton.__all__
 
     def test_execution_conditions_gate_physics_and_pose_refresh_independently(self):
         """A reset-only frame refreshes poses while advancement still requires the caller permit."""
-        directory = directory_ops.allocate((2,), id_capacity=2, command_capacity=2, device="cpu")
+        directory = WorldDirectory((2,), id_capacity=2, command_capacity=2, device="cpu")
         directory.data.live_count.fill_(2)
         ready, health, permit = (wp.full(1, value, dtype=int, device="cpu") for value in (2, 1, 1))
         step, poses = (wp.zeros(1, dtype=int, device="cpu") for _ in range(2))
@@ -690,7 +806,7 @@ assert 'worlds' not in newton.__all__
     def test_graph_update_error_latches_health(self):
         """Reject active updater errors before physics and keep the quarantine sticky."""
         healthy = wp.ones(1, dtype=int, device="cpu")
-        batch = InstanceBatchResult()
+        batch = WorldBatchResult()
         batch.sequence = wp.zeros(1, dtype=wp.uint64, device="cpu")
         batch.consumed = wp.ones(1, dtype=int, device="cpu")
         batch.advance_allowed = wp.ones(1, dtype=int, device="cpu")
@@ -705,7 +821,7 @@ assert 'worlds' not in newton.__all__
         np.testing.assert_array_equal(healthy.numpy(), [0])
         np.testing.assert_array_equal(batch.consumed.numpy(), [1])
         np.testing.assert_array_equal(batch.advance_allowed.numpy(), [0])
-        np.testing.assert_array_equal(batch.status.numpy(), [int(InstanceStatus.PHASE_INVALID)])
+        np.testing.assert_array_equal(batch.status.numpy(), [int(WorldStatus.PHASE_INVALID)])
         errors.zero_()
         wp.launch(native._guard_graph_updates, 3, [errors, healthy, batch], device="cpu")
         np.testing.assert_array_equal(healthy.numpy(), [0])
@@ -755,7 +871,7 @@ assert 'worlds' not in newton.__all__
                 expected = {
                     "capture_update_counts": ("wp", "capture_update_counts"),
                     "_guard_graph_updates": ("wp", "launch"),
-                }.get(name, ("graph_ops", "capture_parallel"))
+                }.get(name, ("wp", "capture_parallel"))
                 self.assertEqual((statement.value.func.value.id, statement.value.func.attr), expected)
             stages.append(matches[0])
         self.assertEqual(stages, sorted(set(stages)), "Execution phases must be distinct and ordered")
@@ -772,31 +888,32 @@ assert 'worlds' not in newton.__all__
                 continue
             call = statement.value
             name = ast.unparse(call.func)
-            if name == "graph_ops.capture_parallel":
+            if name == "wp.capture_parallel":
                 names = {node.id for node in ast.walk(call) if isinstance(node, ast.Name)}
                 stages.append("initialize" if "record_initialization" in names else "compact")
-            elif name.startswith("directory_ops."):
+            elif name.startswith("worlds._directory."):
                 stages.append(name)
         self.assertEqual(
             stages,
             [
-                "directory_ops.admit",
+                "worlds._directory.admit",
                 "initialize",
-                "directory_ops.publish",
-                "directory_ops.plan_compaction",
+                "worlds._directory.publish",
+                "worlds._directory.plan_compaction",
                 "compact",
-                "directory_ops.publish_compaction",
+                "worlds._directory.publish_compaction",
             ],
         )
         for branch_name in ("record_initialization", "record_compaction"):
             branch = next(
                 node for node in lifecycle.body if isinstance(node, ast.FunctionDef) and node.name == branch_name
             )
+            # Branches may pass the directory's records to kernels but never invoke a directory operation.
             self.assertFalse(
                 any(
-                    isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "directory_ops"
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and ast.unparse(node.func.value) == "worlds._directory"
                     for node in ast.walk(branch)
                 ),
                 "A parallel prototype branch cannot mutate the shared lifetime directory",
@@ -819,12 +936,12 @@ assert 'worlds' not in newton.__all__
         )
 
     def _growth_fixture(self, *, transient=False):
-        """Prepare host-only ownership records; mocked operations track publication ordering."""
+        """Prepare host-only ownership records; one mocked table service tracks publication ordering."""
         population = MuJoCoWorlds()
         population._closed = population._service_failed = False
-        population.device, population._backing = "cpu", object()
+        population.device, population._pages = "cpu", object()
         population._healthy = Mock()
-        population._directory = object()
+        population._directory = Mock(spec=WorldDirectory)
         group = _MuJoCoWorldPopulation(
             None,
             contact_quota=2,
@@ -834,16 +951,12 @@ assert 'worlds' not in newton.__all__
             count_parameters=tuple(wp.CountParameter(n) for n in (4, 8, 12)),
             data_defaults={"contact.efc_address": -1},
         )
+        tables = Mock()
 
         def storage(name, quota):
-            return SimpleNamespace(
-                name=name,
-                ready_rows=quota,
-                capacity=4 * quota,
-                ready_count=object(),
-                service_failed=False,
-                arrays={"contact.efc_address": object()},
-            )
+            owner = _HostTable(tables, name, ready_rows=quota, capacity=4 * quota)
+            owner.arrays = {"contact.efc_address": _HostColumn(owner)}
+            return owner
 
         group.world_storage, group.contact_storage = storage("world_storage", 1), storage("contact_storage", 2)
         group.transient_storages = (
@@ -852,28 +965,29 @@ assert 'worlds' not in newton.__all__
             storage("ccd_scratch", 3),
         )
         population._populations = (group,)
-        return population, group
+        return population, group, tables
 
     def test_deferred_withdrawal_latches_each_receipt_before_releasing_consumers(self):
         """Order the complete reader cut, directory receipt and W/C/D receipts without a host wait."""
-        population, group = self._growth_fixture(transient=True)
+        population, group, tables = self._growth_fixture(transient=True)
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         reader = Mock(spec=wp.Stream, device="cpu", cuda_stream=12)
-        publication = population._retirement_publication = SimpleNamespace(cuda_event=21)
+        publication = population._retirement_publication = Mock(spec=wp.Event)
         receipt = object()
         events = []
-        group.retirements = tuple(
-            SimpleNamespace(storage=owner, pending=False, requested_rows=0, reclaim_started=False, status=object())
-            for owner, _ in native._storage_domains(group)
-        )
+        current.wait_stream.side_effect = lambda stream: events.append(("wait_stream", 11, stream.cuda_stream))
+        current.record_event.side_effect = lambda event: events.append(("record", 11, event))
+        reader.wait_event.side_effect = lambda event: events.append(("wait", 12, event))
+        population._directory.withdraw_admissible_slots_async.return_value = receipt
 
-        def withdraw(retirement, target, *, streams, prerequisite):
+        def withdraw(owner, rows, *, streams, prerequisite):
             self.assertEqual(streams, (current,))
             self.assertIs(prerequisite, receipt)
-            retirement.pending, retirement.requested_rows = True, target
-            events.append(("withdraw", retirement.storage.name, target))
-            return retirement.status
+            owner.latest_retirement = SimpleNamespace(pending=True, rows=rows, reclaim_started=False, status=object())
+            events.append(("withdraw", owner.name, rows))
+            return owner.latest_retirement
 
+        tables.withdraw.side_effect = withdraw
         with (
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(
@@ -884,34 +998,20 @@ assert 'worlds' not in newton.__all__
                 ),
             ),
             patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Withdrawal blocked the host")),
-            patch.object(backing_ops, "maintenance", side_effect=AssertionError("Withdrawal joined backing readers")),
-            patch.object(
-                backing_ops,
-                "record_event",
-                side_effect=lambda owner, event, *, stream: events.append(("record", stream, event)),
-            ),
-            patch.object(
-                backing_ops,
-                "wait_event",
-                side_effect=lambda owner, stream, event: events.append(("wait", stream, event)),
-            ),
-            patch.object(field_ops, "withdraw_backing", side_effect=withdraw),
-            patch.object(directory_ops, "withdraw_admissible_slots_async", return_value=receipt) as directory,
         ):
             mujoco_worlds_withdraw_backing(population, (0,), streams=(current, reader))
-        directory.assert_called_once_with(population._directory, (0,))
-        self.assertEqual(events[:2], [("record", 12, 21), ("wait", 11, 21)])
-        self.assertEqual(events[2], ("guard", receipt))
-        self.assertEqual(events[3], ("counts", receipt))
-        for offset, retirement in enumerate(group.retirements):
-            self.assertEqual(events[4 + 2 * offset], ("withdraw", retirement.storage.name, 0))
-            self.assertEqual(events[5 + 2 * offset], ("guard", retirement.status))
-        self.assertEqual(events[-2:], [("record", 11, publication.cuda_event), ("wait", 12, publication.cuda_event)])
+        population._directory.withdraw_admissible_slots_async.assert_called_once_with((0,))
+        self.assertEqual(events[:3], [("wait_stream", 11, 12), ("guard", receipt), ("counts", receipt)])
+        owners = [owner for owner, _ in native._storage_domains(group)]
+        for offset, owner in enumerate(owners):
+            self.assertEqual(events[3 + 2 * offset], ("withdraw", owner.name, 0))
+            self.assertEqual(events[4 + 2 * offset], ("guard", owner.retirement.status))
+        self.assertEqual(events[3 + 2 * len(owners) :], [("record", 11, publication), ("wait", 12, publication)])
         self.assertTrue(population._retirement_pending)
         self.assertEqual(
             native._world_ready_capacity(group), 0, "Pending readiness must not expose the old larger host limit"
         )
-        self.assertEqual(group.world_storage.ready_rows, 1, "The field owner updates host acceptance only when polled")
+        self.assertEqual(group.world_storage.ready_rows, 1, "The table updates host acceptance only when polled")
 
     def test_candidate_and_ccd_withdrawal_follows_directory_acceptance(self):
         """Lower shared transient protection only after the directory accepts the smaller world prefix."""
@@ -921,14 +1021,14 @@ assert 'worlds' not in newton.__all__
         wp.launch(native._withdraw_native_counts, 1, [status, contacts, ccd, 4, 6], device="cpu")
         np.testing.assert_array_equal(contacts.numpy(), [4])
         np.testing.assert_array_equal(ccd.numpy(), [6])
-        status.fill_(int(InstanceStatus.INVALID))
+        status.fill_(int(WorldStatus.INVALID))
         wp.launch(native._withdraw_native_counts, 1, [status, contacts, ccd, 0, 0], device="cpu")
         np.testing.assert_array_equal(contacts.numpy(), [4])
         np.testing.assert_array_equal(ccd.numpy(), [6])
 
     def test_pending_retirement_excludes_capacity_changes_and_capture(self):
         """Keep one coherent retirement batch authoritative until reclamation or cancellation resolves it."""
-        population, _ = self._growth_fixture()
+        population, _, _ = self._growth_fixture()
         population._retirement_pending = True
         stream = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         for operation in (
@@ -942,7 +1042,7 @@ assert 'worlds' not in newton.__all__
 
     def test_retirement_services_reject_capture_on_another_stream(self):
         """Reject physical service during any device capture before mutating withdrawal state."""
-        population, _ = self._growth_fixture()
+        population, _, _ = self._growth_fixture()
         stream = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         with (
             patch.object(native.wp, "ScopedDevice", side_effect=lambda device: nullcontext()),
@@ -959,72 +1059,70 @@ assert 'worlds' not in newton.__all__
         self.assertFalse(population._retirement_pending)
 
     def test_reclamation_polls_every_field_and_preserves_retryable_unmap_failures(self):
-        """Reclaim completed tails independently while retaining unfinished or partially unmapped plans."""
-        population, group = self._growth_fixture(transient=True)
-        group.retirements = tuple(SimpleNamespace(pending=True, reclaim_started=False) for _ in range(5))
+        """Reclaim completed tails independently while retaining unfinished or partially unmapped withdrawals."""
+        population, group, _ = self._growth_fixture(transient=True)
+        retirement_service = Mock()
+        retirements = _attach_retirements(group, retirement_service)
         population._retirement_pending = True
         population._retirement_streams = (object(),)
-        with (
-            patch.object(field_ops, "reclaim_backing", return_value=False) as operation,
-            patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Polling waited")),
-        ):
+        retirement_service.reclaim.return_value = False
+        with patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Polling waited")):
             self.assertFalse(mujoco_worlds_reclaim_backing(population))
-        self.assertEqual(operation.call_count, 5)
+        self.assertEqual(retirement_service.reclaim.call_count, 5)
         failure = RuntimeError("retryable tail unmap")
 
         def partially_complete(retirement):
             retirement.reclaim_started = True
-            if retirement is group.retirements[1]:
+            if retirement is retirements[1]:
                 raise failure
             retirement.pending = False
             return True
 
-        with patch.object(field_ops, "reclaim_backing", side_effect=partially_complete):
-            with self.assertRaises(RuntimeError) as caught:
-                mujoco_worlds_reclaim_backing(population)
+        retirement_service.reclaim.side_effect = partially_complete
+        with self.assertRaises(RuntimeError) as caught:
+            mujoco_worlds_reclaim_backing(population)
         self.assertIs(caught.exception, failure)
-        self.assertEqual([item.pending for item in group.retirements], [False, True, False, False, False])
+        self.assertEqual([item.pending for item in retirements], [False, True, False, False, False])
         self.assertTrue(population._retirement_pending)
         self.assertFalse(population._service_failed, "A withdrawn tail failure must not disable surviving-prefix work")
-        with patch.object(field_ops, "cancel_retirement", side_effect=AssertionError("Partial cancellation")):
-            with self.assertRaisesRegex(RuntimeError, "any field reclamation"):
-                mujoco_worlds_cancel_backing_retirement(population)
-        with patch.object(field_ops, "reclaim_backing", side_effect=lambda plan: setattr(plan, "pending", False)):
-            self.assertTrue(mujoco_worlds_reclaim_backing(population))
+        retirement_service.cancel.side_effect = AssertionError("Partial cancellation")
+        with self.assertRaisesRegex(RuntimeError, "any table reclamation"):
+            mujoco_worlds_cancel_backing_retirement(population)
+        retirement_service.reclaim.side_effect = lambda retirement: setattr(retirement, "pending", False)
+        self.assertTrue(mujoco_worlds_reclaim_backing(population))
         self.assertFalse(population._retirement_pending)
         self.assertEqual(population._retirement_streams, ())
 
     def test_retirement_rejection_resolves_receipts_and_blocks_future_service(self):
         """Drain every rejected receipt and preserve native quarantine after GPU validation fails."""
-        population, group = self._growth_fixture(transient=True)
-        group.retirements = tuple(SimpleNamespace(pending=True, reclaim_started=False) for _ in range(5))
+        population, group, _ = self._growth_fixture(transient=True)
+        retirement_service = Mock()
+        _attach_retirements(group, retirement_service)
         population._retirement_pending = True
 
-        def rejected(plan):
-            plan.pending = False
-            raise RuntimeError("GPU rejected field withdrawal")
+        def rejected(retirement):
+            retirement.pending = False
+            raise RuntimeError("GPU rejected table withdrawal")
 
-        with patch.object(field_ops, "reclaim_backing", side_effect=rejected):
-            with self.assertRaises(BaseExceptionGroup) as caught:
-                mujoco_worlds_reclaim_backing(population)
+        retirement_service.reclaim.side_effect = rejected
+        with self.assertRaises(BaseExceptionGroup) as caught:
+            mujoco_worlds_reclaim_backing(population)
         self.assertEqual(len(caught.exception.exceptions), 5)
         self.assertFalse(population._retirement_pending)
         self.assertTrue(population._service_failed)
 
     def test_withdrawal_preserves_submission_and_quarantine_failures(self):
         """Retain a failed dependency cut and both original and quarantine errors."""
-        population, group = self._growth_fixture(transient=True)
+        population, _, tables = self._growth_fixture(transient=True)
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
-        population._retirement_publication = object()
-        group.retirements = tuple(SimpleNamespace(pending=False) for _ in range(5))
-        original, cleanup = RuntimeError("field submission failed"), KeyboardInterrupt("quarantine failed")
+        population._retirement_publication = Mock(spec=wp.Event)
+        original, cleanup = RuntimeError("table submission failed"), KeyboardInterrupt("quarantine failed")
         population._healthy.fill_.side_effect = cleanup
+        tables.withdraw.side_effect = original
         with (
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(native.wp, "launch"),
             patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Failed withdrawal waited")),
-            patch.object(directory_ops, "withdraw_admissible_slots_async", return_value=object()),
-            patch.object(field_ops, "withdraw_backing", side_effect=original),
         ):
             with self.assertRaises(BaseExceptionGroup) as caught:
                 mujoco_worlds_withdraw_backing(population, (0,), streams=(current,))
@@ -1036,97 +1134,73 @@ assert 'worlds' not in newton.__all__
 
     def test_failed_withdrawal_publishes_quarantine_before_returning(self):
         """A failed final dependency cut cannot leave an existing graph ahead of the failure latch."""
-        population, group = self._growth_fixture(transient=True)
+        population, _, tables = self._growth_fixture(transient=True)
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
-        population._retirement_publication = object()
-        group.retirements = tuple(SimpleNamespace(pending=False) for _ in range(5))
-        failure = RuntimeError("field submission failed")
+        population._retirement_publication = Mock(spec=wp.Event)
+        failure = RuntimeError("table submission failed")
         events = []
         population._healthy.fill_.side_effect = lambda value: events.append(("health", value))
+        tables.withdraw.side_effect = failure
         with (
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(native.wp, "launch"),
-            patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Unchecked completion")),
-            patch.object(
-                backing_ops,
-                "maintenance",
-                side_effect=lambda owner, *, streams: (events.append(("wait", streams)), nullcontext())[1],
-            ),
-            patch.object(directory_ops, "withdraw_admissible_slots_async", return_value=object()),
-            patch.object(field_ops, "withdraw_backing", side_effect=failure),
+            patch.object(native.wp, "synchronize_stream", side_effect=lambda stream: events.append(("join", stream))),
         ):
             with self.assertRaises(RuntimeError) as caught:
                 mujoco_worlds_withdraw_backing(population, (0,), streams=(current,))
         self.assertIs(caught.exception, failure)
-        self.assertEqual(events, [("health", 0), ("wait", (current.cuda_stream,))])
+        self.assertEqual(events, [("health", 0), ("join", current)])
         self.assertTrue(population._retirement_pending)
         self.assertTrue(population._service_failed)
 
-    def test_native_dependency_errors_fail_closed_and_retain_pending_owners(self):
-        """Driver error codes at either dependency edge must never become successful retirement proofs."""
-        for api, occurrence, quarantine_fails in (
-            ("cuEventRecord", 1, False),
-            ("cuEventRecord", 2, False),
-            ("cuStreamWaitEvent", 1, False),
-            ("cuStreamWaitEvent", 2, False),
-            ("cuEventRecord", 1, True),
+    def test_stream_dependency_errors_fail_closed_and_retain_pending_owners(self):
+        """A rejected dependency edge must never become a successful retirement proof."""
+        # Warp stream operations raise when CUDA rejects recording or waiting on a dependency edge.
+        for edge, quarantine_fails in (
+            ("wait_stream", False),
+            ("record_event", False),
+            ("wait_event", False),
+            ("wait_stream", True),
         ):
-            with self.subTest(api=api, occurrence=occurrence, quarantine_fails=quarantine_fails):
-                calls, counts = [], {}
-
-                def submit(name, *args, scenario=(api, occurrence, quarantine_fails), calls=calls, counts=counts):
-                    api, occurrence, quarantine_fails = scenario
-                    calls.append((name, args))
-                    counts[name] = counts.get(name, 0) + 1
-                    fail = name == api and counts[name] == occurrence
-                    return 700 if fail or (name == "cuStreamSynchronize" and quarantine_fails) else 0
-
-                # Fault the driver loader, preserving the production preparation,
-                # context checks, event operations and return-code interpretation.
-                driver = SimpleNamespace(
-                    cuInit=lambda flags: 0,
-                    cuCtxGetCurrent=lambda out: setattr(out._obj, "value", 99) or 0,
-                    cuCtxGetId=lambda context, out: setattr(out._obj, "value", 1) or 0,
-                    cuCtxGetDevice=lambda out: setattr(out._obj, "value", 0) or 0,
-                    cuDeviceGet=lambda out, ordinal: setattr(out._obj, "value", ordinal) or 0,
-                    cuDeviceGetUuid_v2=lambda out, device: 0,
-                    cuMemGetAllocationGranularity=lambda out, prop, flags: setattr(out._obj, "value", 4096) or 0,
-                    cuStreamGetCtx=lambda stream, out: setattr(out._obj, "value", 99) or 0,
-                    cuStreamIsCapturing=lambda stream, out: setattr(out._obj, "value", 0) or 0,
-                    cuGetErrorName=lambda result, out: setattr(out._obj, "value", b"INJECTED_FAILURE") or 0,
-                    cuEventRecord=lambda *args: submit("cuEventRecord", *args),
-                    cuStreamWaitEvent=lambda *args: submit("cuStreamWaitEvent", *args),
-                    cuStreamSynchronize=lambda *args: submit("cuStreamSynchronize", *args),
-                )
-                population, group = self._growth_fixture(transient=True)
-                with patch.object(backing_ops, "_load_driver", return_value=driver):
-                    population._backing = backing_ops.prepare(4096)
-                population._retirement_publication = SimpleNamespace(cuda_event=21)
+            with self.subTest(edge=edge, quarantine_fails=quarantine_fails):
+                population, _, tables = self._growth_fixture(transient=True)
+                population._retirement_publication = Mock(spec=wp.Event)
                 current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
                 reader = Mock(spec=wp.Stream, device="cpu", cuda_stream=12)
-                group.retirements = tuple(SimpleNamespace(pending=False) for _ in range(5))
+                failure = RuntimeError(f"Failed to {edge}: injected CUDA error")
+                getattr(reader if edge == "wait_event" else current, edge).side_effect = failure
+                joins = []
+
+                def join(stream, joins=joins, quarantine_fails=quarantine_fails):
+                    joins.append(stream)
+                    if quarantine_fails:
+                        raise RuntimeError("quarantine synchronization failed")
+
                 with (
                     patch.object(native.wp, "get_stream", return_value=current),
                     patch.object(native.wp, "launch"),
-                    patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Unchecked completion")),
-                    patch.object(directory_ops, "withdraw_admissible_slots_async", return_value=object()),
-                    patch.object(field_ops, "withdraw_backing", return_value=object()),
+                    patch.object(native.wp, "synchronize_stream", side_effect=join),
                 ):
                     if quarantine_fails:
                         with self.assertRaises(BaseExceptionGroup) as caught:
                             mujoco_worlds_withdraw_backing(population, (0,), streams=(current, reader))
-                        self.assertIn(api, str(caught.exception.exceptions[0]))
-                        self.assertIn("cuStreamSynchronize", str(caught.exception.exceptions[1]))
+                        self.assertIs(caught.exception.exceptions[0], failure)
+                        self.assertIn("quarantine synchronization", str(caught.exception.exceptions[1]))
                     else:
-                        with self.assertRaisesRegex(RuntimeError, f"{api}: 700"):
+                        with self.assertRaises(RuntimeError) as caught:
                             mujoco_worlds_withdraw_backing(population, (0,), streams=(current, reader))
-                self.assertEqual(calls[-1], ("cuStreamSynchronize", (11,)))
+                        self.assertIs(caught.exception, failure)
+                self.assertEqual(joins, [current], "Quarantine joins the current stream before returning")
                 self.assertTrue(population._retirement_pending)
                 self.assertTrue(population._service_failed)
                 population._healthy.fill_.assert_called_once_with(0)
-                current.wait_stream.assert_not_called()
-                current.record_event.assert_not_called()
-                reader.wait_event.assert_not_called()
+                # No later dependency edge is submitted after a rejected one.
+                if edge == "wait_stream":
+                    population._directory.withdraw_admissible_slots_async.assert_not_called()
+                    tables.withdraw.assert_not_called()
+                    current.record_event.assert_not_called()
+                if edge != "wait_event":
+                    reader.wait_event.assert_not_called()
                 # Polling after failed submission must not drop reader obligations.
                 for finish in (mujoco_worlds_reclaim_backing, mujoco_worlds_cancel_backing_retirement):
                     with self.assertRaisesRegex(RuntimeError, "closing retained resources"):
@@ -1135,87 +1209,78 @@ assert 'worlds' not in newton.__all__
                 self.assertIn(reader, population._retirement_streams)
                 # A failed close join likewise cannot detach the retained owners.
                 population._graph = None
-                driver.cuStreamSynchronize = lambda stream: 700
                 with (
-                    patch.object(directory_ops, "close") as close_directory,
-                    patch.object(field_ops, "close") as close_field,
-                    self.assertRaisesRegex(RuntimeError, "cuStreamSynchronize: 700"),
+                    patch.object(native.wp, "synchronize_stream", side_effect=RuntimeError("close join failed")),
+                    self.assertRaisesRegex(RuntimeError, "close join failed"),
                 ):
                     mujoco_worlds_close(population, streams=(current, reader))
                 self.assertFalse(population._closed)
                 self.assertTrue(population._retirement_pending)
-                close_directory.assert_not_called()
-                close_field.assert_not_called()
+                population._directory.close.assert_not_called()
+                tables.close.assert_not_called()
 
-    def test_fresh_growth_maps_all_domains_before_ordered_initialization_and_admission(self):
+    def test_growth_maps_all_domains_before_ordered_initialization_and_admission(self):
         """Never publish half a W/C/D mapping plan or expose uninitialized contact scratch."""
-        population, group = self._growth_fixture()
+        population, group, tables = self._growth_fixture()
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         reader = Mock(spec=wp.Stream, device="cpu", cuda_stream=12)
         events = []
         current.wait_stream.side_effect = lambda stream: events.append("wait")
 
-        def ready(owner, target):
-            events.append(("ready", owner.name, target))
-            owner.ready_rows = target
+        def ready(owner, rows):
+            events.append(("ready", owner.name, rows))
+            owner.ready_rows = rows
 
+        tables.map.side_effect = lambda owner, rows: events.append(("map", owner.name, rows))
+        tables.publish.side_effect = ready
+        tables.fill.side_effect = lambda owner, value, *, start, stop: events.append(("fill", owner.name, start))
+        population._directory.publish_admissible_slots.side_effect = lambda ends: events.append("admit")
         with (
-            patch.object(field_ops, "can_map_backing_without_join", return_value=True, create=True),
-            patch.object(field_ops, "map_backing", side_effect=lambda owner, n: events.append(("map", owner.name, n))),
-            patch.object(field_ops, "publish_ready", side_effect=ready),
-            patch.object(
-                field_ops, "zero", side_effect=lambda owner, **kw: events.append(("zero", owner.name, kw["start"]))
-            ),
-            patch.object(
-                field_ops,
-                "fill",
-                side_effect=lambda owner, *args, **kw: events.append(("fill", owner.name, kw["start"])),
-            ),
-            patch.object(directory_ops, "publish_admissible_slots", side_effect=lambda *args: events.append("admit")),
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(native.wp, "launch", side_effect=lambda *args, **kw: events.append("guard")),
-            patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Fresh growth joined readers")),
-            patch.object(backing_ops, "maintenance", side_effect=AssertionError("Fresh growth entered maintenance")),
+            # Mapping pages past every published count cannot race a reader, so growth never joins readers.
+            patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Growth joined readers")),
         ):
             mujoco_worlds_grow_backing(population, (2,), streams=(current, reader))
-        self.assertEqual(
-            events,
-            [
-                "wait",
-                ("map", "world_storage", 2),
-                ("map", "contact_storage", 4),
-                ("map", "ccd_scratch", 6),
-                ("ready", "world_storage", 2),
-                ("ready", "contact_storage", 4),
-                ("fill", "contact_storage", 2),
-                ("ready", "ccd_scratch", 6),
-                "admit",
-                "guard",
-            ],
-        )
-        self.assertEqual(native._world_ready_capacity(group), 2)
+            self.assertEqual(
+                events,
+                [
+                    "wait",
+                    ("map", "world_storage", 2),
+                    ("map", "contact_storage", 4),
+                    ("map", "ccd_scratch", 6),
+                    ("ready", "world_storage", 2),
+                    ("ready", "contact_storage", 4),
+                    ("fill", "contact_storage", 2),
+                    ("ready", "ccd_scratch", 6),
+                    "admit",
+                    "guard",
+                ],
+            )
+            self.assertEqual(native._world_ready_capacity(group), 2)
+            for targets in ((0,), (True,), (5,), (), (1, 1)):
+                with self.subTest(targets=targets), self.assertRaises(ValueError):
+                    mujoco_worlds_grow_backing(population, targets, streams=(current,))
 
     def test_transient_growth_budget_failure_never_publishes_partial_readiness(self):
         """Keep scratch in the shared mapping transaction and retry a clean budget rejection."""
-        population, group = self._growth_fixture(transient=True)
+        population, group, tables = self._growth_fixture(transient=True)
         stream = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         mapped, published = [], []
 
-        def map_backing(owner, target):
+        def map_rows(owner, rows):
             mapped.append(owner.name)
             if owner is group.transient_storages[0] and mapped.count(owner.name) == 1:
                 raise MemoryError("transient budget")
 
-        def ready(owner, target):
+        def ready(owner, rows):
             published.append(owner.name)
-            owner.ready_rows = target
+            owner.ready_rows = rows
 
+        tables.map.side_effect = map_rows
+        tables.publish.side_effect = ready
+        admit = population._directory.publish_admissible_slots
         with (
-            patch.object(field_ops, "can_map_backing_without_join", return_value=True),
-            patch.object(field_ops, "map_backing", side_effect=map_backing),
-            patch.object(field_ops, "publish_ready", side_effect=ready),
-            patch.object(field_ops, "fill") as fill,
-            patch.object(directory_ops, "publish_admissible_slots") as admit,
             patch.object(native.wp, "get_stream", return_value=stream),
             patch.object(native.wp, "launch"),
             patch.object(native.wp, "synchronize_stream"),
@@ -1229,51 +1294,44 @@ assert 'worlds' not in newton.__all__
             mujoco_worlds_grow_backing(population, (2,), streams=(stream,))
             self.assertIn("world_scratch", published)
             self.assertEqual(native._world_ready_capacity(group), 2)
-            self.assertTrue(all(call.args[0] is not group.transient_storages[0] for call in fill.call_args_list))
-            admit.assert_called_once_with(population._directory, (2,))
+            self.assertTrue(all(call.args[0] is not group.transient_storages[0] for call in tables.fill.call_args_list))
+            admit.assert_called_once_with((2,))
 
     def test_transient_resize_joins_and_protects_live_prefix_without_state_initialization(self):
         """Resize scratch with its live source while leaving initialization to the numerical stage."""
-        population, group = self._growth_fixture(transient=True)
-        population._directory = SimpleNamespace(data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: [2])))
+        population, group, tables = self._growth_fixture(transient=True)
+        directory = population._directory = _service_directory(live_counts=(2,))
         owners = tuple(owner for owner, _ in native._storage_domains(group))
         for owner in owners:
-            owner.backing, owner.reservation = population._backing, None
-            owner.ready_rows = owner.capacity
+            owner.ready_rows = owner.mapped_rows = owner.capacity
         stream = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
-        resized = []
+        events, resized = [], []
 
-        def resize(owner, target, *, protected_count_host):
-            resized.append((owner.name, target, protected_count_host))
-            owner.ready_rows = target
+        def resize(owner, rows, *, protected_rows):
+            resized.append((owner.name, rows, protected_rows))
+            owner.ready_rows = owner.mapped_rows = rows
 
+        tables.resize.side_effect = resize
+        directory.withdraw_admissible_slots.side_effect = lambda ends: events.append(("withdraw", ends))
         with (
-            patch.object(backing_ops, "maintenance", return_value=nullcontext()) as maintenance,
-            patch.object(field_ops, "resize_backing", side_effect=resize),
-            patch.object(field_ops, "fill") as fill,
-            patch.object(directory_ops, "withdraw_admissible_slots") as withdraw,
-            patch.object(directory_ops, "publish_admissible_slots") as publish,
             patch.object(native.wp, "get_stream", return_value=stream),
-            patch.object(native.wp, "synchronize_stream"),
+            patch.object(native.wp, "synchronize_stream", side_effect=lambda joined: events.append(("join", joined))),
         ):
             mujoco_worlds_resize_backing(population, (2,), streams=(stream,))
-        maintenance.assert_called_once()
-        withdraw.assert_called_once_with(population._directory, (2,))
+        self.assertEqual(events[:2], [("join", stream), ("withdraw", (2,))], "Join every reader before withdrawal")
+        directory.withdraw_admissible_slots.assert_called_once_with((2,))
         self.assertIn(("world_scratch", 2, 2), resized)
-        fill.assert_not_called()
-        publish.assert_called_once_with(population._directory, (2,))
+        tables.fill.assert_not_called()
+        directory.publish_admissible_slots.assert_called_once_with((2,))
 
     def test_failed_count_withdrawal_quarantines_before_resizing(self):
         """Quarantine a partial C/D withdrawal and preserve its original publication failure."""
-        population, group = self._growth_fixture(transient=True)
-        population._directory = SimpleNamespace(data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: [1])))
+        population, group, tables = self._growth_fixture(transient=True)
+        population._directory = _service_directory(live_counts=(1,))
         failure = RuntimeError("CCD withdrawal failed")
         group.ccd_count.zero_.side_effect = failure
         stream = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         with (
-            patch.object(backing_ops, "maintenance", return_value=nullcontext()),
-            patch.object(directory_ops, "withdraw_admissible_slots"),
-            patch.object(field_ops, "resize_backing") as resize,
             patch.object(native.wp, "get_stream", return_value=stream),
             patch.object(native.wp, "synchronize_stream"),
             self.assertRaises(RuntimeError) as caught,
@@ -1281,127 +1339,44 @@ assert 'worlds' not in newton.__all__
             mujoco_worlds_resize_backing(population, (2,), streams=(stream,))
         self.assertIs(caught.exception, failure)
         group.contact_count.zero_.assert_called_once()
-        resize.assert_not_called()
+        tables.resize.assert_not_called()
         self.assertTrue(population._service_failed)
         population._healthy.fill_.assert_called_once_with(0)
 
     def test_growth_during_capture_rejects_before_service_or_quarantine(self):
         """Reject a known unsupported call without poisoning healthy population ownership."""
-        population, group = self._growth_fixture()
+        population, group, tables = self._growth_fixture()
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         reader = Mock(spec=wp.Stream, device="cpu", cuda_stream=12)
         with (
             patch.object(type(wp.get_device("cpu")), "is_capturing", new_callable=PropertyMock, return_value=True),
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(native.wp, "synchronize_stream") as synchronize,
-            patch.object(
-                field_ops,
-                "can_map_backing_without_join",
-                side_effect=RuntimeError("Mapping requires execution outside graph capture"),
-            ) as query,
             self.assertRaisesRegex(RuntimeError, "outside graph capture"),
         ):
             mujoco_worlds_grow_backing(population, (2,), streams=(current, reader))
         current.wait_stream.assert_not_called()
         synchronize.assert_not_called()
-        query.assert_not_called()
+        tables.map.assert_not_called()
         self.assertFalse(population._service_failed)
         self.assertEqual(native._world_ready_capacity(group), 1)
         population._healthy.fill_.assert_not_called()
 
-    def test_historical_growth_uses_joined_service_before_any_mapping(self):
-        """Historical growth adds only mappings and joins publication before returning."""
-        population, group = self._growth_fixture()
-        streams = (Mock(spec=wp.Stream, device="cpu", cuda_stream=11),)
-        events = []
-
-        @contextmanager
-        def maintenance(backing, **kwargs):
-            self.assertIs(backing, population._backing)
-            self.assertEqual(kwargs, {"streams": (11,)})
-            events.append("join")
-            yield
-            events.append("leave")
-
-        def ready(owner, target):
-            events.append("ready")
-            owner.ready_rows = target
-
-        with (
-            patch.object(field_ops, "can_map_backing_without_join", side_effect=(True, False, True), create=True),
-            patch.object(field_ops, "map_backing", side_effect=lambda *args: events.append("map")),
-            patch.object(field_ops, "publish_ready", side_effect=ready),
-            patch.object(field_ops, "fill", side_effect=lambda *args, **kwargs: events.append("initialize")),
-            patch.object(backing_ops, "maintenance", side_effect=maintenance),
-            patch.object(
-                native, "mujoco_worlds_resize_backing", side_effect=AssertionError("Growth cannot release backing")
-            ),
-            patch.object(directory_ops, "publish_admissible_slots", side_effect=lambda *args: events.append("admit")),
-            patch.object(native.wp, "get_stream", return_value=streams[0]),
-            patch.object(native.wp, "launch", side_effect=lambda *args, **kwargs: events.append("guard")),
-            patch.object(native.wp, "synchronize_stream", side_effect=lambda *args: events.append("publication_join")),
-        ):
-            mujoco_worlds_grow_backing(population, (2,), streams=streams)
-        self.assertEqual(
-            events,
-            [
-                "join",
-                "map",
-                "map",
-                "map",
-                "ready",
-                "ready",
-                "initialize",
-                "ready",
-                "admit",
-                "guard",
-                "publication_join",
-                "leave",
-            ],
-        )
-        self.assertEqual(native._world_ready_capacity(group), 2)
-        for targets in ((0,), (True,), (5,), (), (1, 1)):
-            with self.subTest(targets=targets), self.assertRaises(ValueError):
-                mujoco_worlds_grow_backing(population, targets, streams=streams)
-
-    def test_historical_growth_completion_failure_quarantines_retained_mappings(self):
-        """A failed completion fence cannot leave the populated graph replayable."""
-        population, _ = self._growth_fixture()
-        current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
-        with (
-            patch.object(field_ops, "can_map_backing_without_join", return_value=False),
-            patch.object(field_ops, "map_backing") as mapping,
-            patch.object(field_ops, "publish_ready"),
-            patch.object(field_ops, "zero"),
-            patch.object(field_ops, "fill"),
-            patch.object(backing_ops, "maintenance", return_value=nullcontext()),
-            patch.object(directory_ops, "publish_admissible_slots"),
-            patch.object(native.wp, "get_stream", return_value=current),
-            patch.object(native.wp, "launch"),
-            patch.object(native.wp, "synchronize_stream", side_effect=[RuntimeError("completion"), None]),
-            self.assertRaisesRegex(RuntimeError, "completion"),
-        ):
-            mujoco_worlds_grow_backing(population, (2,), streams=(current,))
-        self.assertEqual(mapping.call_count, 3)
-        self.assertTrue(population._service_failed)
-        population._healthy.fill_.assert_called_once_with(0)
-
     def test_growth_budget_rejection_keeps_every_readiness_prefix_unchanged(self):
         """Completed mappings survive budget rejection as headroom, never as premature readiness."""
-        population, group = self._growth_fixture()
+        population, group, tables = self._growth_fixture()
         current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         mapped = []
 
-        def mapping(owner, target):
+        def map_rows(owner, rows):
             if owner is group.contact_storage:
                 raise MemoryError("budget")
-            mapped.append((owner.name, target))
+            mapped.append((owner.name, rows))
 
+        tables.map.side_effect = map_rows
+        tables.publish.side_effect = AssertionError("Readiness changed on budget failure")
+        population._directory.publish_admissible_slots.side_effect = AssertionError("Admission changed")
         with (
-            patch.object(field_ops, "can_map_backing_without_join", return_value=True, create=True),
-            patch.object(field_ops, "map_backing", side_effect=mapping),
-            patch.object(field_ops, "publish_ready", side_effect=AssertionError("Readiness changed on budget failure")),
-            patch.object(directory_ops, "publish_admissible_slots", side_effect=AssertionError("Admission changed")),
             patch.object(native.wp, "get_stream", return_value=current),
             patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Clean failure joined readers")),
             self.assertRaisesRegex(MemoryError, "budget"),
@@ -1413,45 +1388,44 @@ assert 'worlds' not in newton.__all__
         population._healthy.fill_.assert_not_called()
 
     def test_growth_publication_and_mapping_errors_quarantine_existing_graphs(self):
-        """A failed ready write or incomplete driver rollback cannot leave retained replay healthy."""
-        for stage in ("preflight", "mapping", "ready", "initialization", "admission"):
+        """A failed dependency, ready write or driver mapping cannot leave retained replay healthy."""
+        for stage in ("dependency", "mapping", "ready", "initialization", "admission"):
             with self.subTest(stage=stage):
-                population, _ = self._growth_fixture()
+                population, _, tables = self._growth_fixture()
                 current = Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
+                reader = Mock(spec=wp.Stream, device="cpu", cuda_stream=12)
                 failure = MemoryError("failed service")
+                current.wait_stream.side_effect = failure if stage == "dependency" else None
 
-                def mapping(owner, target, stage=stage, failure=failure):
+                def map_rows(owner, rows, stage=stage, failure=failure):
                     if stage == "mapping":
-                        owner.service_failed = True
+                        owner.failed = True
                         raise failure
 
+                def publish(owner, rows, stage=stage, failure=failure):
+                    if stage == "ready":
+                        raise failure
+                    owner.ready_rows = rows
+
+                tables.map.side_effect = map_rows
+                tables.publish.side_effect = publish
+                tables.fill.side_effect = failure if stage == "initialization" else None
+                population._directory.publish_admissible_slots.side_effect = failure if stage == "admission" else None
                 with (
-                    patch.object(
-                        field_ops,
-                        "can_map_backing_without_join",
-                        return_value=True,
-                        side_effect=failure if stage == "preflight" else None,
-                    ),
-                    patch.object(field_ops, "map_backing", side_effect=mapping),
-                    patch.object(field_ops, "publish_ready", side_effect=failure if stage == "ready" else None),
-                    patch.object(field_ops, "fill", side_effect=failure if stage == "initialization" else None),
-                    patch.object(
-                        directory_ops, "publish_admissible_slots", side_effect=failure if stage == "admission" else None
-                    ),
                     patch.object(native.wp, "get_stream", return_value=current),
-                    patch.object(native.wp, "synchronize_stream", side_effect=AssertionError("Unchecked completion")),
-                    patch.object(backing_ops, "maintenance", return_value=nullcontext()) as maintenance,
+                    patch.object(native.wp, "launch"),
+                    patch.object(native.wp, "synchronize_stream") as synchronize,
                     self.assertRaises(MemoryError) as caught,
                 ):
-                    mujoco_worlds_grow_backing(population, (2,), streams=(current,))
+                    mujoco_worlds_grow_backing(population, (2,), streams=(current, reader))
                 self.assertIs(caught.exception, failure)
                 self.assertTrue(population._service_failed)
                 population._healthy.fill_.assert_called_once_with(0)
-                maintenance.assert_called_once_with(population._backing, streams=(current.cuda_stream,))
+                synchronize.assert_called_once_with(current)
 
     def test_bad_publication_receipt_latches_replay_health(self):
         """A later valid receipt cannot heal a population whose directory service failed."""
-        status = wp.full(1, int(InstanceStatus.PHASE_INVALID), dtype=int, device="cpu")
+        status = wp.full(1, int(WorldStatus.PHASE_INVALID), dtype=int, device="cpu")
         healthy = wp.ones(1, dtype=int, device="cpu")
         wp.launch(native._guard_backing_publication, 1, [status, healthy], device="cpu")
         np.testing.assert_array_equal(healthy.numpy(), [0])
@@ -1463,13 +1437,11 @@ assert 'worlds' not in newton.__all__
         """Return mapped but unpublished headroom before another group consumes the shared budget."""
         population = MuJoCoWorlds()
         population._closed = population._service_failed = False
-        population.device, population._backing = "cpu", object()
+        population.device, population._pages = "cpu", object()
         population._healthy = SimpleNamespace(fill_=lambda value: self.fail("healthy service quarantined"))
-        population._directory = SimpleNamespace(
-            data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.zeros(2)))
-        )
+        directory = population._directory = _service_directory(live_counts=(0, 0))
         population._populations = []
-        mapped = {}
+        tables = Mock()
         for prototype, initial in enumerate((0, 1)):
             group = _MuJoCoWorldPopulation(
                 None,
@@ -1480,20 +1452,7 @@ assert 'worlds' not in newton.__all__
                 count_parameters=tuple(wp.CountParameter(4) for _ in range(3)),
             )
             for name in ("world_storage", "contact_storage", "ccd_scratch"):
-                reservation = VirtualReservation(16 * (len(mapped) + 1), 2, 2)
-                mapped[reservation] = initial
-                owner = SimpleNamespace(
-                    prototype=prototype,
-                    name=name,
-                    capacity=2,
-                    ready_rows=0,
-                    row_stride_bytes=1,
-                    backing=population._backing,
-                    reservation=reservation,
-                    ready_count=object(),
-                    service_failed=False,
-                    arrays={"contact.efc_address": object()},
-                )
+                owner = _HostTable(tables, name, capacity=2, mapped_rows=initial, prototype=prototype)
                 if name == "ccd_scratch":
                     group.transient_storages = (None, None, owner)
                 else:
@@ -1501,51 +1460,39 @@ assert 'worlds' not in newton.__all__
             population._populations.append(group)
         retained, calls = [3], []
 
-        def resize(owner, target, *, protected_count_host):
-            retained[0] += target - mapped[owner.reservation]
-            self.assertLessEqual(retained[0], 3, "Growth ran before the donor's safe ranges were returned")
-            calls.append((owner.prototype, owner.name, target))
-            mapped[owner.reservation] = target
-            owner.ready_rows = target
+        def resize(owner, rows, *, protected_rows):
+            retained[0] += rows - owner.mapped_rows
+            self.assertLessEqual(retained[0], 3, "Growth ran before the donor's safe pages were returned")
+            calls.append((owner.prototype, owner.name, rows))
+            owner.ready_rows = owner.mapped_rows = rows
 
+        tables.resize.side_effect = resize
+        current, reader = SimpleNamespace(cuda_stream=11), Mock(spec=wp.Stream, device="cpu", cuda_stream=11)
         with (
-            patch.object(backing_ops, "maintenance", return_value=nullcontext()) as join,
-            patch.object(
-                backing_ops,
-                "mapped_ranges",
-                side_effect=lambda backing, reservation: ((0, mapped[reservation]),) if mapped[reservation] else (),
-            ),
-            patch.object(field_ops, "resize_backing", side_effect=resize),
-            patch.object(field_ops, "zero"),
-            patch.object(field_ops, "fill"),
-            patch.object(directory_ops, "withdraw_admissible_slots") as withdraw,
-            patch.object(directory_ops, "publish_admissible_slots") as publish,
-            patch.object(native.wp, "get_stream", return_value=SimpleNamespace(cuda_stream=11)),
-            patch.object(native.wp, "synchronize_stream"),
+            patch.object(native.wp, "get_stream", return_value=current),
+            patch.object(native.wp, "synchronize_stream") as synchronize,
         ):
-            mujoco_worlds_resize_backing(
-                population, (1, 0), streams=(Mock(spec=wp.Stream, device="cpu", cuda_stream=11),)
-            )
+            mujoco_worlds_resize_backing(population, (1, 0), streams=(reader,))
         self.assertEqual([entry[0] for entry in calls], [1, 1, 1, 0, 0, 0])
         self.assertEqual(retained, [3])
-        join.assert_called_once_with(population._backing, streams=(11,))
-        withdraw.assert_called_once_with(population._directory, (1, 0))
-        publish.assert_called_once_with(population._directory, (1, 0))
+        joined = [entry.args[0] for entry in synchronize.call_args_list]
+        self.assertEqual([id(stream) for stream in joined], [id(reader), id(current)], "One reader join per batch")
+        directory.withdraw_admissible_slots.assert_called_once_with((1, 0))
+        directory.publish_admissible_slots.assert_called_once_with((1, 0))
 
     def test_partial_batch_budget_failure_publishes_only_jointly_backed_prefixes(self):
         """Partial batch budget failure publishes only jointly backed prefixes."""
         population = MuJoCoWorlds()
         population._closed = population._service_failed = False
         population.device = "cpu"
-        population._backing = object()
-        population._directory = object()
+        population._pages = object()
         health, publications, withdrawals = [1], [], []
         population._healthy = SimpleNamespace(fill_=lambda value, health=health: health.__setitem__(0, value))
-        population._directory = SimpleNamespace(
-            data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.zeros(2, dtype=int))),
-        )
+        directory = population._directory = _service_directory(live_counts=(0, 0))
+        directory.withdraw_admissible_slots.side_effect = withdrawals.append
+        directory.publish_admissible_slots.side_effect = publications.append
         population._populations = []
-        mapped = {}
+        tables = Mock()
         for p in range(2):
             group = _MuJoCoWorldPopulation(
                 None,
@@ -1556,46 +1503,22 @@ assert 'worlds' not in newton.__all__
                 count_parameters=tuple(wp.CountParameter(4) for _ in range(3)),
             )
             for name in ("world_storage", "contact_storage", "ccd_scratch"):
-                reservation = VirtualReservation(16 * (len(mapped) + 1), 4, 4)
-                mapped[reservation] = ((0, 1),)
-                owner = SimpleNamespace(
-                    prototype=p,
-                    kind=name,
-                    ready_rows=1,
-                    capacity=4,
-                    service_failed=False,
-                    arrays={"contact.efc_address": object()},
-                    ready_count=object(),
-                    row_stride_bytes=1,
-                    backing=population._backing,
-                    reservation=reservation,
-                )
-
+                owner = _HostTable(tables, name, ready_rows=1, capacity=4, prototype=p)
                 if name == "ccd_scratch":
                     group.transient_storages = (None, None, owner)
                 else:
                     setattr(group, name, owner)
             population._populations.append(group)
 
-        def resize(owner, target, *, protected_count_host):
-            if owner.prototype == 1 and owner.kind == "contact_storage":
+        def resize(owner, rows, *, protected_rows):
+            if owner.prototype == 1 and owner.name == "contact_storage":
                 raise MemoryError("budget rejected before mutation")
-            owner.ready_rows = target
+            owner.ready_rows = owner.mapped_rows = rows
 
+        tables.resize.side_effect = resize
         with (
-            patch.object(backing_ops, "maintenance", return_value=nullcontext()),
-            patch.object(backing_ops, "mapped_ranges", side_effect=lambda backing, reservation: mapped[reservation]),
-            patch.object(field_ops, "resize_backing", side_effect=resize),
-            patch.object(field_ops, "zero"),
-            patch.object(field_ops, "fill"),
-            patch.object(
-                directory_ops, "withdraw_admissible_slots", side_effect=lambda owner, ends: withdrawals.append(ends)
-            ),
-            patch.object(
-                directory_ops, "publish_admissible_slots", side_effect=lambda owner, ends: publications.append(ends)
-            ),
-            patch("newton._src.solvers.mujoco.worlds.wp.get_stream", return_value=SimpleNamespace(cuda_stream=0)),
-            patch("newton._src.solvers.mujoco.worlds.wp.synchronize_stream"),
+            patch.object(native.wp, "get_stream", return_value=SimpleNamespace(cuda_stream=0)),
+            patch.object(native.wp, "synchronize_stream"),
         ):
             with self.assertRaisesRegex(MemoryError, "budget"):
                 mujoco_worlds_resize_backing(
@@ -1608,37 +1531,32 @@ assert 'worlds' not in newton.__all__
         self.assertEqual(health, [1])
 
     def test_optional_spare_trim_reuses_service_barrier_and_failure_quarantine(self):
-        """Trim runs after ready publication with no second successful-path join."""
+        """Trim runs after ready publication and its completion join, without a join of its own."""
         for spare, fail in ((None, False), (0, False), (123, False), (123, True)):
             with self.subTest(spare=spare, fail=fail):
                 population = MuJoCoWorlds()
                 population._closed = population._service_failed = False
                 population.device = "cpu"
-                events, health, active_scope = [], [1], [False]
+                events, health = [], [1]
+                current = SimpleNamespace(cuda_stream=11)
+                reader = Mock(spec=wp.Stream, device=population.device, cuda_stream=11)
 
-                @contextmanager
-                def maintenance(backing, *, streams, events=events, active_scope=active_scope):
-                    self.assertEqual(streams, (11,))
-                    self.assertFalse(active_scope[0], "Quarantine must leave the failed maintenance scope first")
-                    active_scope[0] = True
-                    events.append("join")
-                    try:
-                        yield
-                    finally:
-                        active_scope[0] = False
-                        events.append("leave")
-
-                def trim(backing, *, keep_bytes, spare=spare, fail=fail, events=events):
+                def trim(*, keep_bytes, spare=spare, fail=fail, events=events):
                     self.assertEqual(keep_bytes, spare)
                     events.append("trim")
                     if fail:
                         raise RuntimeError("release failed")
 
-                population._backing = object()
+                def join(stream, events=events, current=current):
+                    events.append("current_join" if stream is current else "reader_join")
+
+                population._pages = SimpleNamespace(trim=trim)
                 population._healthy = SimpleNamespace(fill_=lambda value, health=health: health.__setitem__(0, value))
-                population._directory = SimpleNamespace(
-                    data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.ones(1, dtype=int))),
-                )
+                directory = population._directory = _service_directory(live_counts=(1,))
+                directory.withdraw_admissible_slots.side_effect = lambda ends, events=events: events.append("withdraw")
+                directory.publish_admissible_slots.side_effect = lambda ends, events=events: events.append("publish")
+                tables = Mock()
+                tables.resize.side_effect = lambda *args, events=events, **kwargs: events.append("resize")
                 group = _MuJoCoWorldPopulation(
                     None,
                     contact_quota=1,
@@ -1647,80 +1565,34 @@ assert 'worlds' not in newton.__all__
                     ccd_count=Mock(),
                     count_parameters=tuple(wp.CountParameter(4) for _ in range(3)),
                 )
-                mapped = {}
                 for name in ("world_storage", "contact_storage", "ccd_scratch"):
-                    reservation = VirtualReservation(16 * (len(mapped) + 1), 4, 4)
-                    mapped[reservation] = ((0, 1),)
-                    owner = SimpleNamespace(
-                        ready_rows=1,
-                        capacity=4,
-                        service_failed=False,
-                        row_stride_bytes=1,
-                        backing=population._backing,
-                        reservation=reservation,
-                    )
-                    setattr(group, name, owner)
+                    setattr(group, name, _HostTable(tables, name, ready_rows=1, capacity=4))
                 population._populations = (group,)
                 with (
-                    patch.object(backing_ops, "maintenance", side_effect=maintenance),
-                    patch.object(
-                        backing_ops,
-                        "mapped_ranges",
-                        side_effect=lambda backing, reservation, mapped=mapped: mapped[reservation],
-                    ),
-                    patch.object(backing_ops, "trim", side_effect=trim),
-                    patch.object(
-                        field_ops,
-                        "resize_backing",
-                        side_effect=lambda *args, events=events, **kwargs: events.append("resize"),
-                    ),
-                    patch.object(
-                        directory_ops,
-                        "withdraw_admissible_slots",
-                        side_effect=lambda *args, events=events: events.append("withdraw"),
-                    ),
-                    patch.object(
-                        directory_ops,
-                        "publish_admissible_slots",
-                        side_effect=lambda *args, events=events: events.append("publish"),
-                    ),
-                    patch(
-                        "newton._src.solvers.mujoco.worlds.wp.get_stream", return_value=SimpleNamespace(cuda_stream=11)
-                    ),
-                    patch(
-                        "newton._src.solvers.mujoco.worlds.wp.synchronize_stream",
-                        side_effect=lambda stream, events=events: events.append("sync"),
-                    ),
+                    patch.object(native.wp, "get_stream", return_value=current),
+                    patch.object(native.wp, "synchronize_stream", side_effect=join),
                 ):
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, "release failed"):
-                            mujoco_worlds_resize_backing(
-                                population,
-                                (1,),
-                                streams=(Mock(spec=wp.Stream, device=population.device, cuda_stream=11),),
-                                spare_bytes=spare,
-                            )
+                            mujoco_worlds_resize_backing(population, (1,), streams=(reader,), spare_bytes=spare)
                     else:
-                        mujoco_worlds_resize_backing(
-                            population,
-                            (1,),
-                            streams=(Mock(spec=wp.Stream, device=population.device, cuda_stream=11),),
-                            spare_bytes=spare,
-                        )
-                self.assertEqual(events.count("join"), 2 if fail else 1)
-                self.assertEqual(events.count("sync"), 1)
+                        mujoco_worlds_resize_backing(population, (1,), streams=(reader,), spare_bytes=spare)
+                self.assertEqual(events.count("reader_join"), 1)
+                # Publication completes with one current-stream join; only quarantine adds another.
+                self.assertEqual(events.count("current_join"), 2 if fail else 1)
                 self.assertEqual(events.count("trim"), int(spare is not None))
                 if spare is not None:
-                    self.assertLess(events.index("publish"), events.index("trim"))
+                    self.assertLess(events.index("publish"), events.index("current_join"))
+                    self.assertLess(events.index("current_join"), events.index("trim"))
                 self.assertEqual(population._service_failed, fail)
                 self.assertEqual(health[0], int(not fail))
 
-    def test_invalid_spare_limit_is_rejected_before_maintenance(self):
+    def test_invalid_spare_limit_is_rejected_before_service(self):
         """Bad optional reserve arguments cannot withdraw ready populations."""
         population = MuJoCoWorlds()
         population._closed = population._service_failed = False
         population.device = "cpu"
-        population._backing = object()
+        population._pages = object()
         population._directory = object()
         for value in (-1, True, False, 1.0, "1"):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -1738,18 +1610,18 @@ assert 'worlds' not in newton.__all__
                 population = MuJoCoWorlds()
                 population._closed = population._service_failed = False
                 population.device = "cpu"
-                population._backing = object()
+                population._pages = object()
                 health, publications = [1], []
                 population._healthy = SimpleNamespace(fill_=lambda value, health=health: health.__setitem__(0, value))
 
-                def publish(directory, world_storage, publications=publications, failure=failure):
-                    publications.append(world_storage)
+                def publish(ends, publications=publications, failure=failure):
+                    publications.append(ends)
                     if failure == "directory_publication":
                         raise MemoryError("directory publication")
 
-                population._directory = SimpleNamespace(
-                    data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.zeros(1, dtype=int))),
-                )
+                population._directory = _service_directory(live_counts=(0,))
+                population._directory.publish_admissible_slots.side_effect = publish
+                tables = Mock()
                 group = _MuJoCoWorldPopulation(
                     None,
                     contact_quota=2,
@@ -1759,58 +1631,34 @@ assert 'worlds' not in newton.__all__
                     ccd_count=Mock(),
                     count_parameters=tuple(wp.CountParameter(n) for n in (4, 8, 4)),
                 )
-                mapped = {}
                 for name, ready, capacity in (
                     ("world_storage", 1, 4),
                     ("contact_storage", 2, 8),
                     ("ccd_scratch", 1, 4),
                 ):
-                    reservation = VirtualReservation(16 * (len(mapped) + 1), capacity, capacity)
-                    mapped[reservation] = ((0, ready),)
-                    owner = SimpleNamespace(
-                        kind=name,
-                        ready_rows=ready,
-                        capacity=capacity,
-                        service_failed=False,
-                        arrays={"contact.efc_address": object()},
-                        ready_count=object(),
-                        row_stride_bytes=1,
-                        backing=population._backing,
-                        reservation=reservation,
-                    )
-
+                    owner = _HostTable(tables, name, ready_rows=ready, capacity=capacity)
+                    owner.arrays = {"contact.efc_address": _HostColumn(owner)}
                     if name == "ccd_scratch":
                         group.transient_storages = (None, None, owner)
                     else:
                         setattr(group, name, owner)
                 population._populations = [group]
 
-                def resize(owner, target, *, protected_count_host, failure=failure):
-                    if owner.kind == "world_storage" and failure in ("budget", "storage_publication"):
-                        owner.service_failed = failure == "storage_publication"
+                def resize(owner, rows, *, protected_rows, failure=failure):
+                    if owner.name == "world_storage" and failure in ("budget", "storage_publication"):
+                        owner.failed = failure == "storage_publication"
                         raise MemoryError(failure)
-                    owner.ready_rows = target
+                    owner.ready_rows = owner.mapped_rows = rows
 
-                def fill(*args, failure=failure, **kwargs):
+                def fill(owner, value, failure=failure, **rows):
                     if failure == "scratch_fill":
                         raise MemoryError("scratch initialization")
 
+                tables.resize.side_effect = resize
+                tables.fill.side_effect = fill
                 with (
-                    patch.object(backing_ops, "maintenance", return_value=nullcontext()),
-                    patch.object(
-                        backing_ops,
-                        "mapped_ranges",
-                        side_effect=lambda backing, reservation, mapped=mapped: mapped[reservation],
-                    ),
-                    patch.object(field_ops, "resize_backing", side_effect=resize),
-                    patch.object(field_ops, "fill", side_effect=fill),
-                    patch.object(field_ops, "zero", side_effect=fill),
-                    patch.object(directory_ops, "withdraw_admissible_slots"),
-                    patch.object(directory_ops, "publish_admissible_slots", side_effect=publish),
-                    patch(
-                        "newton._src.solvers.mujoco.worlds.wp.get_stream", return_value=SimpleNamespace(cuda_stream=0)
-                    ),
-                    patch("newton._src.solvers.mujoco.worlds.wp.synchronize_stream"),
+                    patch.object(native.wp, "get_stream", return_value=SimpleNamespace(cuda_stream=0)),
+                    patch.object(native.wp, "synchronize_stream"),
                 ):
                     with self.assertRaises(MemoryError):
                         mujoco_worlds_resize_backing(
@@ -1831,26 +1679,22 @@ assert 'worlds' not in newton.__all__
                     population = MuJoCoWorlds()
                     population.device = wp.get_device("cpu")
                     population._closed = population._service_failed = False
-                    population._backing = object()
+                    population._pages = object()
                     original = RuntimeError("service failed") if stage == "service" else MemoryError("storage failed")
                     publication = RuntimeError("readiness publication failed")
                     interruption = KeyboardInterrupt("quarantine interrupted")
                     population._healthy = SimpleNamespace(
                         fill_=Mock(side_effect=interruption if interrupted == "fill" else None)
                     )
-                    population._directory = SimpleNamespace(
-                        data=SimpleNamespace(live_count=SimpleNamespace(numpy=lambda: np.zeros(1, dtype=int))),
-                        batch_result=object(),
-                    )
-                    population.directory = population._directory.data
-                    population.batch_result = population._directory.batch_result
-                    owner = SimpleNamespace(
-                        ready_rows=1,
-                        capacity=2,
-                        service_failed=stage == "storage_publication",
-                        row_stride_bytes=1,
-                        backing=population._backing,
-                        reservation=VirtualReservation(16, 2, 2),
+                    directory = population._directory = _service_directory(live_counts=(0,))
+                    directory.batch_result = object()
+                    directory.publish_admissible_slots.side_effect = publication
+                    population.directory = directory.data
+                    population.batch_result = directory.batch_result
+                    tables = Mock()
+                    tables.resize.side_effect = original
+                    owner = _HostTable(
+                        tables, "storage", ready_rows=1, capacity=2, failed=stage == "storage_publication"
                     )
                     population._populations = [
                         _MuJoCoWorldPopulation(
@@ -1865,24 +1709,11 @@ assert 'worlds' not in newton.__all__
                             ccd_quota=1,
                         )
                     ]
+                    # The first join admits service; the second is the quarantine's join of the current stream.
+                    joins = [None, interruption] if interrupted == "synchronize" else [None]
                     with (
-                        patch.object(
-                            backing_ops,
-                            "maintenance",
-                            side_effect=[nullcontext(), interruption]
-                            if interrupted == "synchronize"
-                            else [nullcontext()],
-                        ),
-                        patch.object(backing_ops, "mapped_ranges", return_value=((0, 1),)),
-                        patch.object(field_ops, "resize_backing", side_effect=original),
-                        patch.object(directory_ops, "withdraw_admissible_slots"),
-                        patch.object(directory_ops, "publish_admissible_slots", side_effect=publication),
                         patch.object(native.wp, "get_stream", return_value=SimpleNamespace(cuda_stream=0)),
-                        patch.object(
-                            native.wp,
-                            "synchronize_stream",
-                            side_effect=AssertionError("Unchecked completion"),
-                        ),
+                        patch.object(native.wp, "synchronize_stream", side_effect=joins),
                         self.assertRaises(BaseExceptionGroup) as raised,
                     ):
                         mujoco_worlds_resize_backing(
@@ -1906,12 +1737,15 @@ class PopulationRecorderTests(unittest.TestCase):
         self.memory_operations = []
 
         class Capture:
-            pass
+            def retain(self, *objects):
+                self.retained.extend(objects)
+                return self
 
         self.graph = Capture()
         self.graph.device = wp.get_device("cpu")
         self.graph.graph_exec = None
-        capture = patch.object(graph_ops, "current_capture", return_value=self.graph)
+        self.graph.retained = []
+        capture = patch.object(native.wp, "capture_get_graph", return_value=self.graph)
         capture.start()
         self.addCleanup(capture.stop)
 
@@ -1940,21 +1774,15 @@ class PopulationRecorderTests(unittest.TestCase):
         calls = []
 
         def owner(name):
-            return FieldStorage(
-                protected_count=wp.zeros(1, dtype=int, device="cpu"),
-                ready_count=wp.zeros(1, dtype=int, device="cpu"),
-                capacity=17,
+            return _HostTable(
+                Mock(),
+                name,
                 ready_rows=17,
+                capacity=17,
+                ready=wp.zeros(1, dtype=int, device="cpu"),
+                protected=wp.zeros(1, dtype=int, device="cpu"),
                 device=wp.get_device("cpu"),
-                backing=None,
-                row_stride_bytes=0,
-                specifications={},
-                arrays={},
-                fields={},
-                _by_array={},
-                _patterns={},
-                _graphs=weakref.WeakSet(),
-                _transfers=weakref.WeakSet(),
+                is_virtual=False,
             )
 
         group = _MuJoCoWorldPopulation(
@@ -1968,8 +1796,8 @@ class PopulationRecorderTests(unittest.TestCase):
             count_parameters=tuple(wp.CountParameter(17) for _ in range(3)),
             application_ranges=[],
         )
-        group.contact_count = group.contact_storage.protected_count
-        group.ccd_count = group.transient_storages[2].protected_count
+        group.contact_count = group.contact_storage.protected
+        group.ccd_count = group.transient_storages[2].protected
         group.execution_data = SimpleNamespace(qpos=group.data.qpos)
         group.view = _population_view(group, 3)
         kernel = SimpleNamespace(
@@ -1998,19 +1826,18 @@ class PopulationRecorderTests(unittest.TestCase):
         self.assertEqual(view.prototype_index, 3)
         self.assertIs(view.model, group.model)
         self.assertIs(view.data, group.data)
-        self.assertIs(view.world_live_count, group.world_storage.protected_count)
-        self.assertIs(view.world_storage_ready_count, group.world_storage.ready_count)
+        self.assertIs(view.world_live_count, group.world_storage.protected)
+        self.assertIs(view.world_storage_ready_count, group.world_storage.ready)
         self.assertIs(view.contact_storage_ready_count, group.contact_count)
         self.assertIs(view.ccd_storage_ready_count, group.ccd_count)
         self.assertEqual((view.world_capacity, view.contact_capacity, view.ccd_capacity), (17, 17, 17))
         self.assertEqual(mujoco_world_population_ready_capacity(view), 4)
         group.transient_storages[2].ready_rows = 8
         self.assertEqual(mujoco_world_population_ready_capacity(view), 2, "Readiness must come from its existing owner")
-        group.retirements = tuple(
-            SimpleNamespace(pending=domain == 2, requested_rows=4) for _, domain in native._storage_domains(group)
-        )
+        ccd = group.transient_storages[2]
+        ccd.latest_retirement = SimpleNamespace(pending=True, rows=4)
         self.assertEqual(mujoco_world_population_ready_capacity(view), 1, "Pending withdrawal limits host readiness")
-        group.retirements[-1].pending = False
+        ccd.latest_retirement.pending = False
         self.assertEqual(mujoco_world_population_ready_capacity(view), 2)
         with self.assertRaises(ValueError):
             mujoco_world_population_ready_capacity(replace(view))
@@ -2059,7 +1886,7 @@ class PopulationRecorderTests(unittest.TestCase):
         population = MuJoCoWorlds(
             device=wp.get_device("cpu"),
             _directory=object(),
-            _backing=object(),
+            _pages=object(),
             _populations=[group],
             populations=(group.view,),
         )
@@ -2117,9 +1944,9 @@ class PopulationRecorderTests(unittest.TestCase):
             ("contact_capacity", 18),
             ("ccd_capacity", 18),
             ("world_live_count", wp.zeros(1, dtype=int, device="cpu")),
-            ("world_storage_ready_count", group.world_storage.protected_count),
-            ("contact_storage_ready_count", group.world_storage.ready_count),
-            ("ccd_storage_ready_count", group.world_storage.ready_count),
+            ("world_storage_ready_count", group.world_storage.protected),
+            ("contact_storage_ready_count", group.world_storage.ready),
+            ("ccd_storage_ready_count", group.world_storage.ready),
         ):
             original = getattr(view, name)
             with self.subTest(field=name):
@@ -2153,16 +1980,14 @@ class PopulationRecorderTests(unittest.TestCase):
         population.device = wp.get_device("cpu")
         population._closed = population._service_failed = population._capture_attempted = False
         groups = [group, *extra_groups]
-        population._directory = directory_ops.allocate(
-            (17,) * len(groups), id_capacity=17, command_capacity=17, device="cpu"
-        )
+        population._directory = WorldDirectory((17,) * len(groups), id_capacity=17, command_capacity=17, device="cpu")
         population._healthy = population._always_permit = population._lifecycle_needed = wp.ones(
             1, dtype=int, device="cpu"
         )
         population._populations = groups
         self.population = population
-        commands = directory_ops.allocate_commands(17, device="cpu")
-        results = directory_ops.allocate_results(17, device="cpu")
+        commands = create_world_commands(17, device="cpu")
+        results = create_world_results(17, device="cpu")
         self.records.clear()
         self.native_kernel = object()
         self.native_records = []
@@ -2175,11 +2000,10 @@ class PopulationRecorderTests(unittest.TestCase):
             self.assertIn(owner, groups)
             self.native_records.extend(records)
 
-        def invalidate(graph):
+        def invalidate(graph, reason):
             if graph.graph_exec is not None:
                 raise RuntimeError("Cannot invalidate an instantiated graph")
-            self.invalidations.append(graph)
-            graph._preparation_failed = True
+            self.invalidations.append((graph, reason))
 
         def capture_if(condition, on_true):
             self.conditional_recordings.append(condition)
@@ -2219,10 +2043,10 @@ class PopulationRecorderTests(unittest.TestCase):
                     {"side_effect": lambda graph: tuple(self.memory_operations)},
                 ),
                 (native.wp, "capture_update_counts", {}),
-                (graph_ops, "capture_parallel", {"side_effect": lambda branches: [branch() for branch in branches]}),
-                (graph_ops, "invalidate", {"side_effect": invalidate}),
-                (directory_ops, "begin", {}),
-                (directory_ops, "publish_admissible_slots", {}),
+                (native.wp, "capture_parallel", {"side_effect": lambda branches: [branch() for branch in branches]}),
+                (native.wp, "capture_invalidate", {"side_effect": invalidate}),
+                (population._directory, "begin", {}),
+                (population._directory, "publish_admissible_slots", {}),
                 (mjw, "step", {"side_effect": lambda *args, **kwargs: wp.launch(self.native_kernel, 17)}),
                 (mjw, "kinematics", {}),
                 (native, "_validate_population", {"side_effect": validate_population}),
@@ -2433,13 +2257,16 @@ class PopulationRecorderTests(unittest.TestCase):
         self.assertIs(fields[1][1], second)
 
         scalar = wp.zeros(1, dtype=int, device="cpu")
-        storage = SimpleNamespace(protected_count=scalar, field_names=(), ready_rows=0, capacity=1)
+        # One record stands in for the directory, every table and both transfers; each reports nothing.
+        storage = SimpleNamespace(
+            protected=scalar, fields=(), ready_rows=0, capacity=1, retirement=None, memory_report=lambda: {}
+        )
+        storage.source = storage.destination = storage
         group = SimpleNamespace(
             model=model,
             world_storage=storage,
             transient_storages=(None, None, storage),
             transient_arrays=(),
-            retirements=(),
             contact_count=scalar,
             ccd_count=scalar,
             contact_storage=storage,
@@ -2466,14 +2293,9 @@ class PopulationRecorderTests(unittest.TestCase):
         )
         population = MuJoCoWorlds()
         population._populations = [group, group]
-        population._directory, population._backing = storage, None
+        population._directory, population._pages = storage, None
         population._healthy = population._always_permit = population._lifecycle_needed = scalar
-        with (
-            patch.object(directory_ops, "memory_report", return_value={}),
-            patch.object(field_ops, "memory_report", return_value={}),
-            patch.object(field_ops, "transfer_memory_report", return_value={}),
-        ):
-            report = mujoco_worlds_memory_report(population)
+        report = mujoco_worlds_memory_report(population)
         self.assertFalse({"groups", "health_metadata_bytes"} & report.keys())
         self.assertFalse(
             {"relocation", "relocated_fields", "absent_fields", "index_bytes", "globals", "global_bytes"}
@@ -2524,7 +2346,7 @@ def _inject_graph_update_error(errors: wp.array[int], enabled: wp.array[int]):
 
 @wp.kernel
 def _validate_payload(
-    commands: InstanceCommands, request_status: wp.array[int], consumed: wp.array[int], valid: wp.array[int]
+    commands: WorldCommands, request_status: wp.array[int], consumed: wp.array[int], valid: wp.array[int]
 ):
     if consumed[0] == 0:
         return
@@ -2628,9 +2450,10 @@ def _poison_transients(population):
 
     for group in population._populations:
         for storage in group.transient_storages:
-            if storage is not None:
+            if storage is not None and storage.ready_rows:
                 for array in storage.arrays.values():
-                    field_ops.fill(storage, array, value(array), count=storage.ready_count)
+                    if array.size:
+                        array[: storage.ready_rows].fill_(value(array))
         for array in group.transient_arrays:
             if array.size:
                 array.fill_(value(array))
@@ -2702,8 +2525,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 initial_world_ready_capacities=(64,),
             )
             stream, reader = wp.get_stream(device), wp.Stream(device)
-            commands = directory_ops.allocate_commands(4, device=device)
-            results = directory_ops.allocate_results(4, device=device)
+            commands = create_world_commands(4, device=device)
+            results = create_world_results(4, device=device)
             permit = wp.zeros(1, dtype=int, device=device)
             try:
                 graph = mujoco_worlds_capture(population, commands, results, permit=permit, substeps=2)
@@ -2719,17 +2542,20 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 commands.sequence.fill_(2)
                 commands.count.fill_(3)
                 commands.operation.fill_(_DESTROY)
-                commands.instance_id.assign(np.array([*identities[1:], 0], dtype=np.int32))
+                commands.world_id.assign(np.array([*identities[1:], 0], dtype=np.int32))
                 commands.generation.assign(np.array([*generations[identities[1:]], 0], dtype=np.uint64))
                 wp.capture_launch(graph)
                 self.assertFalse(np.any(results.status.numpy()[:3]))
                 view = population.populations[0]
                 before = view.data.qpos[:1].numpy().copy()
                 group = population._populations[0]
-                self.assertEqual(len(group.retirements), len(native._storage_domains(group)))
                 self.assertTrue(any(owner is not None for owner in group.transient_storages))
-                full = backing_ops.memory_report(population._backing)
+                full = native._page_report(population._pages)
                 mujoco_worlds_withdraw_backing(population, (1,), streams=(stream, reader))
+                self.assertTrue(
+                    all(owner.retirement is not None for owner, _ in native._storage_domains(group)),
+                    "Every W/C/D table withdraws its tail in the same retirement batch",
+                )
                 self.assertEqual(mujoco_world_population_ready_capacity(view), 1)
                 with self.assertRaisesRegex(RuntimeError, "pending backing retirement"):
                     mujoco_worlds_grow_backing(population, (2,), streams=(stream,))
@@ -2739,7 +2565,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 wp.synchronize_stream(reader)
                 self.assertTrue(mujoco_worlds_reclaim_backing(population))
                 np.testing.assert_array_equal(view.data.qpos[:1].numpy(), before)
-                shrunk = backing_ops.memory_report(population._backing)
+                shrunk = native._page_report(population._pages)
                 self.assertEqual(shrunk["physical_retained_bytes"], full["physical_retained_bytes"])
                 self.assertLess(shrunk["mapped_bytes"], full["mapped_bytes"])
                 self.assertEqual(int(graph.graph.value), graph_id)
@@ -2760,16 +2586,14 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 permit.zero_()
                 before = view.data.qpos[:1].numpy().copy()
                 mujoco_worlds_grow_backing(population, (64,), streams=(stream, reader))
-                restored = backing_ops.memory_report(population._backing)
+                restored = native._page_report(population._pages)
                 mujoco_worlds_withdraw_backing(population, (1,), streams=(stream, reader))
                 wp.synchronize_stream(stream)
                 self.assertTrue(mujoco_worlds_cancel_backing_retirement(population))
                 self.assertEqual(mujoco_world_population_ready_capacity(view), 1)
-                self.assertEqual(
-                    backing_ops.memory_report(population._backing)["mapped_bytes"], restored["mapped_bytes"]
-                )
+                self.assertEqual(population._pages.mapped_bytes, restored["mapped_bytes"])
                 # A live row makes the complete directory withdrawal fail, so no
-                # field readiness changes and later captured physics is denied.
+                # table readiness changes and later captured physics is denied.
                 readiness = (
                     view.world_storage_ready_count,
                     view.contact_storage_ready_count,
@@ -2790,7 +2614,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 graph = None
                 gc.collect()
                 mujoco_worlds_close(population, streams=(stream, reader))
-            self.assertEqual(backing_ops.memory_report(population._backing)["physical_retained_bytes"], 0)
+            self.assertEqual(population._pages.retained_bytes, 0)
 
     @unittest.skipUnless(
         os.environ.get("NEWTON_TEST_CUDA_UUID"), "Set an explicit CUDA UUID for native population tests"
@@ -2817,8 +2641,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         initial_world_ready_capacities=(1,),
                     )
                     external = population.populations[0].data.qpos if retain_external else None
-                    commands = directory_ops.allocate_commands(1, device=device)
-                    results = directory_ops.allocate_results(1, device=device)
+                    commands = create_world_commands(1, device=device)
+                    results = create_world_results(1, device=device)
                     allocations, graph_reference = 0, None
 
                     def fail(graph, *args, **kwargs):
@@ -2839,12 +2663,11 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         self.assertFalse(device.is_capturing)
                         self.assertIsNone(graph_reference())
                         if external is not None:
-                            with self.assertRaisesRegex(RuntimeError, "retained by external views"):
+                            with self.assertRaisesRegex(RuntimeError, "still alive"):
                                 mujoco_worlds_close(population, streams=(wp.get_stream(device),))
                             external = None
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
-                        report = backing_ops.memory_report(population._backing)
-                        self.assertEqual(report["references"], 0)
+                        report = native._page_report(population._pages)
                         self.assertEqual(report["physical_retained_bytes"], 0)
                         self.assertEqual(report["virtual_reserved_bytes"], 0)
                     else:
@@ -2892,8 +2715,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 self.assertEqual(mujoco_world_population_ready_capacity(population.populations[0]), 0)
                 mujoco_worlds_grow_backing(population, (1,), streams=(wp.get_stream(device),))
                 self.assertEqual(mujoco_world_population_ready_capacity(population.populations[0]), 0)
-                commands = directory_ops.allocate_commands(1, device=device)
-                results = directory_ops.allocate_results(1, device=device)
+                commands = create_world_commands(1, device=device)
+                results = create_world_results(1, device=device)
                 graph = mujoco_worlds_capture(population, commands, results)
                 self.assertGreaterEqual(mujoco_world_population_ready_capacity(population.populations[0]), 1)
                 del graph
@@ -2931,8 +2754,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                             memory_budget_bytes=128 * 1024**2 if storage == "vmm" else None,
                             initial_world_ready_capacities=(0,) if storage == "vmm" else None,
                         )
-                    commands = directory_ops.allocate_commands(2, device=device)
-                    results = directory_ops.allocate_results(2, device=device)
+                    commands = create_world_commands(2, device=device)
+                    results = create_world_results(2, device=device)
                     group = population._populations[0]
                     graph = original = owner = None
                     try:
@@ -2945,11 +2768,11 @@ class TestMuJoCoWorlds(unittest.TestCase):
                             if owner is not None:
                                 self.assertEqual(owner.capacity, wp.upper_bound(group.count_parameters[domain]))
                                 self.assertIs(
-                                    owner.protected_count,
-                                    (group.world_storage.protected_count, group.contact_count, group.ccd_count)[domain],
+                                    owner.protected,
+                                    (group.world_storage.protected, group.contact_count, group.ccd_count)[domain],
                                 )
                         for transfer in (group.initialization_transfer, group.compaction_transfer):
-                            self.assertFalse(any(name.startswith("work.") for name in transfer.field_names))
+                            self.assertFalse(any(name.startswith("work.") for name in transfer.fields))
                         owner = next(owner for owner in group.transient_storages if owner is not None and owner.arrays)
                         name = next(iter(owner.arrays))
                         original = owner.arrays[name]
@@ -2998,8 +2821,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 "initial_world_ready_capacities": (0,),
             }
             probe = mujoco_worlds_prepare(prepared, memory_budget_bytes=64 * 1024**2, **settings)
-            probe_commands = directory_ops.allocate_commands(1, device=device)
-            probe_results = directory_ops.allocate_results(1, device=device)
+            probe_commands = create_world_commands(1, device=device)
+            probe_results = create_world_results(1, device=device)
             probe_graph = mujoco_worlds_capture(probe, probe_commands, probe_results, substeps=8)
             group = probe._populations[0]
             requests = tuple(
@@ -3013,20 +2836,13 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 len(requests),
                 "Repeated native substeps must reuse discovered scratch",
             )
-            backed = [owner for owner, _ in native._storage_domains(group) if owner.backing is not None]
+            backed = [owner for owner, _ in native._storage_domains(group) if owner.is_virtual]
             self.assertIn(backed[-1], group.transient_storages)
-            granule = probe._backing.granularity_bytes
+            granule = probe._pages.page_bytes
             widths = tuple(
-                tuple(
-                    width * (1, group.contact_quota, group.ccd_quota)[domain]
-                    for width in (
-                        owner.row_stride_bytes,
-                        *(owner.fields[name].row_payload_bytes for name in owner.dense_reservations),
-                    )
-                    if width
-                )
+                tuple(width * (1, group.contact_quota, group.ccd_quota)[domain] for width in _table_row_widths(owner))
                 for owner, domain in native._storage_domains(group)
-                if owner.backing is not None
+                if owner.is_virtual
             )
 
             def required(rows, widths=widths):
@@ -3040,17 +2856,24 @@ class TestMuJoCoWorlds(unittest.TestCase):
             population = mujoco_worlds_prepare(prepared, memory_budget_bytes=budget, **settings)
             graph = None
             try:
-                commands = directory_ops.allocate_commands(1, device=device)
-                results = directory_ops.allocate_results(1, device=device)
+                commands = create_world_commands(1, device=device)
+                results = create_world_results(1, device=device)
                 graph = mujoco_worlds_capture(population, commands, results, substeps=8)
                 group = population._populations[0]
-                original_map = field_ops.map_backing
-                with patch.object(field_ops, "map_backing", wraps=original_map) as mapping:
+                backed = [owner for owner, _ in native._storage_domains(group) if owner.is_virtual]
+                mapped = []
+                with ExitStack() as stack:
+                    for owner in backed:
+
+                        def map_rows(rows, owner=owner, original=owner.map):
+                            mapped.append(owner)
+                            return original(rows)
+
+                        stack.enter_context(patch.object(owner, "map", side_effect=map_rows))
                     with self.assertRaises(MemoryError):
                         mujoco_worlds_grow_backing(population, (target,), streams=(wp.get_stream(device),))
-                backed = [owner for owner, _ in native._storage_domains(group) if owner.backing is not None]
-                self.assertIs(mapping.call_args.args[0], backed[-1])
-                self.assertEqual(backing_ops.memory_report(population._backing)["mapped_bytes"], budget)
+                self.assertIs(mapped[-1], backed[-1])
+                self.assertEqual(population._pages.mapped_bytes, budget)
                 self.assertEqual(mujoco_world_population_ready_capacity(group.view), 0)
                 np.testing.assert_array_equal(population.directory.free_slot_count.numpy(), [0])
                 self.assertFalse(population._service_failed)
@@ -3107,34 +2930,29 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 group = population._populations[0]
                 # Contact columns follow candidate readiness even for scalar/vector elements;
                 # scalar world counters deliberately retain their separate dense layout.
-                contact = field_ops.memory_report(group.contact_storage)
+                contact = group.contact_storage.memory_report()
                 self.assertGreater(contact["capacity"], contact["ready_rows"])
-                self.assertEqual(contact["dense_field_bytes"], 0)
-                self.assertLess(contact["mapped_packed_bytes"], contact["virtual_packed_bytes"])
+                self.assertEqual(contact["dense_fields"], 0)
+                self.assertLess(contact["mapped_bytes"], contact["reserved_bytes"])
                 for name, dtype in (("contact.dist", wp.float32), ("contact.pos", wp.vec3)):
-                    field = group.contact_storage.fields[name]
-                    self.assertEqual(field.array.ndim, 1)
-                    self.assertEqual(field.array.dtype, dtype)
-                    self.assertIsNotNone(field.packed_offset_bytes)
-                self.assertIsNone(group.world_storage.fields["time"].packed_offset_bytes)
-                del field
-                commands = directory_ops.allocate_commands(2, device=device)
-                results = directory_ops.allocate_results(2, device=device)
+                    array = group.contact_storage.arrays[name]
+                    self.assertEqual(array.ndim, 1)
+                    self.assertEqual(array.dtype, dtype)
+                    self.assertTrue(group.contact_storage.fields[name].packed)
+                self.assertFalse(group.world_storage.fields["time"].packed)
+                del array
+                commands = create_world_commands(2, device=device)
+                results = create_world_results(2, device=device)
                 graph = mujoco_worlds_capture(population, commands, results)
                 domains = native._storage_domains(group)
                 owners = tuple(owner for owner, _ in domains)
                 quotas = tuple((1, group.contact_quota, group.ccd_quota)[domain] for _, domain in domains)
-                granule = population._backing.granularity_bytes
+                granule = population._pages.page_bytes
 
                 def mapped_bytes(n):
                     return tuple(
                         sum(
-                            (n * quota * width + granule - 1) // granule * granule
-                            for width in (
-                                owner.row_stride_bytes,
-                                *(owner.fields[name].row_payload_bytes for name in owner.dense_reservations),
-                            )
-                            if width
+                            (n * quota * width + granule - 1) // granule * granule for width in _table_row_widths(owner)
                         )
                         for owner, quota in zip(owners, quotas, strict=True)
                     )
@@ -3172,16 +2990,16 @@ class TestMuJoCoWorlds(unittest.TestCase):
                     np.testing.assert_array_equal(population._healthy.numpy(), [1])
 
                 replay(1, create=True)
-                ready_before = tuple(int(owner.ready_count.numpy()[0]) for owner in owners)
+                ready_before = tuple(int(owner.ready.numpy()[0]) for owner in owners)
                 free_before = population.directory.free_slot_count.numpy().copy()
-                bytes_before = backing_ops.memory_report(population._backing)["mapped_bytes"]
+                bytes_before = population._pages.mapped_bytes
                 with self.assertRaises(MemoryError):
                     mujoco_worlds_grow_backing(population, (target,), streams=(wp.get_stream(device),))
-                self.assertGreater(backing_ops.memory_report(population._backing)["mapped_bytes"], bytes_before)
-                self.assertEqual(tuple(int(owner.ready_count.numpy()[0]) for owner in owners), ready_before)
+                self.assertGreater(population._pages.mapped_bytes, bytes_before)
+                self.assertEqual(tuple(int(owner.ready.numpy()[0]) for owner in owners), ready_before)
                 np.testing.assert_array_equal(population.directory.free_slot_count.numpy(), free_before)
                 self.assertFalse(population._service_failed)
-                self.assertFalse(any(owner.service_failed for owner in owners))
+                self.assertFalse(any(owner.failed for owner in owners))
                 replay(2)
 
                 # Return unpublished headroom to the same pool, then admit a feasible retry.
@@ -3240,8 +3058,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         graph = None  # noqa: F841 - Drop executable ownership before explicit storage close.
                         gc.collect()
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
-                    if population._backing is not None:
-                        ledger = backing_ops.memory_report(population._backing)
+                    if population._pages is not None:
+                        ledger = native._page_report(population._pages)
                         self.assertEqual(ledger["mapped_bytes"], 0)
                         self.assertEqual(ledger["physical_retained_bytes"], 0)
                         self.assertEqual(ledger["virtual_reserved_bytes"], 0)
@@ -3295,8 +3113,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         graph = None  # noqa: F841 - Drop executable ownership before explicit storage close.
                         gc.collect()
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
-                    if population._backing is not None:
-                        ledger = backing_ops.memory_report(population._backing)
+                    if population._pages is not None:
+                        ledger = native._page_report(population._pages)
                         self.assertEqual((ledger["mapped_bytes"], ledger["physical_retained_bytes"]), (0, 0))
 
     @unittest.skipUnless(
@@ -3316,8 +3134,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
             prepared = [_prototype(keys, mujoco, mjw) for keys in (6, 108)]
             population = mujoco_worlds_prepare(prepared, world_capacities=(4, 4), id_capacity=4, command_capacity=4)
             commands, results = (
-                directory_ops.allocate_commands(4, device=device),
-                directory_ops.allocate_results(4, device=device),
+                create_world_commands(4, device=device),
+                create_world_results(4, device=device),
             )
             permit, injected = wp.zeros(1, dtype=int, device=device), wp.zeros(1, dtype=int, device=device)
             calls = [wp.zeros(2, dtype=int, device=device) for _ in prepared]
@@ -3355,7 +3173,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 calls = [reference() for reference in array_references]
                 for array in calls:
                     self.assertIsNotNone(array)
-                    self.assertTrue(any(owner is array for owner in graph._resource_owners))
+                    self.assertTrue(any(owner is array for owner in graph._retained))
                 for group in population._populations:
                     self.assertIsNone(group.before_step)
                     self.assertIsNone(group.after_substep)
@@ -3379,7 +3197,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                     wp.capture_launch(graph)
                     wp.synchronize_stream(wp.get_stream(device))
                     self.assertEqual(population._healthy.numpy()[0], 0)
-                    self.assertEqual(population.batch_result.status.numpy()[0], int(InstanceStatus.PHASE_INVALID))
+                    self.assertEqual(population.batch_result.status.numpy()[0], int(WorldStatus.PHASE_INVALID))
                     self.assertEqual(int(graph.graph.value), graph_id)
                     for p, group in enumerate(population._populations):
                         np.testing.assert_array_equal(calls[p].numpy(), [0, 0])
@@ -3415,8 +3233,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
             prepared = [_prototype(keys, mujoco, mjw) for keys in (6, 108)]
             population = mujoco_worlds_prepare(prepared, world_capacities=(8, 8), id_capacity=6, command_capacity=6)
             commands, results = (
-                directory_ops.allocate_commands(6, device=device),
-                directory_ops.allocate_results(6, device=device),
+                create_world_commands(6, device=device),
+                create_world_results(6, device=device),
             )
             permit, calls = wp.zeros(1, dtype=int, device=device), wp.zeros(2, dtype=int, device=device)
             initialized_calls = calls[1:]
@@ -3462,7 +3280,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 self.assertIsNone(graph.graph_exec)
                 commands.sequence.fill_(1)
                 commands.count.fill_(6)
-                commands.operation.fill_(int(InstanceOperation.CREATE))
+                commands.operation.fill_(int(WorldOperation.CREATE))
                 commands.prototype.assign(np.array([0, 0, 0, 1, 1, 1], dtype=np.int32))
                 replay()
                 executable = int(graph.graph_exec.value)
@@ -3472,13 +3290,13 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 victim = min(np.flatnonzero(populations == 0), key=lambda identity: slots[identity])
                 commands.sequence.fill_(2)
                 commands.count.fill_(1)
-                commands.operation.fill_(int(InstanceOperation.DESTROY))
-                commands.instance_id.fill_(int(victim))
+                commands.operation.fill_(int(WorldOperation.DESTROY))
+                commands.world_id.fill_(int(victim))
                 commands.generation.fill_(int(generations[victim]))
                 replay()
                 assert results.status.numpy()[0] == 0
                 assert population._populations[0].move_count.numpy()[0] > 0
-                assert population._directory.transaction.phase.numpy()[0] == int(InstancePhase.IDLE)
+                assert population._directory.transaction.phase.numpy()[0] == int(WorldPhase.IDLE)
                 np.testing.assert_array_equal(calls.numpy(), [2, 4])
                 counts = d.live_count.numpy()
                 saved = [
@@ -3494,8 +3312,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                     group.destination_rows.fill_(-1)
                     group.move_source_rows.fill_(-1)
                     group.move_destination_rows.fill_(-1)
-                commands.operation.fill_(int(InstanceOperation.REPLACE))
-                commands.instance_id.fill_(-1)
+                commands.operation.fill_(int(WorldOperation.REPLACE))
+                commands.world_id.fill_(-1)
                 for _ in range(3):
                     replay()
                     np.testing.assert_array_equal(calls.numpy(), [2, 4])
@@ -3523,8 +3341,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 survivor = int(np.flatnonzero(current_prototypes == 0)[0])
                 commands.sequence.fill_(4)
                 commands.count.fill_(1)
-                commands.operation.fill_(int(InstanceOperation.REPLACE))
-                commands.instance_id.fill_(survivor)
+                commands.operation.fill_(int(WorldOperation.REPLACE))
+                commands.world_id.fill_(survivor)
                 commands.generation.fill_(int(current_generations[survivor]))
                 commands.prototype.fill_(1)
                 replay()
@@ -3587,8 +3405,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
             prepared = [_prototype(keys, mujoco, mjw) for keys in (6, 108)]
             population = mujoco_worlds_prepare(prepared, world_capacities=(4, 4), id_capacity=2, command_capacity=2)
             commands, results = (
-                directory_ops.allocate_commands(2, device=device),
-                directory_ops.allocate_results(2, device=device),
+                create_world_commands(2, device=device),
+                create_world_results(2, device=device),
             )
             permit = wp.ones(1, dtype=int, device=device)
             try:
@@ -3626,7 +3444,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 commands.sequence.fill_(2)
                 commands.count.fill_(1)
                 commands.operation.fill_(_REPLACE)
-                commands.instance_id.fill_(victim)
+                commands.world_id.fill_(victim)
                 commands.generation.fill_(int(d.generation.numpy()[victim]))
                 commands.prototype.fill_(1)
                 wp.capture_launch(graph)
@@ -3696,8 +3514,8 @@ class TestMuJoCoWorlds(unittest.TestCase):
     def _trace(self, population, prepared, default_storage, mjw, *, require_convex=False):
         """Run independent lifetime-aware oracle rows and compare physical/derived fields."""
         device = population.device
-        commands = directory_ops.allocate_commands(4, device=device)
-        results = directory_ops.allocate_results(4, device=device)
+        commands = create_world_commands(4, device=device)
+        results = create_world_results(4, device=device)
         valid, offset = wp.ones(4, dtype=int, device=device), wp.zeros(4, dtype=float, device=device)
         permit = wp.zeros(1, dtype=int, device=device)
         counters = [(wp.zeros(2, dtype=int, device=device), wp.zeros(1, dtype=int, device=device)) for _ in range(2)]
@@ -3810,7 +3628,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
         maximum = 0.0
         for sequence, case in enumerate(cases, start=1):
             if os.environ.get("NEWTON_TEST_VERBOSE"):
-                print(f"native frame {sequence}: {case}, VMM={population._backing is not None}", flush=True)
+                print(f"native frame {sequence}: {case}, VMM={population._pages is not None}", flush=True)
             requests = []
             if case == "create":
                 requests = [(i, _CREATE, -1, 0, i % 2) for i in range(4)]
@@ -3823,7 +3641,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 requests = [(2, _CREATE, -1, 0, 0)]
             elif case == "invalid":
                 requests = [(0, _REPLACE, *labels[0], 0)]
-            if population._backing is not None:
+            if population._pages is not None:
                 targets = tuple(
                     int(count) + sum(op in (_CREATE, _REPLACE) and target == p for _, op, _, _, target in requests)
                     for p, count in enumerate(population.directory.live_count.numpy())
@@ -3849,7 +3667,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
             offset.assign(deltas)
             for name, column, dtype in (
                 ("operation", 1, np.int32),
-                ("instance_id", 2, np.int32),
+                ("world_id", 2, np.int32),
                 ("generation", 3, np.uint64),
                 ("prototype", 4, np.int32),
             ):
@@ -3859,7 +3677,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
             wp.capture_launch(graph)
             status, assigned, generations = (
                 results.status.numpy(),
-                results.instance_id.numpy(),
+                results.world_id.numpy(),
                 results.generation.numpy(),
             )
             wanted_status = [_INVALID] if case == "invalid" else [_OK] * len(requests)
@@ -3934,7 +3752,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                     }
                 np.testing.assert_array_equal(counters[p][0].numpy(), expected_calls[p])
                 self.assertEqual(counters[p][1].numpy()[0], 0)
-            self.assertEqual(population.batch_result.status.numpy()[0], int(InstanceStatus.OK))
+            self.assertEqual(population.batch_result.status.numpy()[0], int(WorldStatus.OK))
             previous = after
             if executable is None:
                 executable = int(graph.graph_exec.value)
@@ -3957,7 +3775,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
             commands.sequence.fill_(sequence)
             commands.count.fill_(invalid_count)
             wp.capture_launch(graph)
-            self.assertEqual(int(population.batch_result.status.numpy()[0]), int(InstanceStatus.BAD_COUNT))
+            self.assertEqual(int(population.batch_result.status.numpy()[0]), int(WorldStatus.BAD_COUNT))
             self.assertEqual(int(population.batch_result.consumed.numpy()[0]), 0)
             np.testing.assert_array_equal(results.status.numpy(), before_results)
             for name, expected in before_directory.items():

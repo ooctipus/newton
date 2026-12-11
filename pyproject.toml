@@ -39,7 +39,6 @@ optix = [
 
 # Core simulation dependencies
 sim = [
-    "gpu-components>=0.1.0",
     # MuJoCo simulation
     "mujoco-warp~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo, warp-accelerated
     "mujoco-core~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
@@ -176,7 +175,6 @@ conflicts = [
 
 [tool.uv.sources]
 # The application selects the custom Warp build for prepared execution.
-gpu-components = { git = "https://github.com/ooctipus/gpu-components.git", rev = "91788bf0c26c57b18bcef725596a8280089b82b1" }
 mujoco-warp = { git = "https://github.com/ooctipus/mujoco_warp.git", rev = "d7ec71222d6a31d4b6ffd9ce0adc9c6329a5bd87" }
 torch = [
     { index = "pytorch-cu128", extra = "torch-cu12" },

@@ -2,18 +2,18 @@
 
 `newton.solvers.mujoco_worlds_prepare` composes homogeneous MJWarp prototypes into a changing set of world instances. Its result is a passive `MuJoCoWorlds` record. Each prototype keeps its topology, geometry, inertia and solver constants. A replacement initializes another prototype's instance and publishes a new lifetime; it does not rewrite an articulation's topology in place.
 
-This API is experimental. It requires CUDA and Python 3.11 or newer. Install Newton's optional `sim` dependencies, including the Apache-2.0 `gpu-components` package. Importing base Newton does not load this optional composition.
+This API is experimental. It requires CUDA and Python 3.11 or newer, and Newton's optional `sim` dependencies. Importing base Newton does not load this optional composition.
 
-The current integration build uses MuJoCo `3.17.1.dev1007121963` from `https://py.mujoco.org/`, selected by the repository's uv source and override. The application must also select the qualified custom Warp build for recorded counts and allocations: [Warp PR #1](https://github.com/ooctipus/warp/pull/1) is merged into `ooctipus/warp:mem_fragmentation` at `3806983b31eff7bc3ec677ee324bc4179c086c33`. Released Warp does not provide the required count-update API. Newton's optional dependency pins select the matching GPU Components and MJWarp revisions; Warp installation remains application-owned.
+The current integration build uses MuJoCo `3.17.1.dev1007121963` from `https://py.mujoco.org/`, selected by the repository's uv source and override. The application must also select the qualified custom Warp build for recorded counts and allocations: [Warp PR #1](https://github.com/ooctipus/warp/pull/1) is merged into `ooctipus/warp:mem_fragmentation` at `3806983b31eff7bc3ec677ee324bc4179c086c33`. Released Warp does not provide the required count-update API or `warp.experimental.virtual_memory`. Newton's optional dependency pins select the matching MJWarp revision; Warp installation remains application-owned.
 
 ## Ownership
 
 The consuming application owns prototype preparation, controls, initialization payloads, observations, reset policy, graph submission and maintenance scheduling. Newton's MuJoCo world operations own the native population composition:
 
-- The standalone `gpu_components.directory` operations own numeric identities, generations, placement and admission. Their records live in `gpu_components.directory_data`.
-- `gpu_components.fields` owns typed allocations and transfer operations. `gpu_components.backing` owns virtual reservations and physical byte mappings. These components have no simulation knowledge.
-- `gpu_components.graph` retains managed resources and composes parallel capture branches. Warp binds declared counts to captured CUDA kernel nodes; neither layer chooses physics stages.
-- MJWarp owns numerical Data, defaults, alignment requirements and ordinary local scratch allocations. Algorithm-local records such as `SolverContext` remain inside their numerical stages. MJWarp has no GPU Components dependency or storage, readiness, graph-binding or publication manager.
+- `newton.worlds.WorldDirectory` owns world identities, generations, placement and admission: the world lifecycle. Its records (`WorldCommands`, `WorldResults`, `WorldDirectoryData`, ...) are Warp structs that task kernels read directly.
+- `warp.experimental.virtual_memory` owns mechanisms without simulation knowledge: `PagePool` (budgeted physical pages shared by every population), `Reservation` (stable virtual addresses), `Table` (typed W/C/D rows with published readiness, stream-ordered withdrawal and reclamation) and `TableTransfer` (validated row copies for initialization and compaction).
+- Warp's capture core retains resources (`Graph.retain`), composes parallel branches (`wp.capture_parallel`) and binds declared counts to captured CUDA kernel nodes; it chooses no physics stages.
+- MJWarp owns numerical Data, defaults, alignment requirements and ordinary local scratch allocations. Algorithm-local records such as `SolverContext` remain inside their numerical stages. MJWarp imports neither Newton nor Warp's virtual memory module and has no storage, readiness, graph-binding or publication manager.
 - Newton owns the admitted feature subset, lifecycle ordering and storage admission. Native work and callbacks declare symbolic count operands directly; one Warp update point receives the exact W/C/D sources. Warp owns binding and replay resources.
 - Native MJWarp `Data` is the authoritative physical state. There is no dense Newton `State` mirror.
 
@@ -28,8 +28,8 @@ All numerical stages allocate their own temporary arrays at their point of use.
 There is no `StepWork`, external numerical-context injection, or parallel scratch
 layout catalog. Warp records ordinary allocations with their exact symbolic
 operands. Newton owns no second native shape or field catalog. Numerical alignment
-checks remain with MJWarp; typed packing and accessible-range checks belong to GPU
-Components.
+checks remain with MJWarp; typed packing and accessible-range checks belong to Warp's
+`virtual_memory.Table`.
 
 Capture performs two startup recordings. The first is non-executable discovery:
 Warp supplies distinct, unmapped CUDA virtual addresses without committing maximum
@@ -89,19 +89,17 @@ The former `newton.worlds` namespace and Newton's generic allocator, directory a
 
 `mujoco_worlds_prepare` constructs the concrete physics composition from immutable one-world Model/Data pairs. `mujoco_worlds_capture` prepares its single executable, `mujoco_worlds_grow_backing` admits more physical capacity, `mujoco_worlds_resize_backing` performs joined memory maintenance including shrinkage, `mujoco_worlds_memory_report` reports each owner's retained bytes, and `mujoco_worlds_close` retires resources after graph borrowers are gone. Every operation takes the passive record as its first argument; the record has no forwarding methods or allocation constructor.
 
-The `directory` field contains borrowed `InstanceDirectoryData`. `batch_result` contains the outcome and advancement permission. Both remain readable after quarantine or closure; reading metadata does not authorize replay or certify physical readiness. Call `mujoco_worlds_validate(runtime)` before preparing consumers of an open runtime.
+The `directory` field contains borrowed `WorldDirectoryData`. `batch_result` contains the outcome and advancement permission. Both remain readable after quarantine or closure; reading metadata does not authorize replay or certify physical readiness. Call `mujoco_worlds_validate(runtime)` before preparing consumers of an open runtime.
 
 `populations` contains passive `MuJoCoWorldPopulation` records with their numeric prototype index, immutable model, authoritative Data, reserved capacities, live count and accessible-prefix counts. Call `mujoco_world_population_validate(population)` before preparing consumers; it rejects retired or replaced descriptors. `mujoco_world_population_ready_capacity(population)` checks the population identity and lifetime, then queries the jointly backed world/contact/CCD/transient prefix in world units. It neither validates borrowed numerical descriptors nor certifies completion of queued GPU initialization. Applications record ordinary Warp kernels; a separate preparation operation binds their exact captured records to numeric count sources. Borrowed records confer no backing-service or retirement authority.
 
-A handle is `(instance_id, generation)`. A slot is a prototype-local storage position. Compaction may move a handle to another slot without changing its generation. Symbolic names and scene paths must be resolved outside this numeric relation API.
+A handle is `(world_id, generation)`. A slot is a prototype-local storage position. Compaction may move a handle to another slot without changing its generation. Symbolic names and scene paths must be resolved outside this numeric relation API.
 
 ## Prepare and capture
 
 The following integration fragment assumes `prepared` contains warmed one-world native Model/Data pairs. The application supplies capacities, initial accessible prefixes and a byte budget appropriate to those prototypes; this is not a standalone asset-loading example.
 
 ```python
-from gpu_components import directory
-from gpu_components.directory_data import InstanceOperation
 from newton.solvers import (
     mujoco_worlds_capture,
     mujoco_worlds_close,
@@ -109,6 +107,7 @@ from newton.solvers import (
     mujoco_worlds_prepare,
     mujoco_worlds_resize_backing,
 )
+from newton.worlds import WorldOperation, create_world_commands, create_world_results
 
 runtime = mujoco_worlds_prepare(
     prepared,
@@ -118,8 +117,8 @@ runtime = mujoco_worlds_prepare(
     initial_world_ready_capacities=initial_world_ready_capacities,
     memory_budget_bytes=memory_budget_bytes,
 )
-commands = directory.allocate_commands(command_capacity, device=runtime.device)
-results = directory.allocate_results(command_capacity, device=runtime.device)
+commands = create_world_commands(command_capacity, device=runtime.device)
+results = create_world_results(command_capacity, device=runtime.device)
 graph = mujoco_worlds_capture(runtime, commands, results, substeps=substeps, retain=application_buffers)
 ```
 
@@ -131,16 +130,16 @@ A captured graph retains the exact directory, storage, transfer, discovered scra
 
 ## Replace a world
 
-The opcode is `InstanceOperation.REPLACE`, with numeric value 2. Episode reset remains application meaning. A replacement keeps the identity, initializes a spare destination and increments the generation only when publication succeeds. The old lifetime survives admission or initialization failure. Same-prototype replacement also needs a spare destination under the current protocol.
+The opcode is `WorldOperation.REPLACE`, with numeric value 2. Episode reset remains application meaning. A replacement keeps the identity, initializes a spare destination and increments the generation only when publication succeeds. The old lifetime survives admission or initialization failure. Same-prototype replacement also needs a spare destination under the current protocol.
 
 ```python
 # Populate the existing command buffers before submitting the graph.
 # These writes are schematic host-side setup, not a GPU reset kernel.
 commands.sequence.fill_(next_sequence)
 commands.count.fill_(request_count)
-# Application code writes operation, instance_id, generation and prototype
+# Application code writes operation, world_id, generation and prototype
 # for exactly the consumed request prefix. A replacement uses:
-operation = int(InstanceOperation.REPLACE)
+operation = int(WorldOperation.REPLACE)
 ```
 
 Newton records validation, admission, complete default-state transfer, optional domain initialization, lifetime publication and same-prototype compaction. It relocates every retained world field, including solver history. Validation receives only command inputs, rejection statuses and the accepted-prefix flag. Initialization receives only its admitted indices, destination rows, copy outcome, sequence and acknowledgement output. A callback acknowledges a destination only after its complete payload is ready.

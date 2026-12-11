@@ -11,47 +11,43 @@ from __future__ import annotations
 
 import traceback
 import weakref
-from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING
 
 import warp as wp
+import warp.experimental.virtual_memory as vm
+
+from ...sim.worlds import (
+    WorldBatchResult,
+    WorldCommands,
+    WorldCompaction,
+    WorldDirectory,
+    WorldDirectoryData,
+    WorldPhase,
+    WorldResults,
+    WorldStatus,
+    WorldTransaction,
+)
 
 if TYPE_CHECKING:
     import mujoco_warp
-
-from gpu_components import backing as backing_ops
-from gpu_components import directory as directory_ops
-from gpu_components import fields as field_ops
-from gpu_components import graph as graph_ops
-from gpu_components.directory_data import (
-    InstanceBatchResult,
-    InstanceCommands,
-    InstanceCompaction,
-    InstanceDirectoryData,
-    InstancePhase,
-    InstanceResults,
-    InstanceStatus,
-    InstanceTransaction,
-)
-from gpu_components.field_data import FieldRetirement, FieldSpec, FieldStorage
 
 wp.set_module_options({"enable_backward": False})
 
 
 @wp.kernel
-def _guard_health(batch: InstanceBatchResult, t: InstanceTransaction, healthy: wp.array[int], lifecycle: wp.array[int]):
+def _guard_health(batch: WorldBatchResult, t: WorldTransaction, healthy: wp.array[int], lifecycle: wp.array[int]):
     if healthy[0] == 0:
         batch.consumed[0] = 0
         batch.advance_allowed[0] = 0
-        batch.status[0] = int(InstanceStatus.PHASE_INVALID)
-        t.phase[0] = int(InstancePhase.IDLE)
+        batch.status[0] = int(WorldStatus.PHASE_INVALID)
+        t.phase[0] = int(WorldPhase.IDLE)
     lifecycle[0] = wp.int32(batch.consumed[0] != 0 or batch.status[0] != 0)
 
 
 @wp.kernel
 def _guard_backing_publication(status: wp.array[int], healthy: wp.array[int]):
-    if status[0] != int(InstanceStatus.OK):
+    if status[0] != int(WorldStatus.OK):
         healthy[0] = 0
 
 
@@ -59,24 +55,24 @@ def _guard_backing_publication(status: wp.array[int], healthy: wp.array[int]):
 def _withdraw_native_counts(
     status: wp.array[int], contact_count: wp.array[int], ccd_count: wp.array[int], contacts: int, ccd: int
 ):
-    if status[0] == int(InstanceStatus.OK):
+    if status[0] == int(WorldStatus.OK):
         contact_count[0] = contacts
         ccd_count[0] = ccd
 
 
 @wp.kernel
-def _guard_graph_updates(errors: wp.array[int], healthy: wp.array[int], batch: InstanceBatchResult):
+def _guard_graph_updates(errors: wp.array[int], healthy: wp.array[int], batch: WorldBatchResult):
     index = wp.tid()
     if errors[index] != 0:
         wp.atomic_min(healthy, 0, 0)
         wp.atomic_min(batch.advance_allowed, 0, 0)
-        wp.atomic_max(batch.status, 0, int(InstanceStatus.PHASE_INVALID))
+        wp.atomic_max(batch.status, 0, int(WorldStatus.PHASE_INVALID))
 
 
 @wp.kernel
 def _initialization_ids(
-    batch: InstanceBatchResult,
-    t: InstanceTransaction,
+    batch: WorldBatchResult,
+    t: WorldTransaction,
     prototype: int,
     requests: wp.array[int],
     sources: wp.array[int],
@@ -85,7 +81,7 @@ def _initialization_ids(
 ):
     ordinal = wp.tid()
     accepted = int(0)
-    if batch.consumed[0] != 0 and t.phase[0] == int(InstancePhase.ADMITTED):
+    if batch.consumed[0] != 0 and t.phase[0] == int(WorldPhase.ADMITTED):
         accepted = t.request_starts[prototype + 1] - t.request_starts[prototype]
     if ordinal == 0:
         count[0] = accepted
@@ -98,41 +94,41 @@ def _initialization_ids(
 
 @wp.kernel
 def _acknowledge_initialization(
-    batch: InstanceBatchResult, t: InstanceTransaction, prototype: int, status: wp.array[int], caller_ack: int
+    batch: WorldBatchResult, t: WorldTransaction, prototype: int, status: wp.array[int], caller_ack: int
 ):
     ordinal = wp.tid()
-    if batch.consumed[0] == 0 or t.phase[0] != int(InstancePhase.ADMITTED):
+    if batch.consumed[0] == 0 or t.phase[0] != int(WorldPhase.ADMITTED):
         return
     start = t.request_starts[prototype]
     if ordinal < t.request_starts[prototype + 1] - start:
         request = t.admitted_requests[start + ordinal]
         if status[0] != 0:
             t.initialized_sequence[request] = wp.uint64(0)
-        elif caller_ack == 0 and t.status[request] == int(InstanceStatus.OK):
+        elif caller_ack == 0 and t.status[request] == int(WorldStatus.OK):
             t.initialized_sequence[request] = batch.sequence[0]
 
 
 @wp.kernel
 def _relocation_count(
-    t: InstanceTransaction, moves: InstanceCompaction, prototype: int, healthy: wp.array[int], count: wp.array[int]
+    t: WorldTransaction, moves: WorldCompaction, prototype: int, healthy: wp.array[int], count: wp.array[int]
 ):
     count[0] = 0
-    if healthy[0] != 0 and t.phase[0] == int(InstancePhase.MOVING):
+    if healthy[0] != 0 and t.phase[0] == int(WorldPhase.MOVING):
         count[0] = moves.count[prototype]
 
 
 @wp.kernel
 def _acknowledge_moves(
-    t: InstanceTransaction, moves: InstanceCompaction, prototype: int, healthy: wp.array[int], status: wp.array[int]
+    t: WorldTransaction, moves: WorldCompaction, prototype: int, healthy: wp.array[int], status: wp.array[int]
 ):
-    if healthy[0] != 0 and t.phase[0] == int(InstancePhase.MOVING) and status[0] == 0:
+    if healthy[0] != 0 and t.phase[0] == int(WorldPhase.MOVING) and status[0] == 0:
         moves.copied_count[prototype] = moves.count[prototype]
 
 
 @wp.kernel
 def _execution_conditions(
-    d: InstanceDirectoryData,
-    batch: InstanceBatchResult,
+    d: WorldDirectoryData,
+    batch: WorldBatchResult,
     prototype: int,
     world_ready: wp.array[int],
     contact_ready: wp.array[int],
@@ -218,8 +214,9 @@ def _validate_prototype(m, d):
 def _initialize_ready_fields(group, storage, *, start=0):
     """Initialize newly ready native fields using the numerical owner's defaults."""
     for name, value in group.data_defaults.items():
-        if name in storage.arrays:
-            field_ops.fill(storage, storage.arrays[name], value, count=storage.ready_count, start=start)
+        array = storage.arrays.get(name)
+        if array is not None and array.size and start < storage.ready_rows:
+            array[start : storage.ready_rows].fill_(value)
 
 
 def _storage_domains(group):
@@ -251,8 +248,8 @@ def _array_signature(array):
 def _population_count_signature(group):
     """Freeze the borrowed count descriptors without visiting private scratch."""
     return (
-        _array_signature(group.world_storage.protected_count),
-        _array_signature(group.world_storage.ready_count),
+        _array_signature(group.world_storage.protected),
+        _array_signature(group.world_storage.ready),
         _array_signature(group.contact_count),
         _array_signature(group.ccd_count),
     )
@@ -268,9 +265,9 @@ def _storage_signature(group):
                     id(owner),
                     owner.capacity,
                     id(owner.device),
-                    id(owner.protected_count),
-                    id(owner.ready_count),
-                    _array_signature(owner.ready_count) if owner is not group.world_storage else (),
+                    id(owner.protected),
+                    id(owner.ready),
+                    _array_signature(owner.ready) if owner is not group.world_storage else (),
                     tuple((name, _array_signature(array)) for name, array in owner.arrays.items())
                     if any(owner is scratch for scratch in group.transient_storages)
                     else (),
@@ -293,7 +290,7 @@ def _validate_population(group):
     if signature != group.storage_signature:
         raise ValueError("Prepared storage or count descriptors changed")
     for owner, _ in _storage_domains(group):
-        if owner.closed or owner.service_failed:
+        if owner.closed or owner.failed:
             raise RuntimeError("Native population storage is closed or quarantined")
     if mjw.metadata_signature((group.model, group.data, group.execution_data)) != group.metadata_signature:
         raise ValueError("Prepared native descriptors changed")
@@ -310,7 +307,7 @@ def _validate_native_memory(group, graph, launches):
         zip(
             group.count_parameters,
             (
-                group.world_storage.protected_count,
+                group.world_storage.protected,
                 group.contact_count,
                 group.ccd_count,
             ),
@@ -319,10 +316,10 @@ def _validate_native_memory(group, graph, launches):
     )
     launch_ids = {id(record) for record in launches}
     operations = tuple(op for op in wp.capture_get_memory_operations(graph) if id(op.launch) in launch_ids)
-    field_ops.validate_memory_operations(
+    vm.validate_captured_memory(
         graph,
         operations,
-        storages,
+        tables=storages,
         count_sources=count_sources,
         fixed_arrays=tuple(array for array in (*group.global_arrays.values(), *group.transient_arrays) if array.size),
     )
@@ -376,9 +373,9 @@ class _MuJoCoWorldPopulation:
     prototype_index: int = 0
     view: MuJoCoWorldPopulation | None = None
     data: object = None
-    default_storage: FieldStorage | None = None
-    world_storage: FieldStorage | None = None
-    contact_storage: FieldStorage | None = None
+    default_storage: vm.Table | None = None
+    world_storage: vm.Table | None = None
+    contact_storage: vm.Table | None = None
     transient_storages: tuple = ()
     transient_arrays: tuple = ()
     contact_count: wp.array | None = None
@@ -409,7 +406,6 @@ class _MuJoCoWorldPopulation:
     kinematics_condition: object = None
     global_arrays: dict = field(default_factory=dict)
     empty_fields: dict = field(default_factory=dict)
-    retirements: tuple[FieldRetirement, ...] = ()
 
 
 @dataclass(eq=False)
@@ -425,14 +421,14 @@ class MuJoCoWorlds:
 
     device: object = None
     """CUDA device shared by the prepared native prototypes."""
-    directory: InstanceDirectoryData | None = None
+    directory: WorldDirectoryData | None = None
     """Borrowed numeric identity and placement relations; mutations use the captured lifecycle."""
-    batch_result: InstanceBatchResult | None = None
+    batch_result: WorldBatchResult | None = None
     """Borrowed diagnostics for the last submitted lifecycle batch."""
     populations: tuple[MuJoCoWorldPopulation, ...] = ()
     """Borrowed native populations in prototype order."""
-    _backing: object = None
-    _directory: object = None
+    _pages: vm.PagePool | None = None
+    _directory: WorldDirectory | None = None
     _populations: list = field(default_factory=list)
     _healthy: wp.array | None = None
     _always_permit: wp.array | None = None
@@ -485,8 +481,8 @@ def mujoco_world_population_validate(population: MuJoCoWorldPopulation) -> None:
     ):
         raise ValueError("Borrowed native capacity changed")
     if (
-        population.world_live_count is not owner.world_storage.protected_count
-        or population.world_storage_ready_count is not owner.world_storage.ready_count
+        population.world_live_count is not owner.world_storage.protected
+        or population.world_storage_ready_count is not owner.world_storage.ready
         or population.contact_storage_ready_count is not owner.contact_count
         or population.ccd_storage_ready_count is not owner.ccd_count
     ):
@@ -501,9 +497,9 @@ def _world_ready_capacity(group):
     quotas = (1, group.contact_quota, group.ccd_quota)
     domains = _storage_domains(group)
     rows = [owner.ready_rows for owner, _ in domains]
-    for index, retirement in enumerate(group.retirements):
-        if retirement.pending:
-            rows[index] = min(rows[index], retirement.requested_rows)
+    for index, (owner, _) in enumerate(domains):
+        if owner.retirement is not None:
+            rows[index] = min(rows[index], owner.retirement.rows)
     return min((count // quotas[domain] for count, (_, domain) in zip(rows, domains, strict=True)), default=0)
 
 
@@ -530,7 +526,7 @@ def _record_physics(group, native_regions):
     def record_callback(callback):
         if callback is None:
             return
-        graph = graph_ops.current_capture(device=group.data.qpos.device)
+        graph = wp.capture_get_graph(group.data.qpos.device)
         start = wp.capture_launch_count(graph)
         callback(group.view)
         end = wp.capture_launch_count(graph)
@@ -641,23 +637,22 @@ def _prepare_transient_storage(worlds, graph, native_regions):
                 if not slots:
                     group.transient_storages += (None,)
                     continue
-                backed = worlds._backing is not None
-                storage = field_ops.allocate(
+                backed = worlds._pages is not None
+                storage = vm.Table(
                     wp.upper_bound(group.count_parameters[domain]),
-                    (group.world_storage.protected_count, group.contact_count, group.ccd_count)[domain],
-                    fields=tuple(
-                        FieldSpec(str(index), request.shape[1:], request.dtype, alignment_bytes=16)
+                    tuple(
+                        vm.TableField(str(index), request.dtype, shape=request.shape[1:], alignment=16)
                         for index, request in enumerate(slots)
                     ),
-                    backing=worlds._backing if backed else None,
-                    initial_ready_count=initial_worlds * quotas[domain] if backed else None,
+                    device=worlds.device,
+                    pool=worlds._pages,
+                    ready_rows=initial_worlds * quotas[domain] if backed else None,
+                    protected=(group.world_storage.protected, group.contact_count, group.ccd_count)[domain],
                 )
                 group.transient_storages += (storage,)
                 arrays = tuple(storage.arrays.values())
             for request, slot in occurrences:
                 bindings[request.index] = (request, arrays[slot].view(request.dtype))
-        if worlds._backing is not None:
-            group.retirements = tuple(field_ops.prepare_retirement(owner) for owner, _ in _storage_domains(group))
         _publish_native_counts(group)
         group.storage_signature = _storage_signature(group)
     return tuple(bindings)
@@ -745,7 +740,7 @@ def mujoco_worlds_prepare(
             raise ValueError("Contact/CCD capacities must support the initial world population")
     if not device.is_cuda:
         raise ValueError("MuJoCoWorlds currently requires a CUDA device")
-    worlds.device, worlds._backing, worlds._directory = device, None, None
+    worlds.device, worlds._pages, worlds._directory = device, None, None
     worlds._populations, worlds.populations = [], ()
     worlds._healthy = worlds._always_permit = worlds._lifecycle_needed = None
     worlds._closed, worlds._service_failed, worlds._capture_attempted = False, False, False
@@ -753,13 +748,11 @@ def mujoco_worlds_prepare(
     try:
         with wp.ScopedDevice(device):
             if memory_budget_bytes is not None:
-                worlds._backing = backing_ops.prepare(
-                    memory_budget_bytes, device_ordinal=device.ordinal, expected_uuid=device.uuid
-                )
-            backing = worlds._backing
-            if backing is not None:
+                worlds._pages = vm.PagePool(device, budget_bytes=memory_budget_bytes)
+            pages = worlds._pages
+            if pages is not None:
                 worlds._retirement_publication = wp.Event(device)
-            worlds._directory = directory_ops.allocate(
+            worlds._directory = WorldDirectory(
                 world_capacities, id_capacity=id_capacity, command_capacity=command_capacity, device=device
             )
             worlds.directory = worlds._directory.data
@@ -801,40 +794,41 @@ def mujoco_worlds_prepare(
                             world_sources[name] = array
                         destination = world_fields if axis == "nworld" else contact_fields
                         destination.append(
-                            FieldSpec(
+                            vm.TableField(
                                 name,
-                                array.shape[1:],
                                 array.dtype,
+                                shape=array.shape[1:],
                                 packed=axis == "naconmax" or array.ndim > 1,
-                                alignment_bytes=data_alignments.get(name),
+                                alignment=data_alignments.get(name),
                             )
                         )
                     else:
                         arrays[name] = wp.clone(array)
                         group.global_arrays["data." + name] = arrays[name]
                 data_field_names = tuple(spec.name for spec in world_fields)
-                group.default_storage = field_ops.allocate(
-                    1, wp.ones(1, dtype=int, device=device), fields=tuple(world_fields)
+                group.default_storage = vm.Table(
+                    1, tuple(world_fields), device=device, protected=wp.ones(1, dtype=int, device=device)
                 )
                 for name, array in world_sources.items():
-                    field_ops.copy(
-                        group.default_storage,
-                        group.default_storage.arrays[name],
-                        array,
-                        count=group.default_storage.protected_count,
-                    )
+                    wp.copy(group.default_storage.arrays[name], array)
                 live_count = worlds._directory.data.live_count[prototype : prototype + 1]
-                group.world_storage = field_ops.allocate(
-                    capacity, live_count, fields=tuple(world_fields), backing=backing, initial_ready_count=initial
+                group.world_storage = vm.Table(
+                    capacity,
+                    tuple(world_fields),
+                    device=device,
+                    pool=pages,
+                    ready_rows=initial if pages is not None else None,
+                    protected=live_count,
                 )
                 group.contact_count = wp.zeros(1, dtype=int, device=device)
                 group.ccd_count = wp.zeros(1, dtype=int, device=device)
-                group.contact_storage = field_ops.allocate(
+                group.contact_storage = vm.Table(
                     contact_cap,
-                    group.contact_count,
-                    fields=tuple(contact_fields),
-                    backing=backing,
-                    initial_ready_count=initial * group.contact_quota if backing else None,
+                    tuple(contact_fields),
+                    device=device,
+                    pool=pages,
+                    ready_rows=initial * group.contact_quota if pages is not None else None,
+                    protected=group.contact_count,
                 )
                 for owner in (group.world_storage, group.contact_storage):
                     arrays.update(owner.arrays)
@@ -848,12 +842,10 @@ def mujoco_worlds_prepare(
                     _initialize_ready_fields(group, owner)
                 mjw.invalidate_contact_cache(group.data)
                 group.metadata_signature = mjw.metadata_signature((group.model, group.data, group.execution_data))
-                group.initialization_transfer = field_ops.prepare_transfer(
+                group.initialization_transfer = vm.TableTransfer(
                     group.default_storage, group.world_storage, data_field_names
                 )
-                group.compaction_transfer = field_ops.prepare_transfer(
-                    group.world_storage, group.world_storage, data_field_names
-                )
+                group.compaction_transfer = vm.TableTransfer(group.world_storage, group.world_storage, data_field_names)
                 group.request_indices = wp.zeros(command_capacity, dtype=int, device=device)
                 group.source_rows = wp.zeros(command_capacity, dtype=int, device=device)
                 group.destination_rows = wp.zeros(command_capacity, dtype=int, device=device)
@@ -872,8 +864,8 @@ def mujoco_worlds_prepare(
                     capacity,
                     contact_cap,
                     ccd_cap,
-                    group.world_storage.protected_count,
-                    group.world_storage.ready_count,
+                    group.world_storage.protected,
+                    group.world_storage.ready,
                     group.contact_count,
                     group.ccd_count,
                     weakref.ref(group),
@@ -881,8 +873,8 @@ def mujoco_worlds_prepare(
                 group.storage_signature = _storage_signature(group)
                 start = end
             worlds.populations = tuple(group.view for group in worlds._populations)
-            directory_ops.publish_admissible_slots(
-                worlds._directory, tuple(_world_ready_capacity(group) for group in worlds._populations)
+            worlds._directory.publish_admissible_slots(
+                tuple(_world_ready_capacity(group) for group in worlds._populations)
             )
     except BaseException as failure:
         traceback.clear_frames(failure.__traceback__)
@@ -899,8 +891,8 @@ def mujoco_worlds_prepare(
 
 def mujoco_worlds_capture(
     worlds,
-    commands: InstanceCommands,
-    results: InstanceResults,
+    commands: WorldCommands,
+    results: WorldResults,
     *,
     permit=None,
     validate=None,
@@ -941,10 +933,10 @@ def mujoco_worlds_capture(
         permit: Optional GPU int32 scalar permitting physics advancement.
         validate: Preparation callback ``(commands, request_status, consumed)``.
             Guard the read-only consumed scalar before reading requests. Only
-            replace existing int(InstanceStatus.OK) request_status values with payload rejection.
+            replace existing int(WorldStatus.OK) request_status values with payload rejection.
         initialize: Preparation callback ``(population, request_indices, destination_rows,
             count, copy_status, initialized_sequence, sequence)``. Write only the
-            admitted prefix when copy_status is int(InstanceStatus.OK); acknowledge initialized_sequence
+            admitted prefix when copy_status is int(WorldStatus.OK); acknowledge initialized_sequence
             only after complete payload writes. Other arrays are borrowed read-only.
         retain: External buffers borrowed by any recorded callback kernels.
         substeps: Ordered native steps per graph replay.
@@ -980,7 +972,7 @@ def mujoco_worlds_capture(
         if type(refresh_kinematics) is not bool:
             raise TypeError("refresh_kinematics must be a boolean")
         retain = tuple(retain)
-        directory_ops.validate_buffers(worlds._directory, commands, results)
+        worlds._directory.validate_buffers(commands, results)
         permit = worlds._always_permit if permit is None else permit
         if (
             not isinstance(permit, wp.array)
@@ -1008,7 +1000,7 @@ def mujoco_worlds_capture(
             # Warmed native programs use separate Data. Load lifecycle and row
             # transfer kernels before conditional capture, avoiding unrelated solvers.
             wp.load_module(module=__name__, device=worlds.device)
-            wp.load_module(module=field_ops.__name__, device=worlds.device)
+            wp.load_module(module=vm, device=worlds.device)
             # Discovery and final recording preserve every conditional ordinal and native branch.
             # The non-executable discovery needs no GPU updater or retained submission rights.
             for discovering in (True, False):
@@ -1029,10 +1021,8 @@ def mujoco_worlds_capture(
                     allocation_bindings=allocation_bindings,
                 ) as capture:
                     if not discovering:
-                        _retain_graph(
-                            worlds, graph_ops.current_capture(device=worlds.device), commands, results, permit, *retain
-                        )
-                    directory_ops.begin(worlds._directory, commands)
+                        _retain_graph(worlds, wp.capture_get_graph(worlds.device), commands, results, permit, *retain)
+                    worlds._directory.begin(commands)
                     wp.launch(
                         _guard_health,
                         1,
@@ -1050,7 +1040,7 @@ def mujoco_worlds_capture(
                             validate(
                                 commands, worlds._directory.transaction.status, worlds._directory.batch_result.consumed
                             )
-                        directory_ops.admit(worlds._directory, commands)
+                        worlds._directory.admit(commands)
 
                         def record_initialization(prototype, group):
                             wp.launch(
@@ -1067,11 +1057,8 @@ def mujoco_worlds_capture(
                                 ],
                                 device=worlds.device,
                             )
-                            field_ops.transfer(
-                                group.initialization_transfer,
-                                group.source_rows,
-                                group.destination_rows,
-                                group.initialization_count,
+                            group.initialization_transfer.copy(
+                                group.source_rows, group.destination_rows, group.initialization_count
                             )
                             if initialize is not None:
                                 initialize(
@@ -1096,12 +1083,12 @@ def mujoco_worlds_capture(
                                 device=worlds.device,
                             )
 
-                        graph_ops.capture_parallel(
+                        wp.capture_parallel(
                             lambda prototype=prototype, group=group: record_initialization(prototype, group)
                             for prototype, group in enumerate(worlds._populations)
                         )
-                        directory_ops.publish(worlds._directory, commands, results)
-                        directory_ops.plan_compaction(worlds._directory)
+                        worlds._directory.publish(commands, results)
+                        worlds._directory.plan_compaction()
 
                         def record_compaction(prototype, group):
                             wp.launch(
@@ -1116,11 +1103,8 @@ def mujoco_worlds_capture(
                                 ],
                                 device=worlds.device,
                             )
-                            field_ops.transfer(
-                                group.compaction_transfer,
-                                group.move_source_rows,
-                                group.move_destination_rows,
-                                group.move_count,
+                            group.compaction_transfer.copy(
+                                group.move_source_rows, group.move_destination_rows, group.move_count
                             )
                             wp.launch(
                                 _acknowledge_moves,
@@ -1135,25 +1119,25 @@ def mujoco_worlds_capture(
                                 device=worlds.device,
                             )
 
-                        graph_ops.capture_parallel(
+                        wp.capture_parallel(
                             lambda prototype=prototype, group=group: record_compaction(prototype, group)
                             for prototype, group in enumerate(worlds._populations)
                         )
-                        directory_ops.publish_compaction(worlds._directory)
+                        worlds._directory.publish_compaction()
 
                     wp.capture_if(worlds._lifecycle_needed, on_true=record_lifecycle)
 
                     # Invalidation also runs for a population whose last world was destroyed.
                     # These fixed scalar writes must not be disabled by its live-count updater.
                     def invalidate_contacts(group):
-                        graph = graph_ops.current_capture(device=worlds.device)
+                        graph = wp.capture_get_graph(worlds.device)
                         start = wp.capture_launch_count(graph)
                         mjw.invalidate_contact_cache(group.data)
                         invalidation_ranges.append((start, wp.capture_launch_count(graph)))
 
                     wp.capture_if(
                         worlds._directory.batch_result.consumed,
-                        lambda: graph_ops.capture_parallel(
+                        lambda: wp.capture_parallel(
                             lambda group=group: invalidate_contacts(group) for group in worlds._populations
                         ),
                     )
@@ -1166,7 +1150,7 @@ def mujoco_worlds_capture(
                                 source
                                 for group in worlds._populations
                                 for source in (
-                                    group.world_storage.protected_count,
+                                    group.world_storage.protected,
                                     group.contact_count,
                                     group.ccd_count,
                                 )
@@ -1187,15 +1171,15 @@ def mujoco_worlds_capture(
                                 worlds._directory.data,
                                 worlds._directory.batch_result,
                                 prototype,
-                                group.world_storage.ready_count,
-                                group.contact_storage.ready_count,
+                                group.world_storage.ready,
+                                group.contact_storage.ready,
                                 *[
-                                    owner.ready_count if owner is not None else fallback
+                                    owner.ready if owner is not None else fallback
                                     for owner, fallback in zip(
                                         group.transient_storages or (None, None, None),
                                         (
-                                            group.world_storage.ready_count,
-                                            group.contact_storage.ready_count,
+                                            group.world_storage.ready,
+                                            group.contact_storage.ready,
                                             group.ccd_count,
                                         ),
                                         strict=True,
@@ -1214,12 +1198,12 @@ def mujoco_worlds_capture(
                         )
 
                     def record_population(prototype, group):
-                        graph = graph_ops.current_capture(device=worlds.device)
+                        graph = wp.capture_get_graph(worlds.device)
                         start = wp.capture_launch_count(graph)
                         _record_physics(group, native_regions[prototype])
                         population_ranges[prototype] = (start, wp.capture_launch_count(graph))
 
-                    graph_ops.capture_parallel(
+                    wp.capture_parallel(
                         [
                             lambda prototype=prototype, group=group: record_population(prototype, group)
                             for prototype, group in enumerate(worlds._populations)
@@ -1231,8 +1215,8 @@ def mujoco_worlds_capture(
                     allocation_bindings = _prepare_transient_storage(worlds, discovery, native_regions)
                     for group in worlds._populations:
                         _publish_native_counts(group)
-                    directory_ops.publish_admissible_slots(
-                        worlds._directory, tuple(_world_ready_capacity(group) for group in worlds._populations)
+                    worlds._directory.publish_admissible_slots(
+                        tuple(_world_ready_capacity(group) for group in worlds._populations)
                     )
             graph = capture.graph
             discovery = None
@@ -1247,10 +1231,9 @@ def mujoco_worlds_capture(
             }
             if memory_launches - population_records - invalidation_records:
                 raise NotImplementedError("Lifecycle fills/copies require explicit storage admission")
-            field_ops.validate_memory_operations(
+            vm.validate_captured_memory(
                 graph,
                 tuple(op for op in wp.capture_get_memory_operations(graph) if id(op.launch) in invalidation_records),
-                (),
                 fixed_arrays=tuple(
                     array for group in worlds._populations for array in group.global_arrays.values() if array.size
                 ),
@@ -1281,7 +1264,7 @@ def mujoco_worlds_capture(
             # preserve that ownership while quarantining the population.
             worlds._service_failed = True
             if graph is not None and graph.graph_exec is None:
-                graph_ops.invalidate(graph)
+                wp.capture_invalidate(graph, f"Native population preparation failed: {failure}")
             try:
                 worlds._healthy.fill_(0)
                 wp.synchronize_stream(wp.get_stream(worlds.device))
@@ -1308,57 +1291,66 @@ def _retain_graph(worlds, graph, *buffers):
     previous = worlds._graph() if worlds._graph is not None else None
     if previous is not None and previous is not graph:
         raise RuntimeError("Native population already belongs to another graph")
-    directory_ops.retain_graph(worlds._directory, graph, worlds, *buffers)
+    worlds._directory.retain_graph(graph, worlds, *buffers)
     for group in worlds._populations:
-        field_ops.retain_transfer_graph(
+        graph.retain(
             group.initialization_transfer,
-            graph,
             group.request_indices,
             group.source_rows,
             group.destination_rows,
             group.initialization_count,
+            group.compaction_transfer,
+            group.move_source_rows,
+            group.move_destination_rows,
+            group.move_count,
+            *(owner for owner, _ in _storage_domains(group)),
+            *group.transient_arrays,
+            group.step_condition,
+            group.kinematics_condition,
         )
-        field_ops.retain_transfer_graph(
-            group.compaction_transfer, graph, group.move_source_rows, group.move_destination_rows, group.move_count
-        )
-        for owner, _ in _storage_domains(group):
-            field_ops.retain_graph(
-                owner, graph, *group.transient_arrays, group.step_condition, group.kinematics_condition
-            )
     worlds._graph = weakref.ref(graph)
     return graph
+
+
+def _validate_service(worlds, operation):
+    """Check the population and its frozen storage relations before host backing service."""
+    mujoco_worlds_validate(worlds)
+    for group in worlds._populations:
+        if group.view is not None:
+            if _storage_signature(group) != group.storage_signature:
+                raise ValueError("Prepared storage or count descriptors changed")
+            mujoco_world_population_validate(group.view)
+    if wp.get_device(worlds.device).is_capturing:
+        raise RuntimeError(f"Backing {operation} requires execution outside graph capture")
+    if worlds._pages is None:
+        raise RuntimeError("This population has fixed backing")
+
+
+def _validate_streams(worlds, streams, purpose):
+    streams = tuple(streams)
+    if not streams or any(not isinstance(stream, wp.Stream) or stream.device != worlds.device for stream in streams):
+        raise ValueError(f"Backing {purpose} requires existing Warp streams on the population device")
+    return streams
 
 
 def mujoco_worlds_grow_backing(worlds, world_ready_capacities: tuple[int, ...], *, streams: tuple[wp.Stream, ...]):
     """Grow state and transient W/C/D backing coherently.
 
-    Service requires no active capture on this device. The caller excludes
-    new submissions during service. Fresh suffix mapping
-    leaves earlier admitted accesses untouched. Ready counts, contact Data initialization, joint C/D counts
-    and directory admission are queued on the current stream
-    after the supplied reader streams. Subsequent consumers must use this
-    stream or wait for it; return does not certify GPU completion. World Data
-    still initializes through the captured admission protocol before going live.
+    Service requires no active capture on this device. The caller excludes new submissions during service.
+    Mapping pages for rows past every published count cannot race a reader, so growth never joins readers,
+    including growth back into addresses a reclaimed withdrawal or joined resize unmapped earlier. Ready
+    counts, contact Data initialization, joint C/D counts and directory admission are queued on the current
+    stream after the supplied reader streams. Subsequent consumers must use this stream or wait for it;
+    return does not certify GPU completion. World Data still initializes through the captured admission
+    protocol before going live.
 
-    All mappings precede readiness publication. A clean budget failure leaves
-    readiness unchanged and retains any newly mapped headroom for a retry.
-    Other service failures quarantine the population. Directory publication
-    errors latch device health, suppressing every later graph replay. Growth
-    that reuses historical addresses joins readers and publication; it still
-    only adds mappings, preserving any existing limit on unmapped spares.
-    Shrinking and spare trimming remain explicit resize_backing operations.
+    All mappings precede readiness publication. A clean budget failure leaves readiness unchanged and keeps
+    any newly mapped pages as unpublished headroom for a retry. Other service failures quarantine the
+    population. Directory publication errors latch device health, suppressing every later graph replay.
+    Shrinking and spare trimming remain explicit :func:`mujoco_worlds_resize_backing` operations.
     """
     with wp.ScopedDevice(worlds.device):
-        mujoco_worlds_validate(worlds)
-        for group in worlds._populations:
-            if group.view is not None:
-                if _storage_signature(group) != group.storage_signature:
-                    raise ValueError("Prepared storage or count descriptors changed")
-                mujoco_world_population_validate(group.view)
-        if wp.get_device(worlds.device).is_capturing:
-            raise RuntimeError("Backing growth requires execution outside graph capture")
-        if worlds._backing is None:
-            raise RuntimeError("This population has fixed backing")
+        _validate_service(worlds, "growth")
         if worlds._retirement_pending:
             raise RuntimeError("Resolve pending backing retirement before changing capacity")
         world_ready_capacities = tuple(world_ready_capacities)
@@ -1370,11 +1362,7 @@ def mujoco_worlds_grow_backing(worlds, world_ready_capacities: tuple[int, ...], 
             for n, group in zip(world_ready_capacities, worlds._populations, strict=True)
         ):
             raise ValueError("Growth must preserve ready worlds and fit prepared W/C/D capacities")
-        streams = tuple(streams)
-        if not streams or any(
-            not isinstance(stream, wp.Stream) or stream.device != worlds.device for stream in streams
-        ):
-            raise ValueError("Backing service requires existing Warp streams on the population device")
+        streams = _validate_streams(worlds, streams, "service")
         services = [
             (group, owner, target)
             for group, n in zip(worlds._populations, world_ready_capacities, strict=True)
@@ -1385,40 +1373,28 @@ def mujoco_worlds_grow_backing(worlds, world_ready_capacities: tuple[int, ...], 
         if not services:
             return
         current = wp.get_stream(worlds.device)
+        budget_rejected = False
         try:
             for stream in streams:
                 if stream.cuda_stream != current.cuda_stream:
                     current.wait_stream(stream)
-            fresh = all(tuple(field_ops.can_map_backing_without_join(owner, target) for _, owner, target in services))
-        except BaseException as failure:
-            _quarantine_service(worlds, failure)
-            raise
-        budget_rejected = False
-        try:
-            with (
-                nullcontext()
-                if fresh
-                else backing_ops.maintenance(worlds._backing, streams=tuple(stream.cuda_stream for stream in streams))
-            ):
-                for _, owner, target in services:
-                    try:
-                        field_ops.map_backing(owner, target)
-                    except MemoryError:
-                        budget_rejected = not owner.service_failed
-                        raise
-                for group, owner, target in services:
-                    old_ready = owner.ready_rows
-                    field_ops.publish_ready(owner, target)
-                    if owner is group.contact_storage:
-                        _initialize_ready_fields(group, owner, start=old_ready)
-                for group in worlds._populations:
-                    _publish_native_counts(group)
-                status = directory_ops.publish_admissible_slots(
-                    worlds._directory, tuple(_world_ready_capacity(group) for group in worlds._populations)
-                )
-                wp.launch(_guard_backing_publication, 1, [status, worlds._healthy], device=worlds.device)
-                if not fresh:
-                    wp.synchronize_stream(current)
+            for _, owner, target in services:
+                try:
+                    owner.map(target)
+                except MemoryError:
+                    budget_rejected = not owner.failed
+                    raise
+            for group, owner, target in services:
+                old_ready = owner.ready_rows
+                owner.publish(target)
+                if owner is group.contact_storage:
+                    _initialize_ready_fields(group, owner, start=old_ready)
+            for group in worlds._populations:
+                _publish_native_counts(group)
+            status = worlds._directory.publish_admissible_slots(
+                tuple(_world_ready_capacity(group) for group in worlds._populations)
+            )
+            wp.launch(_guard_backing_publication, 1, [status, worlds._healthy], device=worlds.device)
         except MemoryError as failure:
             if not budget_rejected:
                 _quarantine_service(worlds, failure)
@@ -1433,28 +1409,16 @@ def mujoco_worlds_resize_backing(
 ):
     """Join once, resize native state and scratch, then publish coherent readiness.
 
-    The caller excludes new submissions until return. Contact/CCD scratch has
-    no persistent lifetime after all consumers join. Reclaim mapped ranges,
-    including unpublished growth headroom, before acquiring shared backing.
-    A clean budget rejection republishes the safely backed partial result;
-    driver failures quarantine the complete population, including graphs
-    held by external callers.
-    If specified, ``spare_bytes`` retains up to its granule-rounded amount
-    of available unmapped backing, without allocating reserve. ``None``
-    preserves all spare handles. Trimming after successful service uses the
-    same maintenance scope and adds no stream synchronization.
+    The caller excludes new submissions until return. Contact/CCD scratch has no persistent lifetime after
+    all consumers join. Owners that release pages are resized before owners that acquire them, including
+    unpublished headroom retained after a clean failed growth, so pages move between populations within the
+    shared budget. A clean budget rejection republishes the safely backed partial result; driver failures
+    quarantine the complete population, including graphs held by external callers.
+    If specified, ``spare_bytes`` keeps up to its page-rounded amount of unmapped pages in the shared pool,
+    without allocating reserve. ``None`` keeps every spare page.
     """
     with wp.ScopedDevice(worlds.device):
-        mujoco_worlds_validate(worlds)
-        for group in worlds._populations:
-            if group.view is not None:
-                if _storage_signature(group) != group.storage_signature:
-                    raise ValueError("Prepared storage or count descriptors changed")
-                mujoco_world_population_validate(group.view)
-        if wp.get_device(worlds.device).is_capturing:
-            raise RuntimeError("Backing resize requires execution outside graph capture")
-        if worlds._backing is None:
-            raise RuntimeError("This population has fixed backing")
+        _validate_service(worlds, "resize")
         if spare_bytes is not None and (type(spare_bytes) is not int or spare_bytes < 0):
             raise ValueError("Retained spare bytes must be a nonnegative integer or None")
         if worlds._retirement_pending:
@@ -1468,72 +1432,57 @@ def mujoco_worlds_resize_backing(
             for n, group in zip(world_ready_capacities, worlds._populations, strict=True)
         ):
             raise ValueError("Requested worlds exceed prepared W/C/D capacities")
-        streams = tuple(streams)
-        if not streams or any(
-            not isinstance(stream, wp.Stream) or stream.device != worlds.device for stream in streams
-        ):
-            raise ValueError("Backing service requires existing Warp streams on the population device")
+        streams = _validate_streams(worlds, streams, "service")
+        current = wp.get_stream(worlds.device)
         budget_rejected = False
         try:
-            with backing_ops.maintenance(worlds._backing, streams=tuple(stream.cuda_stream for stream in streams)):
-                directory_ops.withdraw_admissible_slots(worlds._directory, world_ready_capacities)
-                live_counts = worlds._directory.data.live_count.numpy()
-                try:
-                    for group in worlds._populations:
-                        group.contact_count.zero_()
-                        group.ccd_count.zero_()
-                    services = [
-                        (
-                            group,
-                            owner,
-                            target,
-                            int(live_counts[prototype]) if domain == 0 else 0,
-                        )
-                        for prototype, (group, n) in enumerate(
-                            zip(worlds._populations, world_ready_capacities, strict=True)
-                        )
-                        for owner, domain in _storage_domains(group)
-                        for target in (n * (1, group.contact_quota, group.ccd_quota)[domain],)
-                        if owner.backing is not None
-                    ]
-                    # Clean failed growth may retain mapped bytes beyond the published ready prefix.
-                    services.sort(
-                        key=lambda entry: (
-                            entry[1].reservation is None
-                            or all(
-                                offset + size <= entry[2] * entry[1].row_stride_bytes
-                                for offset, size in backing_ops.mapped_ranges(entry[1].backing, entry[1].reservation)
-                            )
-                        )
+            for stream in streams:
+                wp.synchronize_stream(stream)
+            worlds._directory.withdraw_admissible_slots(world_ready_capacities)
+            live_counts = worlds._directory.data.live_count.numpy()
+            try:
+                for group in worlds._populations:
+                    group.contact_count.zero_()
+                    group.ccd_count.zero_()
+                services = [
+                    (group, owner, target, int(live_counts[prototype]) if domain == 0 else 0)
+                    for prototype, (group, n) in enumerate(
+                        zip(worlds._populations, world_ready_capacities, strict=True)
                     )
-                    for group, owner, target, live_count in services:
-                        old_ready = owner.ready_rows
-                        try:
-                            field_ops.resize_backing(owner, target, protected_count_host=live_count)
-                        except MemoryError:
-                            budget_rejected = not owner.service_failed
-                            raise
-                        if owner is group.contact_storage and owner.ready_rows > old_ready:
-                            _initialize_ready_fields(group, owner, start=old_ready)
+                    for owner, domain in _storage_domains(group)
+                    for target in (n * (1, group.contact_quota, group.ccd_quota)[domain],)
+                    if owner.is_virtual
+                ]
+                # Release pages before acquiring them, so the shared budget covers the whole batch.
+                services.sort(key=lambda entry: entry[1].mapped_rows <= entry[2])
+                for group, owner, target, live_count in services:
+                    old_ready = owner.ready_rows
+                    try:
+                        owner.resize(target, protected_rows=live_count)
+                    except MemoryError:
+                        budget_rejected = not owner.failed
+                        raise
+                    if owner is group.contact_storage and owner.ready_rows > old_ready:
+                        _initialize_ready_fields(group, owner, start=old_ready)
+                for group in worlds._populations:
+                    _publish_native_counts(group)
+                worlds._directory.publish_admissible_slots(
+                    tuple(_world_ready_capacity(group) for group in worlds._populations)
+                )
+                wp.synchronize_stream(current)
+                if spare_bytes is not None:
+                    worlds._pages.trim(keep_bytes=spare_bytes)
+            except MemoryError:
+                if budget_rejected:
+                    budget_rejected = False
                     for group in worlds._populations:
                         _publish_native_counts(group)
-                    directory_ops.publish_admissible_slots(
-                        worlds._directory, tuple(_world_ready_capacity(group) for group in worlds._populations)
+                    worlds._directory.publish_admissible_slots(
+                        tuple(_world_ready_capacity(group) for group in worlds._populations)
                     )
-                    wp.synchronize_stream(wp.get_stream(worlds.device))
-                    if spare_bytes is not None:
-                        backing_ops.trim(worlds._backing, keep_bytes=spare_bytes)
-                except MemoryError:
-                    if budget_rejected:
-                        budget_rejected = False
-                        for group in worlds._populations:
-                            _publish_native_counts(group)
-                        directory_ops.publish_admissible_slots(
-                            worlds._directory, tuple(_world_ready_capacity(group) for group in worlds._populations)
-                        )
-                        wp.synchronize_stream(wp.get_stream(worlds.device))
-                        budget_rejected = True
-                    raise
+                    wp.synchronize_stream(current)
+                    budget_rejected = True
+                raise
         except MemoryError as failure:
             if not budget_rejected:
                 _quarantine_service(worlds, failure)
@@ -1548,35 +1497,24 @@ def mujoco_worlds_withdraw_backing(
 ) -> None:
     """Withdraw W/C/D tails in stream order, retaining their physical backing.
 
-    Experimental. Supply every prior reader stream and exclude concurrent
-    submissions while this call establishes their dependency cut. Directory
-    validation precedes field withdrawal; a rejected directory batch leaves
-    every field unchanged. Each receipt latches native health before later
+    Experimental. Supply every prior reader stream and exclude concurrent submissions while this call
+    establishes their dependency cut. Directory validation precedes table withdrawal; a rejected directory
+    batch leaves every table unchanged. Each table's withdrawal status latches native health before later
     physics can execute. Return certifies enqueueing, not GPU acceptance.
 
-    The current stream and supplied streams may subsequently run captured
-    physics over the surviving prefix. Other streams must wait for the
-    current stream. Successful submission performs no host synchronization
-    or device readback. Submission failure synchronizes quarantine before
-    returning its error, so existing graphs cannot outrun the health update.
-    Only one retirement batch may be pending. Growth, resizing and capture
+    The current stream and supplied streams may subsequently run captured physics over the surviving prefix.
+    Other streams must wait for the current stream. Successful submission performs no host synchronization or
+    device readback. Submission failure synchronizes quarantine before returning its error, so existing graphs
+    cannot outrun the health update. Only one retirement batch may be pending. Growth, resizing and capture
     require completing :func:`mujoco_worlds_reclaim_backing` or :func:`mujoco_worlds_cancel_backing_retirement`.
     Cancellation retains mappings and does not restore withdrawn readiness.
     """
     with wp.ScopedDevice(worlds.device):
-        mujoco_worlds_validate(worlds)
-        if wp.get_device(worlds.device).is_capturing:
-            raise RuntimeError("Backing withdrawal requires execution outside graph capture")
-        if worlds._backing is None:
-            raise RuntimeError("This population has fixed backing")
+        _validate_service(worlds, "withdrawal")
         if worlds._retirement_pending:
             raise RuntimeError("Resolve pending backing retirement before another withdrawal")
         for group in worlds._populations:
-            if group.view is not None:
-                if _storage_signature(group) != group.storage_signature:
-                    raise ValueError("Prepared storage or count descriptors changed")
-                mujoco_world_population_validate(group.view)
-            if not group.retirements:
+            if len(group.transient_storages) != 3:
                 raise RuntimeError("Capture the complete native program before backing withdrawal")
         targets = tuple(world_ready_capacities)
         if len(targets) != len(worlds._populations) or any(
@@ -1584,48 +1522,33 @@ def mujoco_worlds_withdraw_backing(
             for n, group in zip(targets, worlds._populations, strict=True)
         ):
             raise ValueError("Withdrawal must preserve reserved storage and only reduce ready worlds")
-        streams = tuple(streams)
-        if not streams or any(
-            not isinstance(stream, wp.Stream) or stream.device != worlds.device for stream in streams
-        ):
-            raise ValueError("Backing withdrawal requires existing reader streams on the population device")
+        streams = _validate_streams(worlds, streams, "withdrawal")
         current = wp.get_stream(worlds.device)
         worlds._retirement_streams = (current, *streams)
         worlds._retirement_pending = True
         try:
             for stream in streams:
                 if stream.cuda_stream != current.cuda_stream:
-                    backing_ops.record_event(
-                        worlds._backing, worlds._retirement_publication.cuda_event, stream=stream.cuda_stream
-                    )
-                    backing_ops.wait_event(
-                        worlds._backing, current.cuda_stream, worlds._retirement_publication.cuda_event
-                    )
-            status = directory_ops.withdraw_admissible_slots_async(worlds._directory, targets)
+                    current.wait_stream(stream)
+            status = worlds._directory.withdraw_admissible_slots_async(targets)
             wp.launch(_guard_backing_publication, 1, [status, worlds._healthy], device=worlds.device)
             for group, target in zip(worlds._populations, targets, strict=True):
                 counts = (target, target * group.contact_quota, target * group.ccd_quota)
                 # C/D protected counts describe intended work, not persistent live rows.
-                # Lower them only after directory acceptance and before each storage check.
+                # Lower them only after directory acceptance and before each table's check.
                 wp.launch(
                     _withdraw_native_counts,
                     1,
                     [status, group.contact_count, group.ccd_count, *counts[1:]],
                     device=worlds.device,
                 )
-                for retirement, (_, domain) in zip(group.retirements, _storage_domains(group), strict=True):
-                    receipt = field_ops.withdraw_backing(
-                        retirement, counts[domain], streams=(current,), prerequisite=status
-                    )
-                    wp.launch(_guard_backing_publication, 1, [receipt, worlds._healthy], device=worlds.device)
-            backing_ops.record_event(
-                worlds._backing, worlds._retirement_publication.cuda_event, stream=current.cuda_stream
-            )
+                for owner, domain in _storage_domains(group):
+                    retirement = owner.withdraw(counts[domain], streams=(current,), prerequisite=status)
+                    wp.launch(_guard_backing_publication, 1, [retirement.status, worlds._healthy], device=worlds.device)
+            current.record_event(worlds._retirement_publication)
             for stream in streams:
                 if stream.cuda_stream != current.cuda_stream:
-                    backing_ops.wait_event(
-                        worlds._backing, stream.cuda_stream, worlds._retirement_publication.cuda_event
-                    )
+                    stream.wait_event(worlds._retirement_publication)
         except BaseException as failure:
             _quarantine_service(worlds, failure)
             raise
@@ -1634,12 +1557,11 @@ def mujoco_worlds_withdraw_backing(
 def mujoco_worlds_reclaim_backing(worlds: MuJoCoWorlds) -> bool:
     """Poll a withdrawal and unmap its tails after prior readers finish.
 
-    Experimental. Return False while any completion is pending, otherwise
-    True. No host wait is introduced. Surviving-prefix physics may continue
-    on the streams ordered by :func:`mujoco_worlds_withdraw_backing`. Reclaimed handles
-    remain in the shared physical pool. A partial unmap failure retains its
-    plan for retry and does not revoke safe surviving-prefix execution.
-    GPU rejection is reported after completion and disables future service.
+    Experimental. Return False while any completion is pending, otherwise True. No host wait is introduced.
+    Surviving-prefix physics may continue on the streams ordered by :func:`mujoco_worlds_withdraw_backing`.
+    Reclaimed pages stay in the shared page pool. A partial unmap failure keeps its retirement pending for
+    retry and does not revoke safe surviving-prefix execution. GPU rejection is reported after completion and
+    disables future service.
     """
     return _finish_backing_retirement(worlds, cancel=False)
 
@@ -1647,11 +1569,20 @@ def mujoco_worlds_reclaim_backing(worlds: MuJoCoWorlds) -> bool:
 def mujoco_worlds_cancel_backing_retirement(worlds: MuJoCoWorlds) -> bool:
     """Poll completion and retain mappings without restoring withdrawn readiness.
 
-    Experimental. Return False until prior readers finish, otherwise True.
-    Cancellation cannot undo an unmap that has started; finish reclamation
-    in that case. Later :func:`mujoco_worlds_grow_backing` may republish retained capacity.
+    Experimental. Return False until prior readers finish, otherwise True. Cancellation cannot undo an unmap
+    that has started; finish reclamation in that case. Later :func:`mujoco_worlds_grow_backing` may republish
+    retained capacity.
     """
     return _finish_backing_retirement(worlds, cancel=True)
+
+
+def _pending_retirements(worlds):
+    return tuple(
+        owner.retirement
+        for group in worlds._populations
+        for owner, _ in _storage_domains(group)
+        if owner.retirement is not None
+    )
 
 
 def _finish_backing_retirement(worlds, *, cancel):
@@ -1662,24 +1593,22 @@ def _finish_backing_retirement(worlds, *, cancel):
             raise RuntimeError("The native population is closed")
         if worlds._service_failed:
             raise RuntimeError("Failed backing service requires closing retained resources")
-        if worlds._backing is None:
+        if worlds._pages is None:
             raise RuntimeError("This population has fixed backing")
         if not worlds._retirement_pending:
             return True
-        retirements = tuple(retirement for group in worlds._populations for retirement in group.retirements)
+        retirements = _pending_retirements(worlds)
         if cancel and any(retirement.reclaim_started for retirement in retirements):
-            raise RuntimeError("Cannot cancel backing retirement after any field reclamation has started")
-        operation = field_ops.cancel_retirement if cancel else field_ops.reclaim_backing
+            raise RuntimeError("Cannot cancel backing retirement after any table reclamation has started")
         failures = []
         for retirement in retirements:
-            if retirement.pending:
-                try:
-                    operation(retirement)
-                except BaseException as failure:
-                    failures.append(failure)
-                    if not retirement.pending:
-                        worlds._service_failed = True
-        worlds._retirement_pending = any(retirement.pending for retirement in retirements)
+            try:
+                retirement.cancel() if cancel else retirement.reclaim()
+            except BaseException as failure:
+                failures.append(failure)
+                if not retirement.pending:
+                    worlds._service_failed = True
+        worlds._retirement_pending = bool(_pending_retirements(worlds))
         if not worlds._retirement_pending:
             worlds._retirement_streams = ()
         if len(failures) == 1:
@@ -1694,29 +1623,44 @@ def _quarantine_service(worlds, failure):
     worlds._service_failed = True
     try:
         worlds._healthy.fill_(0)
-        current = wp.get_stream(worlds.device)
-        if worlds._backing is None:
-            wp.synchronize_stream(current)
-        else:
-            with backing_ops.maintenance(worlds._backing, streams=(current.cuda_stream,)):
-                pass
+        wp.synchronize_stream(wp.get_stream(worlds.device))
     except BaseException as cleanup:
         raise BaseExceptionGroup("Native backing service and quarantine failed", [failure, cleanup]) from failure
+
+
+def _page_report(pages):
+    return {
+        "budget_bytes": pages.budget_bytes,
+        "page_bytes": pages.page_bytes,
+        "virtual_reserved_bytes": pages.reserved_bytes,
+        "physical_retained_bytes": pages.retained_bytes,
+        "mapped_bytes": pages.mapped_bytes,
+        "spare_bytes": pages.spare_bytes,
+    }
+
+
+def _transfer_report(transfer):
+    if transfer is None:
+        return None
+    return {
+        "fields": list(transfer.fields),
+        "source_capacity": transfer.source.capacity,
+        "destination_capacity": transfer.destination.capacity,
+    }
 
 
 def mujoco_worlds_memory_report(worlds):
     """Report backing, native arrays and metadata by their authoritative owner.
 
-    Reports remain readable after incomplete retirement. Released subowners
-    are named explicitly and their reports are None, never a fabricated zero.
-    Remaining storage and backing owners report their own retained resources.
+    Reports remain readable after incomplete retirement. Released subowners are named explicitly and their
+    reports are None, never a fabricated zero. Remaining storage and backing owners report their own resources.
     """
     import mujoco_warp as mjw
 
     result = {
-        "directory": directory_ops.memory_report(worlds._directory),
+        "directory": worlds._directory.memory_report(),
         "populations": [],
-        "shared_backing": backing_ops.memory_report(worlds._backing) if worlds._backing is not None else None,
+        "shared_backing": _page_report(worlds._pages) if worlds._pages is not None else None,
         "discovery": worlds._discovery_memory,
         "startup_recording_passes": worlds._recording_passes,
         "runtime_recaptures": 0,
@@ -1736,20 +1680,16 @@ def mujoco_worlds_memory_report(worlds):
                 model_arrays.append({"field": name, "bytes": array.capacity})
         result["populations"].append(
             {
-                "world_storage": field_ops.memory_report(group.world_storage),
-                "contact_storage": field_ops.memory_report(group.contact_storage),
+                "world_storage": group.world_storage.memory_report(),
+                "contact_storage": group.contact_storage.memory_report(),
                 "transient_storages": {
-                    domain: field_ops.memory_report(owner) if owner is not None else None
+                    domain: owner.memory_report() if owner is not None else None
                     for domain, owner in zip(("world", "candidate", "ccd"), group.transient_storages, strict=False)
                 },
                 "transient_fixed_bytes": sum(array.capacity for array in group.transient_arrays),
-                "default_storage": field_ops.memory_report(group.default_storage),
-                "initialization": field_ops.transfer_memory_report(group.initialization_transfer)
-                if group.initialization_transfer is not None
-                else None,
-                "compaction": field_ops.transfer_memory_report(group.compaction_transfer)
-                if group.compaction_transfer is not None
-                else None,
+                "default_storage": group.default_storage.memory_report(),
+                "initialization": _transfer_report(group.initialization_transfer),
+                "compaction": _transfer_report(group.compaction_transfer),
                 "retired_subowners": [
                     name for name in ("initialization_transfer", "compaction_transfer") if getattr(group, name) is None
                 ],
@@ -1763,7 +1703,7 @@ def mujoco_worlds_memory_report(worlds):
                         group.move_count,
                         group.step_condition,
                         group.kinematics_condition,
-                        group.default_storage.protected_count,
+                        group.default_storage.protected,
                         group.contact_count,
                         group.ccd_count,
                     )
@@ -1774,7 +1714,7 @@ def mujoco_worlds_memory_report(worlds):
                 "immutable_model_array_bytes": sum(item["bytes"] for item in model_arrays),
                 "empty_fields": group.empty_fields,
                 "world_ready_capacity": _world_ready_capacity(group),
-                "compacted_fields": list(group.compaction_transfer.field_names)
+                "compacted_fields": list(group.compaction_transfer.fields)
                 if group.compaction_transfer is not None
                 else None,
             }
@@ -1784,39 +1724,36 @@ def mujoco_worlds_memory_report(worlds):
 
 def mujoco_worlds_close(worlds, *, streams: tuple[wp.Stream, ...]):
     """Join consumers and close owned storage after every graph borrower is gone."""
-    streams = tuple(streams)
-    if not streams or any(not isinstance(stream, wp.Stream) or stream.device != worlds.device for stream in streams):
-        raise ValueError("Retirement requires existing Warp streams on the population device")
-    raw_streams = tuple(stream.cuda_stream for stream in streams)
+    streams = _validate_streams(worlds, streams, "retirement")
     with wp.ScopedDevice(worlds.device):
         graph = worlds._graph() if worlds._graph is not None else None
         if graph is not None:
             raise RuntimeError("Destroy the native population graph before closing its owners")
         if worlds._retirement_pending:
-            with backing_ops.maintenance(
-                worlds._backing, streams=tuple(stream.cuda_stream for stream in worlds._retirement_streams)
-            ):
-                pass
+            for stream in worlds._retirement_streams:
+                wp.synchronize_stream(stream)
         worlds._closed = True
         if worlds._directory is not None:
-            directory_ops.close(worlds._directory, streams=streams)
+            worlds._directory.close(streams=streams)
         for group in worlds._populations:
+            for transfer in (group.initialization_transfer, group.compaction_transfer):
+                if transfer is not None:
+                    transfer.close()
             group.initialization_transfer = group.compaction_transfer = None
             group.data = group.execution_data = None
             group.metadata_signature = None
             if group.view is not None:
                 group.view.data = None
                 group.view.execution_data = None
+            # Views of transient tables must die before the tables release their pages.
+            group.transient_arrays = ()
         for group in worlds._populations:
             for owner in (*[owner for owner, _ in _storage_domains(group)], group.default_storage):
                 if owner is not None:
-                    field_ops.close(owner, streams=raw_streams)
-            group.transient_arrays = ()
-            group.retirements = ()
+                    owner.close(streams=streams)
         worlds._retirement_pending, worlds._retirement_streams = False, ()
         worlds._retirement_publication = None
         worlds._populations.clear()
         worlds.populations = ()
-        if worlds._backing is not None:
-            with backing_ops.maintenance(worlds._backing, streams=raw_streams):
-                backing_ops.close(worlds._backing)
+        if worlds._pages is not None:
+            worlds._pages.trim()

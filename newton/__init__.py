@@ -130,11 +130,26 @@ _SUBMODULES = frozenset(
         "usd",
         "utils",
         "viewer",
+        "worlds",
     }
 )
 
 if _typing.TYPE_CHECKING:
-    from . import actuators, config, controllers, geometry, ik, math, selection, sensors, solvers, usd, utils, viewer
+    from . import (
+        actuators,
+        config,
+        controllers,
+        geometry,
+        ik,
+        math,
+        selection,
+        sensors,
+        solvers,
+        usd,
+        utils,
+        viewer,
+        worlds,
+    )
 else:
 
     def __getattr__(name: str):
@@ -160,6 +175,7 @@ __all__ += [
     "usd",
     "utils",
     "viewer",
+    "worlds",
 ]
 
 from ._src.diagnostics import install_console_fallback as _install_console_fallback  # noqa: E402
