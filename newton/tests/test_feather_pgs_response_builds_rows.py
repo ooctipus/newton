@@ -258,7 +258,7 @@ def _box_run(device, pins=None, steps: int = 12):
 
 
 class TestHeldDenseRows(unittest.TestCase):
-    """A tree's contact rows held between the substeps that form them (``contact_row_life``)."""
+    """A tree's contact rows held between the substeps that form them (a row life past 1)."""
 
     @staticmethod
     def _pair(life: int, substeps: int, box: bool):
@@ -275,19 +275,18 @@ class TestHeldDenseRows(unittest.TestCase):
         solver = newton.solvers.SolverFeatherPGS(
             model,
             substeps=substeps,
-            contact_row_life=life,
             pgs_iterations=8,
-            pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line"),
+            pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line", row_life=life),
         )
         return model, solver, newton.CollisionPipeline(model, contact_matching="sticky")
 
     def test_held_row_takes_the_fresh_rows_rhs_where_its_tree_rests(self):
-        """One step of two substeps from rest: rows held on the second substep (``contact_row_life=2``) keep the
+        """One step of two substeps from rest: rows held on the second substep (a row life of 2) keep the
         diagonals the first substep formed (those of a step of that one substep alone, bit for bit; the row keeps its
         diagonal, which its record holds too: the row pass clears none on a substep that holds) and re-form their rhs at
         the second substep's poses; where the tree barely moved (it starts at rest, one 2 ms substep), each held row's
-        rhs word is the fresh rows' (``contact_row_life=1``) to float rounding of the tree's motion. A fresh friction row's diagonal is not
-        the held one's: it takes the friction point the first substep's impulses moved."""
+        rhs word is the fresh rows' (a row life of 1) to float rounding of the tree's motion. A fresh friction row's
+        diagonal is not the held one's: it takes the friction point the first substep's impulses moved."""
         words = {}
         for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2)):
             model, solver, pipeline = self._pair(life, substeps, box=False)
@@ -312,7 +311,7 @@ class TestHeldDenseRows(unittest.TestCase):
 
     def test_stack_held_three_substeps_rests_at_its_fresh_rows_depth(self):
         """A free box on a hinged pair, both resting on the ground (every contact a dense row of the tree), held two
-        substeps of three (``contact_row_life=3``): after 40 frames of six substeps every body rests within 0.2 mm
+        substeps of three (a row life of 3): after 40 frames of six substeps every body rests within 0.2 mm
         of where rows formed every substep rest it."""
         settled = []
         for life in (1, 3):
@@ -331,9 +330,9 @@ class TestHeldDenseRows(unittest.TestCase):
 
     def test_turned_row_is_formed_again_and_a_resting_row_holds(self):
         """Two hinged pairs on the ground in one world, the second spun about the vertical at 40 rad/s, one step of two
-        substeps of 1/480 s. Held on the second substep (``contact_row_life=2``), the spinning pair's rows would turn
+        substeps of 1/480 s. Held on the second substep (a row life of 2), the spinning pair's rows would turn
         0.083 rad over the hold, past ``contact_row_turn`` (0.05 rad): they are formed again, their entries, diagonal
-        and rhs those of rows formed every substep (``contact_row_life=1``) bit for bit. The resting pair's rows hold:
+        and rhs those of rows formed every substep (a row life of 1) bit for bit. The resting pair's rows hold:
         their diagonals are the first substep's (a step of that one substep alone), not the fresh ones."""
         import newton  # noqa: PLC0415
         from newton._src.solvers.feather_pgs.row_records import UNIT_CONTACT, UNIT_SHIFT  # noqa: PLC0415
@@ -350,9 +349,8 @@ class TestHeldDenseRows(unittest.TestCase):
             solver = newton.solvers.SolverFeatherPGS(
                 model,
                 substeps=substeps,
-                contact_row_life=life,
                 pgs_iterations=8,
-                pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line"),
+                pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line", row_life=life),
             )
             pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
             state, out = model.state(), model.state()
@@ -392,7 +390,7 @@ class TestHeldDenseRows(unittest.TestCase):
 
     def test_held_box_lands_on_a_line_without_records(self):
         """A free 1 kg box dropped from 0.5 m (2.9 m/s at the ground), one collision pass a 1/60 s step of four
-        substeps, the warm start carrying its contacts' impulses, its rows held (``contact_row_life`` 2 and 4) on a line
+        substeps, the warm start carrying its contacts' impulses, its rows held (a row life of 2 and 4) on a line
         whose dense rows keep no records: it lands as rows formed every substep land it. A held row keeps the diagonal
         the substep that formed it left; were it cleared, the row would sit out its held substeps while the carried
         impulse acted alone, and the box would leave the ground (1.7 m/s at life 2, 6.5 m/s at life 4)."""
@@ -406,7 +404,9 @@ class TestHeldDenseRows(unittest.TestCase):
             builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=shape)
             model = builder.finalize(device=DEVICE)
             pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
-            solver = newton.solvers.SolverFeatherPGS(model, substeps=4, contact_row_life=life, pgs_iterations=4)
+            solver = newton.solvers.SolverFeatherPGS(
+                model, substeps=4, pgs_iterations=4, pins=newton.solvers.SolverFeatherPGS.Pins(row_life=life)
+            )
             placement = solver.placement
             self.assertFalse(placement.writes_records and placement.record_first == 0, "no dense row keeps a record")
             contacts = pipeline.contacts()

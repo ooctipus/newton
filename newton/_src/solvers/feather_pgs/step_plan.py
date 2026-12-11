@@ -135,6 +135,18 @@ DIAGNOSTICS = ("nvtx", "snapshots", "audit", "row_watermark", "readout", "sync_t
 """The diagnostics a spec may hold, in the record's order."""
 
 
+def row_life(substeps: int) -> int:
+    """The substeps a contact row lives in a step of ``substeps`` substeps, its collision pass: 3 where the pass has 8
+    or more substeps, else 1 (PhoenX's prepare stride, ``execution_policy``). A held row keeps its entries, diagonal,
+    record and friction record from the substep that formed it and re-forms its right-hand side alone at the bodies'
+    current poses and predicted velocities: its Jacobian at the row's held normal, tangents and point is current, its
+    effective mass lags by up to ``row_life - 1`` substeps. A free body's row and a tree's alike; a tree's row only
+    while its bodies turn within ``contact_row_turn``. A world that reserves its contacts' rows anew forms them, a world
+    with bilateral blocks (whose closure reads every row) writes its rows every substep, and the free bodies' friction
+    regions (a plan without contact identity) form their rows every substep. A step without contacts holds no row."""
+    return 3 if substeps >= 8 else 1
+
+
 @dataclass(frozen=True)
 class StepSpec:
     """Every unknown that decides the step's path, gathered once before any owner of the step (frozen).
@@ -167,6 +179,9 @@ class StepSpec:
     diagnostics: tuple[str, ...]
     """The diagnostics in force, each an optional stage or readout (:data:`DIAGNOSTICS`): ``nvtx``, ``snapshots``,
     ``audit``, ``row_watermark``, ``readout`` (the sweeps' counters), ``sync_timings``."""
+    row_life: int
+    """The substeps a contact row lives (:func:`row_life`): substep ``k`` of a step with ``k % row_life == 0`` forms
+    the contact rows, the substeps between hold them (:attr:`Step.rows_held`)."""
 
     @classmethod
     def build(
@@ -203,6 +218,7 @@ class StepSpec:
             particles=bool(model.particle_count),
             pure_forest=bool(cut.pure),
             diagnostics=tuple(name for name in DIAGNOSTICS if requested[name]),
+            row_life=row_life(options.substeps) if pins.row_life is None else int(pins.row_life),
         )
 
     def record(self) -> dict:
@@ -373,7 +389,7 @@ class Step:
         self.event = event
         # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
         self.held = held
-        # A substep that holds its collision pass's contact rows (the ``contact_row_life`` option): it re-forms each row's
+        # A substep that holds its collision pass's contact rows (StepSpec.row_life): it re-forms each row's
         # rhs alone (.walk_rows.free_body_contact_rows, .walk_rows.walked_rows_kernel), the colored slots take only the
         # rhs, and the colored friction records ahead of the sweep stay the forming substep's.
         self.rows_held = rows_held

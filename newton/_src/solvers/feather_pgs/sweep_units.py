@@ -624,8 +624,8 @@ def stage_slots(material: bool, split: bool = False) -> wp.Kernel:
         A unit's type and parent words, coefficients, weight where the laws have no material contacts, zero spin row and patch
         ring are its collision pass's: a slot staged at an earlier step of the pass (``slot_staged[0]``) keeps them and
         takes each row's moving words alone (its entries, inverse diagonal and right-hand side, and its weight where
-        the laws have material contacts). On a substep that holds the rows (``rows_held``, the ``contact_row_life``
-        option) a slot staged at the last step (``slot_staged[1]``) of a world that keeps its contacts' slots
+        the laws have material contacts). On a substep that holds the rows (``rows_held``, :func:`.step_plan.row_life`)
+        a slot staged at the last step (``slot_staged[1]``) of a world that keeps its contacts' slots
         (``world_held``) holds its rows' entries and inverse diagonals, the writer's
         (:func:`.walk_rows.free_body_contact_rows`), and takes their right-hand sides (and stored weights where the laws
         have material contacts) alone. Each staged slot records it (``slot_staged[2]``).
@@ -1961,7 +1961,7 @@ class ColoredUnits:
         of its capacity, the slots. The units and colors are a function of the contact set, a collision pass's: a later
         step of the pass (``pass_words[0]``, :data:`.placement.CONTACT_PASS`) keeps them and their form and only claims,
         stages and builds the colored worlds' dense rows' runs (``constraint_count`` rows a world, their ``row_sides``),
-        which follow the step's rows. A substep that holds its free-body rows (``rows_held``, ``contact_row_life``)
+        which follow the step's rows. A substep that holds its free-body rows (``rows_held``, :func:`.step_plan.row_life`)
         stages their right-hand sides alone where it can (:func:`stage_slots`)."""
         units, claims = self.units, self.claims
         candidates, candidate_worlds = claims.bucket(self.candidate)

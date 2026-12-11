@@ -166,7 +166,7 @@ class SweepLaunch:
     launch, :attr:`.sweep_routes.RowPlaces.wide_slots`); 0: the kernel's own."""
     formed: bool = False
     """The launch forms records from the rows' entries alone (the colored units' friction records ahead of their sweep,
-    :meth:`Sweep._block_records`): a substep that holds its rows (``contact_row_life``) keeps the forming substep's."""
+    :meth:`Sweep._block_records`): a substep that holds its rows (:func:`.step_plan.row_life`) keeps the forming substep's."""
 
 
 class Sweep:

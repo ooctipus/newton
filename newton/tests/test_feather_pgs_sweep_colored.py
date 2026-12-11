@@ -296,7 +296,7 @@ class TestStageSlots(unittest.TestCase):
     def test_kept_slots_take_moving_words_alone(self):
         """A slot staged at an earlier step of its collision pass keeps the pass's fixed words and takes each row's
         moving words alone: into empty slots, its rows' entries as a full stage's and its weight where weighted, its
-        coefficients and its unweighted weight not written. On a substep that holds its rows (``contact_row_life``)
+        coefficients and its unweighted weight not written. On a substep that holds its rows (a row life past 1)
         a slot staged at the last step keeps its rows' entries too."""
         for device in ("cpu", *(("cuda:0",) if wp.is_cuda_available() else ())):
             for torsion, weighted in ((False, False), (True, False), (False, True)):
@@ -768,14 +768,16 @@ class TestColoredSweep(unittest.TestCase):
             self.assertTrue(np.isfinite(runs[0][0]).all())
 
     def test_held_rows_settle_the_tray_as_formed_rows(self):
-        """The tray's free bodies' contact rows, colored, held two substeps of three (``contact_row_life=3``) re-form
+        """The tray's free bodies' contact rows, colored, held two substeps of three (a row life of 3) re-form
         their rhs on the held substeps at the bodies' poses and predicted velocities: the boxes settle within 0.2 mm of
         where rows formed every substep settle them, after 40 frames of six substeps."""
         model = tray().build(self.device)
         settled = []
         for life in (1, 3):
             with colored(1):
-                solver = SolverFeatherPGS(model, substeps=6, contact_row_life=life, pgs_iterations=8)
+                solver = SolverFeatherPGS(
+                    model, substeps=6, pgs_iterations=8, pins=SolverFeatherPGS.Pins(row_life=life)
+                )
             pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
             contacts = pipeline.contacts()
             states = [model.state(), model.state()]

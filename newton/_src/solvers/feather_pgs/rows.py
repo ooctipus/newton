@@ -833,7 +833,7 @@ class RowLaws:
         contacts are not regions, whose fill writes them): one writer over their contacts' rows
         (:func:`.walk_rows.write_free_body_rows`), on its threads at its own line (:data:`.walk_rows.WRITERS`); the
         pass's close finalizes their counts (:meth:`.placement.Placement.close_rows`). A substep that holds the rows
-        (``rows_held``, the ``contact_row_life`` option) re-forms each row's rhs alone where its world keeps its
+        (``rows_held``, :func:`.step_plan.row_life`) re-forms each row's rhs alone where its world keeps its
         contacts' slots."""
         placement, model = solver.placement, solver.model
         if not _holds_contact_rows(contacts):
@@ -880,8 +880,8 @@ class RowLaws:
         incident velocity and rhs, once the predictor's ``v_hat`` and its decided set are known. The general
         placement's (:func:`.walk_rows.walked_rows_kernel`): a world's lanes release its trees' slips, write and close
         its bilateral blocks, then walk every other row into the packed rows, corrected on the blocks it touches;
-        ``part`` its rows (every row, the topology's, or the rest); a substep that holds the rows (``rows_held``, the
-        ``contact_row_life`` option) re-forms each one's rhs alone where its bodies turn within ``contact_row_turn``.
+        ``part`` its rows (every row, the topology's, or the rest); a substep that holds the rows (``rows_held``,
+        :func:`.step_plan.row_life`) re-forms each one's rhs alone where its bodies turn within ``contact_row_turn``.
         The support placement's (case K1, :meth:`write_support`); the sparse diagonal's (case K2,
         :meth:`write_slot_rows`)."""
         contact_input = (
@@ -955,7 +955,7 @@ class RowLaws:
             placement.topology_rows,
             int(part),
             # The hold's substeps where the substep holds its rows, and the turn a held row's bodies may make over it.
-            solver.options.contact_row_life - 1 if rows_held else 0,
+            solver.spec.row_life - 1 if rows_held else 0,
             solver.options.contact_row_turn,
             placement.world_held,
             self.row_seeds(solver, dt, *law),

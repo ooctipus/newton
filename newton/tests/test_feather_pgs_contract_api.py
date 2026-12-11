@@ -252,8 +252,10 @@ SUBSTEPS = 3
 
 def _frames(model, substeps, frames=4, count=SUBSTEPS):
     """Collide once a frame, then run the frame's ``count`` steps: in one step of ``substeps`` substeps, or in the
-    caller's loop of one-substep steps. Return the published state after each frame."""
-    solver = SolverFeatherPGS(model, enable_joint_limits=True, pgs_iterations=16, substeps=substeps)
+    caller's loop of one-substep steps, every contact row formed every substep (a row life of 1). Return the
+    published state after each frame."""
+    pins = SolverFeatherPGS.Pins(row_life=1)
+    solver = SolverFeatherPGS(model, enable_joint_limits=True, pgs_iterations=16, substeps=substeps, pins=pins)
     pipeline = newton.CollisionPipeline(model, growable_contacts=True)
     contacts = pipeline.contacts()
     state_0, state_1, control = model.state(), model.state(), model.control()
@@ -408,10 +410,10 @@ class TestFeatherPGSSubsteps(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "substeps"):
             SolverFeatherPGS(_scene("cpu"), substeps=0)
 
-    def test_contact_row_life_must_be_positive(self):
-        """Refuse a contact row that lives no substep."""
-        with self.assertRaisesRegex(ValueError, "contact_row_life"):
-            SolverFeatherPGS(_scene("cpu"), contact_row_life=0)
+    def test_contact_rows_live_by_the_schedule(self):
+        """A contact row lives 3 substeps where a step's collision pass has 8 or more substeps, else 1."""
+        for substeps, life in ((1, 1), (7, 1), (8, 3), (16, 3)):
+            self.assertEqual(SolverFeatherPGS(_scene("cpu"), substeps=substeps).spec.row_life, life)
 
 
 add_function_test(

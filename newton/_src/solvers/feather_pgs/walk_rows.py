@@ -425,7 +425,7 @@ def unit_reader(links: bool, unit_rows: int = 1, contacts: bool = True, kinds: b
 
 @cache
 def held_row_writer(split: bool = False) -> wp.Function:
-    """The one writer's held row (``contact_row_life``) for a line whose records are packed or ``split``
+    """The one writer's held row (:func:`.step_plan.row_life`) for a line whose records are packed or ``split``
     (:func:`.response_builds_rows.record_writers`): ``held_row``."""
     _, _, write_held_record = record_writers(split)
 
@@ -509,8 +509,8 @@ def walked_rows_kernel(
     :meth:`.rows.RowLaws.bound_topology`) are known before the contacts, so a launch writes them alone, beside the
     contact pass, a second the rest and the closure (``emit``: only a few, :data:`TOPOLOGY_BESIDE`; its tier the rest).
 
-    ``hold``: on a substep that holds its rows (``contact_row_life``), the substeps of the hold
-    (``contact_row_life - 1``; 0 on a substep that forms them). Where its world keeps its contacts' slots
+    ``hold``: on a substep that holds its rows (:func:`.step_plan.row_life`), the substeps of the hold
+    (the row life less one; 0 on a substep that forms them). Where its world keeps its contacts' slots
     (``world_held``, :data:`.placement.CONTACT_PASS`) and has no closure, the rest part holds each contact row whose
     bodies' predicted turn over the hold is within ``row_turn`` (``contact_row_turn``, :func:`held_row`): it keeps its
     entries, diagonal and friction record and re-forms its rhs alone, as the free bodies' writer does
@@ -2214,7 +2214,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     spin row a torque), with its diagonal ``|z|^2 + cfm``, its incident velocity and its rhs by the row law
     (:func:`.row_kernels.row_bias`), as every writer's, then its streamed record.
 
-    A substep that holds the rows (``hold``, the ``contact_row_life`` option) of a world that keeps its contacts' slots
+    A substep that holds the rows (``hold``, :func:`.step_plan.row_life`) of a world that keeps its contacts' slots
     (``world_held``, :data:`.placement.CONTACT_PASS`) re-forms each row's rhs alone: its law's words at the current
     poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' current motion columns at the
     row's point (:func:`.row_build.incident_projection`, stored as the walk's), its rhs by the row law
