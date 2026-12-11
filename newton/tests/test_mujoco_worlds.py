@@ -109,7 +109,7 @@ def _table_row_widths(table):
 
 
 class _HostTable:
-    """Host stand-in for the :class:`vm.Table` surface that the composition root reads and calls.
+    """Host stand-in for the world storage :class:`Table` surface that the composition root reads and calls.
 
     Service methods forward to ``service`` with this table first, so one mock observes ordering and injects
     failures across tables. ``retirement`` mirrors the table property: only a pending withdrawal is visible.
@@ -247,7 +247,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
                     for left, right in pairs
                 ),
             ) as order,
-            patch.object(vm, "Table", side_effect=allocate),
+            patch.object(native, "Table", side_effect=allocate),
         ):
             bindings = native._prepare_transient_storage(worlds, object(), [(0, 1, 2)])
             self.assertEqual(order.call_count, 1, "Batch native dependency queries before allocating slots")
@@ -358,7 +358,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
                     yield "." * node.level + (node.module or "")
 
         root = Path(__file__).resolve().parents[1]
-        # Paging, typed tables and capture helpers belong to Warp; Newton keeps only the world directory.
+        # Pages, address ranges and capture helpers belong to Warp; Newton keeps the world lifecycle and storage.
         for name in (
             "_src/utils/field_storage.py",
             "_src/utils/cuda_vmm.py",
@@ -366,7 +366,7 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
             "_src/utils/cuda_graph.cu",
         ):
             self.assertFalse((root / name).exists(), name)
-        for name in ("worlds.py", "_src/sim/worlds.py"):
+        for name in ("worlds.py", "_src/sim/worlds.py", "_src/sim/world_storage.py"):
             self.assertTrue((root / name).is_file(), name)
         self.assertIn("worlds", newton.__all__)
         self.assertFalse(hasattr(newton.solvers.SolverMuJoCo, "_set_const_0_with_physical_meaninertia"))
@@ -393,6 +393,18 @@ class MuJoCoWorldsHostTests(unittest.TestCase):
         directory_source = ast.parse((root / "_src/sim/worlds.py").read_text())
         for module in imported_modules(directory_source):
             self.assertIn(module.split(".")[0], {"__future__", "weakref", "enum", "numpy", "warp"}, module)
+        # World storage builds on Warp's public virtual memory only, without physics or solver imports.
+        self.assertIn("...sim.world_storage", modules)
+        storage_source = ast.parse((root / "_src/sim/world_storage.py").read_text())
+        for module in imported_modules(storage_source):
+            root_module = module.split(".")[0]
+            self.assertIn(
+                root_module,
+                {"__future__", "builtins", "ctypes", "dataclasses", "math", "weakref", "collections", "typing", "warp"},
+                module,
+            )
+            if root_module == "warp":
+                self.assertFalse(any(part.startswith("_") for part in module.split(".")), module)
         # MuJoCo Warp stays independent of both Newton and the retired GPU Components package.
         import mujoco_warp
 
@@ -500,7 +512,7 @@ assert 'worlds' in newton.__all__
         template = SimpleNamespace(nworld=1, qpos=model.qpos0, naconmax=1, naccdmax=1)
         with (
             patch.object(native, "WorldDirectory", side_effect=AssertionError("Unexpected directory allocation")),
-            patch.object(vm, "Table", side_effect=AssertionError("Unexpected table allocation")),
+            patch.object(native, "Table", side_effect=AssertionError("Unexpected table allocation")),
             patch.object(vm, "PagePool", side_effect=AssertionError("Unexpected virtual allocation")),
         ):
             for owner, name, shape in (
@@ -2550,7 +2562,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 before = view.data.qpos[:1].numpy().copy()
                 group = population._populations[0]
                 self.assertTrue(any(owner is not None for owner in group.transient_storages))
-                full = native._page_report(population._pages)
+                full = native._page_report(population)
                 mujoco_worlds_withdraw_backing(population, (1,), streams=(stream, reader))
                 self.assertTrue(
                     all(owner.retirement is not None for owner, _ in native._storage_domains(group)),
@@ -2565,7 +2577,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 wp.synchronize_stream(reader)
                 self.assertTrue(mujoco_worlds_reclaim_backing(population))
                 np.testing.assert_array_equal(view.data.qpos[:1].numpy(), before)
-                shrunk = native._page_report(population._pages)
+                shrunk = native._page_report(population)
                 self.assertEqual(shrunk["physical_retained_bytes"], full["physical_retained_bytes"])
                 self.assertLess(shrunk["mapped_bytes"], full["mapped_bytes"])
                 self.assertEqual(int(graph.graph.value), graph_id)
@@ -2586,7 +2598,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 permit.zero_()
                 before = view.data.qpos[:1].numpy().copy()
                 mujoco_worlds_grow_backing(population, (64,), streams=(stream, reader))
-                restored = native._page_report(population._pages)
+                restored = native._page_report(population)
                 mujoco_worlds_withdraw_backing(population, (1,), streams=(stream, reader))
                 wp.synchronize_stream(stream)
                 self.assertTrue(mujoco_worlds_cancel_backing_retirement(population))
@@ -2614,7 +2626,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                 graph = None
                 gc.collect()
                 mujoco_worlds_close(population, streams=(stream, reader))
-            self.assertEqual(population._pages.retained_bytes, 0)
+            self.assertEqual(population._pages.mapped_bytes + population._pages.spare_bytes, 0)
 
     @unittest.skipUnless(
         os.environ.get("NEWTON_TEST_CUDA_UUID"), "Set an explicit CUDA UUID for native population tests"
@@ -2667,7 +2679,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                                 mujoco_worlds_close(population, streams=(wp.get_stream(device),))
                             external = None
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
-                        report = native._page_report(population._pages)
+                        report = native._page_report(population)
                         self.assertEqual(report["physical_retained_bytes"], 0)
                         self.assertEqual(report["virtual_reserved_bytes"], 0)
                     else:
@@ -3059,7 +3071,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         gc.collect()
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
                     if population._pages is not None:
-                        ledger = native._page_report(population._pages)
+                        ledger = native._page_report(population)
                         self.assertEqual(ledger["mapped_bytes"], 0)
                         self.assertEqual(ledger["physical_retained_bytes"], 0)
                         self.assertEqual(ledger["virtual_reserved_bytes"], 0)
@@ -3114,7 +3126,7 @@ class TestMuJoCoWorlds(unittest.TestCase):
                         gc.collect()
                         mujoco_worlds_close(population, streams=(wp.get_stream(device),))
                     if population._pages is not None:
-                        ledger = native._page_report(population._pages)
+                        ledger = native._page_report(population)
                         self.assertEqual((ledger["mapped_bytes"], ledger["physical_retained_bytes"]), (0, 0))
 
     @unittest.skipUnless(

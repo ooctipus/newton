@@ -11,7 +11,7 @@ in batches recorded into one CUDA graph, and plans compaction that keeps each pr
 dense prefix. It owns numeric relations only. The composing simulation owns physical state: it makes slots
 accessible, initializes admitted worlds, copies compacted rows, and acknowledges both before the directory
 publishes them. :class:`newton.solvers.MuJoCoWorlds` composes the directory with MuJoCo Warp populations
-whose state lives in :mod:`warp.experimental.virtual_memory` tables.
+whose state lives in world storage tables over :mod:`warp.experimental.virtual_memory` reservations.
 
 Importing this module does not initialize CUDA or a physics engine. The directory also runs on the CPU.
 See :doc:`/design/dynamic_worlds` for complete operation sequences.

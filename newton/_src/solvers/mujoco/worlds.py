@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 import warp as wp
 import warp.experimental.virtual_memory as vm
 
+from ...sim import world_storage
+from ...sim.world_storage import Table, TableField, TableTransfer, validate_captured_memory
 from ...sim.worlds import (
     WorldBatchResult,
     WorldCommands,
@@ -316,7 +318,7 @@ def _validate_native_memory(group, graph, launches):
     )
     launch_ids = {id(record) for record in launches}
     operations = tuple(op for op in wp.capture_get_memory_operations(graph) if id(op.launch) in launch_ids)
-    vm.validate_captured_memory(
+    validate_captured_memory(
         graph,
         operations,
         tables=storages,
@@ -373,9 +375,9 @@ class _MuJoCoWorldPopulation:
     prototype_index: int = 0
     view: MuJoCoWorldPopulation | None = None
     data: object = None
-    default_storage: vm.Table | None = None
-    world_storage: vm.Table | None = None
-    contact_storage: vm.Table | None = None
+    default_storage: Table | None = None
+    world_storage: Table | None = None
+    contact_storage: Table | None = None
     transient_storages: tuple = ()
     transient_arrays: tuple = ()
     contact_count: wp.array | None = None
@@ -638,10 +640,10 @@ def _prepare_transient_storage(worlds, graph, native_regions):
                     group.transient_storages += (None,)
                     continue
                 backed = worlds._pages is not None
-                storage = vm.Table(
+                storage = Table(
                     wp.upper_bound(group.count_parameters[domain]),
                     tuple(
-                        vm.TableField(str(index), request.dtype, shape=request.shape[1:], alignment=16)
+                        TableField(str(index), request.dtype, shape=request.shape[1:], alignment=16)
                         for index, request in enumerate(slots)
                     ),
                     device=worlds.device,
@@ -794,7 +796,7 @@ def mujoco_worlds_prepare(
                             world_sources[name] = array
                         destination = world_fields if axis == "nworld" else contact_fields
                         destination.append(
-                            vm.TableField(
+                            TableField(
                                 name,
                                 array.dtype,
                                 shape=array.shape[1:],
@@ -806,13 +808,13 @@ def mujoco_worlds_prepare(
                         arrays[name] = wp.clone(array)
                         group.global_arrays["data." + name] = arrays[name]
                 data_field_names = tuple(spec.name for spec in world_fields)
-                group.default_storage = vm.Table(
+                group.default_storage = Table(
                     1, tuple(world_fields), device=device, protected=wp.ones(1, dtype=int, device=device)
                 )
                 for name, array in world_sources.items():
                     wp.copy(group.default_storage.arrays[name], array)
                 live_count = worlds._directory.data.live_count[prototype : prototype + 1]
-                group.world_storage = vm.Table(
+                group.world_storage = Table(
                     capacity,
                     tuple(world_fields),
                     device=device,
@@ -822,7 +824,7 @@ def mujoco_worlds_prepare(
                 )
                 group.contact_count = wp.zeros(1, dtype=int, device=device)
                 group.ccd_count = wp.zeros(1, dtype=int, device=device)
-                group.contact_storage = vm.Table(
+                group.contact_storage = Table(
                     contact_cap,
                     tuple(contact_fields),
                     device=device,
@@ -842,10 +844,10 @@ def mujoco_worlds_prepare(
                     _initialize_ready_fields(group, owner)
                 mjw.invalidate_contact_cache(group.data)
                 group.metadata_signature = mjw.metadata_signature((group.model, group.data, group.execution_data))
-                group.initialization_transfer = vm.TableTransfer(
+                group.initialization_transfer = TableTransfer(
                     group.default_storage, group.world_storage, data_field_names
                 )
-                group.compaction_transfer = vm.TableTransfer(group.world_storage, group.world_storage, data_field_names)
+                group.compaction_transfer = TableTransfer(group.world_storage, group.world_storage, data_field_names)
                 group.request_indices = wp.zeros(command_capacity, dtype=int, device=device)
                 group.source_rows = wp.zeros(command_capacity, dtype=int, device=device)
                 group.destination_rows = wp.zeros(command_capacity, dtype=int, device=device)
@@ -1000,7 +1002,7 @@ def mujoco_worlds_capture(
             # Warmed native programs use separate Data. Load lifecycle and row
             # transfer kernels before conditional capture, avoiding unrelated solvers.
             wp.load_module(module=__name__, device=worlds.device)
-            wp.load_module(module=vm, device=worlds.device)
+            wp.load_module(module=world_storage, device=worlds.device)
             # Discovery and final recording preserve every conditional ordinal and native branch.
             # The non-executable discovery needs no GPU updater or retained submission rights.
             for discovering in (True, False):
@@ -1231,7 +1233,7 @@ def mujoco_worlds_capture(
             }
             if memory_launches - population_records - invalidation_records:
                 raise NotImplementedError("Lifecycle fills/copies require explicit storage admission")
-            vm.validate_captured_memory(
+            validate_captured_memory(
                 graph,
                 tuple(op for op in wp.capture_get_memory_operations(graph) if id(op.launch) in invalidation_records),
                 fixed_arrays=tuple(
@@ -1293,17 +1295,21 @@ def _retain_graph(worlds, graph, *buffers):
         raise RuntimeError("Native population already belongs to another graph")
     worlds._directory.retain_graph(graph, worlds, *buffers)
     for group in worlds._populations:
-        graph.retain(
+        for storage in (
             group.initialization_transfer,
+            group.compaction_transfer,
+            *(owner for owner, _ in _storage_domains(group)),
+        ):
+            if storage is not None:
+                storage.retain_graph(graph)
+        graph.retain(
             group.request_indices,
             group.source_rows,
             group.destination_rows,
             group.initialization_count,
-            group.compaction_transfer,
             group.move_source_rows,
             group.move_destination_rows,
             group.move_count,
-            *(owner for owner, _ in _storage_domains(group)),
             *group.transient_arrays,
             group.step_condition,
             group.kinematics_condition,
@@ -1628,12 +1634,14 @@ def _quarantine_service(worlds, failure):
         raise BaseExceptionGroup("Native backing service and quarantine failed", [failure, cleanup]) from failure
 
 
-def _page_report(pages):
+def _page_report(worlds):
+    pages = worlds._pages
+    tables = (owner for group in worlds._populations for owner, _ in _storage_domains(group))
     return {
         "budget_bytes": pages.budget_bytes,
         "page_bytes": pages.page_bytes,
-        "virtual_reserved_bytes": pages.reserved_bytes,
-        "physical_retained_bytes": pages.retained_bytes,
+        "virtual_reserved_bytes": sum(table.memory_report()["reserved_bytes"] for table in tables if table.is_virtual),
+        "physical_retained_bytes": pages.mapped_bytes + pages.spare_bytes,
         "mapped_bytes": pages.mapped_bytes,
         "spare_bytes": pages.spare_bytes,
     }
@@ -1660,7 +1668,7 @@ def mujoco_worlds_memory_report(worlds):
     result = {
         "directory": worlds._directory.memory_report(),
         "populations": [],
-        "shared_backing": _page_report(worlds._pages) if worlds._pages is not None else None,
+        "shared_backing": _page_report(worlds) if worlds._pages is not None else None,
         "discovery": worlds._discovery_memory,
         "startup_recording_passes": worlds._recording_passes,
         "runtime_recaptures": 0,

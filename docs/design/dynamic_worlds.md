@@ -11,7 +11,7 @@ The current integration build uses MuJoCo `3.17.1.dev1007121963` from `https://p
 The consuming application owns prototype preparation, controls, initialization payloads, observations, reset policy, graph submission and maintenance scheduling. Newton's MuJoCo world operations own the native population composition:
 
 - `newton.worlds.WorldDirectory` owns world identities, generations, placement and admission: the world lifecycle. Its records (`WorldCommands`, `WorldResults`, `WorldDirectoryData`, ...) are Warp structs that task kernels read directly.
-- `warp.experimental.virtual_memory` owns mechanisms without simulation knowledge: `PagePool` (budgeted physical pages shared by every population), `Reservation` (stable virtual addresses), `Table` (typed W/C/D rows with published readiness, stream-ordered withdrawal and reclamation) and `TableTransfer` (validated row copies for initialization and compaction).
+- Newton's world storage owns `Table` (typed W/C/D rows with published readiness, device-checked stream-ordered withdrawal and non-blocking reclamation) and `TableTransfer` (validated row copies for initialization and compaction). It builds on `warp.experimental.virtual_memory`, which owns mechanisms without simulation knowledge: `PagePool` (budgeted physical pages shared by every population) and `Reservation` (address ranges that never move, with memory mapped behind their front).
 - Warp's capture core retains resources (`Graph.retain`), composes parallel branches (`wp.capture_parallel`) and binds declared counts to captured CUDA kernel nodes; it chooses no physics stages.
 - MJWarp owns numerical Data, defaults, alignment requirements and ordinary local scratch allocations. Algorithm-local records such as `SolverContext` remain inside their numerical stages. MJWarp imports neither Newton nor Warp's virtual memory module and has no storage, readiness, graph-binding or publication manager.
 - Newton owns the admitted feature subset, lifecycle ordering and storage admission. Native work and callbacks declare symbolic count operands directly; one Warp update point receives the exact W/C/D sources. Warp owns binding and replay resources.
@@ -28,8 +28,8 @@ All numerical stages allocate their own temporary arrays at their point of use.
 There is no `StepWork`, external numerical-context injection, or parallel scratch
 layout catalog. Warp records ordinary allocations with their exact symbolic
 operands. Newton owns no second native shape or field catalog. Numerical alignment
-checks remain with MJWarp; typed packing and accessible-range checks belong to Warp's
-`virtual_memory.Table`.
+checks remain with MJWarp; typed packing and accessible-range checks belong to Newton's
+world storage `Table`, and unmapped-memory checks on whole-array operations belong to Warp.
 
 Capture performs two startup recordings. The first is non-executable discovery:
 Warp supplies distinct, unmapped CUDA virtual addresses without committing maximum
