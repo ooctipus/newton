@@ -72,18 +72,30 @@ def incident_projection(data: ContactInput, body: int, art: int, row: int, point
 
 @wp.func
 def body_twist(data: ContactInput, body: int, art: int):
-    """``body``'s predicted twist (linear part first) about its tree's origin: its current motion columns times the
-    frozen incident velocity (the predictor's ``v_hat``) over the coordinates its response mask sets, in ascending
-    order; zero off a tree. A held contact row's incident velocity and its bodies' turn over the hold read it
-    (:func:`twist_incident`, ``contact_row_turn``)."""
+    """``body``'s predicted twist (linear part first) about its tree's origin, formed once a substep
+    (:func:`body_twists`); zero off a tree. A held contact row's incident velocity and its bodies' turn over the hold
+    read it (:func:`twist_incident`, ``contact_row_turn``)."""
     twist = wp.spatial_vector()
     if art >= 0 and body >= 0:
+        twist = data.twist[body]
+    return twist
+
+
+@wp.kernel(enable_backward=False)
+def body_twists(data: ContactInput, body_to_articulation: wp.array[int]):
+    """Each body's predicted twist into ``data.twist``, once a substep that holds its rows, before the one writer reads
+    it (:func:`body_twist`): its current motion columns times the frozen incident velocity (the predictor's ``v_hat``)
+    over the coordinates its response mask sets, in ascending order."""
+    body = wp.tid()
+    art = body_to_articulation[body]
+    twist = wp.spatial_vector()
+    if art >= 0:
         mask = data.body_mask[body]
         first = data.dof_start[art]
         for dof in range(data.response_dofs[art]):
             if (mask & (wp.uint32(1) << wp.uint32(dof))) != wp.uint32(0):
                 twist += data.motion[first + dof] * data.incident[first + dof]
-    return twist
+    data.twist[body] = twist
 
 
 @wp.func

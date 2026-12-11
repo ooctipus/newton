@@ -68,6 +68,8 @@ CONTACT_INPUT = (
         "max_depenetration_velocity", wp.float32, ("body",), owner="laws", attr="rigid_body_max_depenetration_velocity"
     ),
     Field("incident", wp.float32, ("dof",), attr="v_hat"),
+    # Each body's predicted twist, formed once a substep that holds its rows (row_build.body_twists).
+    Field("twist", wp.spatial_vector, ("body",), attr="body_twist"),
     # The row law.
     Field("dt", wp.float32, owner="step"),  # the step's values, given to bind() directly
     Field("speculative_scale", wp.float32, owner="options", attr="contact_speculative_scale"),

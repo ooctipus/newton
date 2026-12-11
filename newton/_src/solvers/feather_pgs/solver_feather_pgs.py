@@ -63,6 +63,9 @@ DOF_WORK = FieldGroup(
 )
 """Per-DOF velocity work vectors."""
 
+BODY_WORK = FieldGroup(Field("body_twist", wp.spatial_vector, ("body",)))
+"""Each body's predicted twist (``v_hat``'s), formed once a substep that holds its rows (:func:`.row_build.body_twists`)."""
+
 STAGE3_SNAPSHOTS = FieldGroup(
     Field("_debug_stage3_qd_work", wp.float32, ("dof",)),
     Field("_debug_stage3_joint_qdd", wp.float32, ("dof",)),
@@ -1022,6 +1025,7 @@ class SolverFeatherPGS(SolverBase):
         )
         if model.joint_count:
             arrays.allocate(DOF_WORK, dof=model.joint_dof_count)
+            arrays.allocate(BODY_WORK, body=bodies)
             # Stage-3 snapshots for external NaN dumpers, which read their values
             # by these names: None unless opted in.
             if self.options.diagnostics.snapshots:
@@ -1030,6 +1034,7 @@ class SolverFeatherPGS(SolverBase):
                 arrays.release(STAGE3_SNAPSHOTS)
         else:
             arrays.release(DOF_WORK)
+            arrays.release(BODY_WORK)
             arrays.release(STAGE3_SNAPSHOTS)
 
         # The tree factor's mass-update mask, compact inverse mass, body inertia records and articulation origins.

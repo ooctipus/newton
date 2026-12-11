@@ -34,7 +34,7 @@ from ...exceptions import NewtonWarning
 from ...geometry.flags import ShapeFlags
 from ...sim import Contacts, Model, State
 from ...sim.enums import JointType
-from . import field_group, host_index, prefix_rows, walk_rows
+from . import field_group, host_index, prefix_rows, row_build, walk_rows
 from .contact_input import ContactInput
 from .contact_input import bind as bind_contact_input
 from .device_preludes import lane_group
@@ -965,6 +965,14 @@ class RowLaws:
             solver.sweep.writer_records,
             solver.sweep.writer_arrivals,
         ]
+        if rows_held and rest:
+            # Each body's predicted twist once, which every held row of the substep reads (row_build.body_twist).
+            wp.launch(
+                row_build.body_twists,
+                dim=max(int(model.body_count), 1),
+                inputs=[contact_input, solver.forest.body_to_articulation],
+                device=model.device,
+            )
         wp.launch(
             walk_rows.writer_kernel(solver, part),
             dim=(solver.forest.world_count, lanes),
