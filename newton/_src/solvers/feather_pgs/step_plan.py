@@ -672,7 +672,12 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s4, "join_patches", True, (patch_build, "join")),
         (s4, "bound_topology", True, (laws, "bound_topology", solver, CONTACTS, ROWS_HELD)),
         (s4, "write_topology_rows", topology is not None, (STEP, "beside", topology, *walk, WRITE_TOPOLOGY)),
-        (s4, "write_contacts", True, (laws, "write_contacts", solver, STATE_IN, factor, CONTACTS, DT, route.producer)),
+        (
+            s4,
+            "write_contacts",
+            True,
+            (laws, "write_contacts", solver, STATE_IN, factor, CONTACTS, DT, route.producer, ROWS_HELD),
+        ),
         # The free bodies' run (their contacts) where a colored world holds one.
         (s4, "bound_free_body_contacts", run, (laws, "bound_free_body_contacts", solver)),
         (

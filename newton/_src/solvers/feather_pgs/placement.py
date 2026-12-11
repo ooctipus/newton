@@ -325,6 +325,8 @@ def _take_runs(
     slot_counter: wp.array2d[int],
     capacity: int,
     lanes: int,
+    hold: int,
+    world_held: wp.array[int],
     # outputs
     first: wp.array[int],
     diag: wp.array2d[float],
@@ -333,9 +335,11 @@ def _take_runs(
 ):
     """Take each world whose rows run in the arena (``run_of``, the reservation's claim, or kept while it holds its
     slots) to its run, right after the reservation: the run is its first line, where its contact rows are written,
-    and its contact rows' diagonals are zeroed there for the one writer's sums. Its topology rows follow before the
-    one writer walks the rest (:func:`_move_topology`). ``lanes`` lanes a world striding over its rows
-    (:func:`.warm_start.row_lanes`: a few worlds of many rows spread them over the GPU).
+    and its contact rows' diagonals are zeroed there for the one writer's sums, but on a substep that holds a world's
+    rows (``hold``, :func:`.step_plan.row_life`, where the world keeps its contacts' slots, ``world_held``): a held row
+    keeps the diagonal the substep that formed it left. Its topology rows follow before the one writer walks the rest
+    (:func:`_move_topology`). ``lanes`` lanes a world striding over its rows (:func:`.warm_start.row_lanes`: a few
+    worlds of many rows spread them over the GPU).
 
     The first thread is the arena's record's one writer: the high water of the lines the reservation's claims reached
     (``arena_cursor[0]``) and the claims it refused (``arena_cursor[1]``, counted anew), in the pinned record the host
@@ -350,6 +354,8 @@ def _take_runs(
         return
     if lane == 0:
         first[world] = run
+    if hold != 0 and world_held[world] != 0:
+        return
     count = wp.min(slot_counter[0, world], capacity)
     for row in range(topology_rows[world] + lane, count, lanes):
         diag[run, row] = 0.0
@@ -1495,16 +1501,24 @@ class Placement:
         self.arena_cursor = wp.zeros(2, dtype=wp.int32, device=model.device)
         self._run_fields = None
 
-    def take_runs(self) -> None:
-        """After the reservation, take each world whose rows run in the arena to its run (:func:`_take_runs`): none
-        without an arena."""
+    def take_runs(self, rows_held: bool) -> None:
+        """After the reservation, take each world whose rows run in the arena to its run (:func:`_take_runs`), its
+        held rows' diagonals kept on a substep that holds them (``rows_held``): none without an arena."""
         if not self.arena_lines or not self.forest.world_count:
             return
         lanes = row_lanes(self.forest.world_count, int(self.dense_max_constraints), self.model.device)
         wp.launch(
             _take_runs,
             dim=(self.forest.world_count, lanes),
-            inputs=[self.world_run, self.topology_rows, self.row_slot_counter, int(self.dense_max_constraints), lanes],
+            inputs=[
+                self.world_run,
+                self.topology_rows,
+                self.row_slot_counter,
+                int(self.dense_max_constraints),
+                lanes,
+                int(rows_held),
+                self.world_held,
+            ],
             outputs=[self.dense_first, self.diag, self.arena_cursor, self.arena_record],
             device=self.model.device,
         )

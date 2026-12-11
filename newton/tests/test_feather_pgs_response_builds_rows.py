@@ -5,6 +5,7 @@
 by the dynamics' mass matrix, and the records the rows' writers store.
 """
 
+import contextlib
 import unittest
 from unittest import mock
 
@@ -391,35 +392,44 @@ class TestHeldDenseRows(unittest.TestCase):
     def test_held_box_lands_on_a_line_without_records(self):
         """A free 1 kg box dropped from 0.5 m (2.9 m/s at the ground), one collision pass a 1/60 s step of four
         substeps, the warm start carrying its contacts' impulses, its rows held (a row life of 2 and 4) on a line
-        whose dense rows keep no records: it lands as rows formed every substep land it. A held row keeps the diagonal
-        the substep that formed it left; were it cleared, the row would sit out its held substeps while the carried
-        impulse acted alone, and the box would leave the ground (1.7 m/s at life 2, 6.5 m/s at life 4)."""
+        whose dense rows keep no records: it lands as rows formed every substep land it, on its own line and in a run
+        of the arena (lines of four rows, which its contact rows pass, :func:`.placement._take_runs`). A held row keeps
+        the diagonal the substep that formed it left; were it cleared, the row would sit out its held substeps while
+        the carried impulse acted alone, and the box would leave the ground (1.7 m/s at life 2, 6.5 m/s at life 4)."""
         import newton  # noqa: PLC0415
+        from newton._src.solvers.feather_pgs import placement as placement_module  # noqa: PLC0415
 
-        for life in (2, 4):
-            builder = newton.ModelBuilder()
-            builder.add_ground_plane()
-            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()))
-            shape = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.6, gap=0.01)
-            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=shape)
-            model = builder.finalize(device=DEVICE)
-            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
-            solver = newton.solvers.SolverFeatherPGS(
-                model, substeps=4, pgs_iterations=4, pins=newton.solvers.SolverFeatherPGS.Pins(row_life=life)
-            )
-            placement = solver.placement
-            self.assertFalse(placement.writes_records and placement.record_first == 0, "no dense row keeps a record")
-            contacts = pipeline.contacts()
-            state, out, control = model.state(), model.state(), model.control()
-            rise = 0.0
-            for _ in range(30):
-                pipeline.collide(state, contacts)
-                state.clear_forces()
-                solver.step(state, out, control, contacts, 1.0 / 60.0)
-                state, out = out, state
-                rise = max(rise, float(state.body_qd.numpy()[0][2]))
-            with self.subTest(life=life):
-                self.assertLess(rise, 0.05, "the box must not leave the ground")
+        for arena in (False, True):
+            for life in (2, 4):
+                lines = mock.patch.object(placement_module, "LINE_QUANTUM", 4) if arena else contextlib.nullcontext()
+                with lines:
+                    builder = newton.ModelBuilder()
+                    builder.add_ground_plane()
+                    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()))
+                    shape = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.6, gap=0.01)
+                    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=shape)
+                    model = builder.finalize(device=DEVICE)
+                    pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+                    solver = newton.solvers.SolverFeatherPGS(
+                        model, substeps=4, pgs_iterations=4, pins=newton.solvers.SolverFeatherPGS.Pins(row_life=life)
+                    )
+                    placement = solver.placement
+                    self.assertFalse(
+                        placement.writes_records and placement.record_first == 0, "no dense row keeps a record"
+                    )
+                    contacts = pipeline.contacts()
+                    state, out, control = model.state(), model.state(), model.control()
+                    rise = 0.0
+                    for _ in range(30):
+                        pipeline.collide(state, contacts)
+                        state.clear_forces()
+                        solver.step(state, out, control, contacts, 1.0 / 60.0)
+                        state, out = out, state
+                        rise = max(rise, float(state.body_qd.numpy()[0][2]))
+                with self.subTest(arena=arena, life=life):
+                    ran = int(solver.placement.arena_record.numpy()[0]) > 0
+                    self.assertEqual(ran, arena, "the box's rows run in the arena exactly where its line is short")
+                    self.assertLess(rise, 0.05, "the box must not leave the ground")
 
 
 class TestLineImpulses(unittest.TestCase):

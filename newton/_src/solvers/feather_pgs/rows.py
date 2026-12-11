@@ -694,7 +694,7 @@ class RowLaws:
         )
 
     def write_contacts(
-        self, solver, state_in: State, state_aug: State, contacts: Contacts, dt: float, producer: str
+        self, solver, state_in: State, state_aug: State, contacts: Contacts, dt: float, producer: str, rows_held: bool
     ) -> None:
         """The contact rows' slots, after the joint families: the dense rows' unit sources (the one writer's seeds) and
         the free bodies' slots (their writer's, :meth:`write_free_bodies`).
@@ -706,6 +706,8 @@ class RowLaws:
             contacts: The step's contacts, or ``None``.
             dt: The step size.
             producer: The route's producer of the contact rows (:attr:`.route_table.RouteRow.producer`), from the plan.
+            rows_held: Whether the substep holds the rows (:func:`.step_plan.row_life`): a world that keeps its
+                contacts' slots keeps its held rows' diagonals in its run (:meth:`.placement.Placement.take_runs`).
         """
         model = solver.model
         max_constraints = solver.placement.dense_max_constraints
@@ -821,7 +823,7 @@ class RowLaws:
                 block_dim=lanes if warps > 1 else RESERVE_BLOCK,
             )
             # Each world whose rows run in the arena to its run (its topology rows follow before the writer's rest).
-            placement.take_runs()
+            placement.take_runs(rows_held)
 
     def bound_free_body_contacts(self, solver) -> None:
         """Record where the free bodies' contact rows end in their run (staged with the run,
