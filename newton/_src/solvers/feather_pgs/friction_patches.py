@@ -168,6 +168,11 @@ class FrictionPatches:
     body B to body A, as its rows see it) is the carrier's negated record (its own pair order), 0 its record; -1
     where a side of the pair is articulated, whose rows keep their own normals. Empty where no body of the model is
     free: no contact then holds one, and none is written or read."""
+    impulse: wp.array[wp.vec3]
+    """Each carrier's friction impulse at a new frame's build, its rows' start after the collision pass (the warm
+    start's gather, :func:`.warm_start.gather_carried_contacts`): its two tangent rows' and its spin row's, the stored
+    anchor's its region took (:func:`_settle_region`), zero for a region that took none. Written with the record of
+    every contact a new frame's record gives friction rows."""
 
 
 PATCH_ROW_LAW = (
@@ -246,10 +251,11 @@ def patch_spin_row(law: PatchRowLaw, c: int, mu: float, authored: float):
 
 @wp.struct
 class StoredAnchor:
-    """A stored anchor's history, what the next build's anchor gates and carry read of it, in one 96-byte record a slot
-    (three whole sectors): its normal and displacement in body a's frame at the stored pose, its anchors and surface
-    witnesses in their bodies' frames, its twist, and the fixed part its gates compare (friction coefficients, body a,
-    shapes). The store writes it whole for each anchor it keeps, a sparse set of the frame's slots."""
+    """A stored anchor's history, what the next build's anchor gates and carry read of it, in one 112-byte record a
+    slot: its normal and displacement in body a's frame at the stored pose, its anchors and surface witnesses in their
+    bodies' frames, its twist, its friction's last impulse (the force on body a in body a's frame and the spin row's
+    impulse), and the fixed part its gates compare (friction coefficients, body a, shapes). The store writes it whole
+    for each anchor it keeps, a sparse set of the frame's slots."""
 
     normal: wp.vec3
     displacement: wp.vec3
@@ -258,6 +264,8 @@ class StoredAnchor:
     surface_a: wp.vec3
     surface_b: wp.vec3
     twist: float
+    impulse: wp.vec3
+    spin: float
     mu: wp.vec2
     body_a: int
     shape_a: int
@@ -1347,6 +1355,11 @@ def _settle_region(
         error = _carried_displacement(q, stored.body_a, stored.displacement, stored.normal, n)
         error += _pose_motion(q, previous_q, a, pa) - _pose_motion(q, previous_q, b, pa)
         error -= n * wp.dot(error, n)
+    # The friction's last impulse travels with its anchor: the force on body a, turned into the current tangent plane.
+    force = wp.vec3(0.0)
+    if chosen >= 0:
+        force = _carried_displacement(q, stored.body_a, stored.impulse, stored.normal, n)
+        force -= n * wp.dot(force, n)
     stored_error = error
     if a >= 0:
         stored_error = wp.transform_vector(wp.transform_inverse(q[a]), error)
@@ -1370,6 +1383,8 @@ def _settle_region(
     t0, t1 = contact_tangent_basis(n)
     if (frame.normal_word[c] & 1) != 0:
         error = -error
+        force = -force
+    patches.impulse[c] = wp.vec3(wp.dot(t0, force), wp.dot(t1, force), stored.spin)
     record = FrictionRecord()
     record.point = pa
     record.weight = wp.where(carry_only != 0, 0.0, 1.0)
@@ -2019,11 +2034,14 @@ def _store_contact(
     prev: _PatchFrame,
     previous_world: wp.array[int],
     previous_q: wp.array[wp.transform],
+    friction: wp.vec4,
 ):
-    """Carry contact history and input poses, independent of solver velocity passes. A ``carried`` build (a held
-    frame's) kept the frame's sorted index, which the store after the frame's earlier build already holds. It also
-    kept the record's fixed part (bodies, shapes, owner, friction coefficients: a held frame never rewrites them), which
-    the last store holds where it kept the slot's anchor (``prev.valid``), so a held slot stores it only otherwise.
+    """Carry contact history and input poses, independent of solver velocity passes, and the anchor's ``friction``
+    impulse (:func:`_finish_contact`: the force on body a, stored in body a's frame, and the spin row's). A ``carried``
+    build (a held frame's) kept the frame's sorted index, which the store after the frame's earlier build already
+    holds. It also kept the record's fixed part (bodies, shapes, owner, friction coefficients: a held frame never
+    rewrites them), which the last store holds where it kept the slot's anchor (``prev.valid``), so a held slot
+    stores it only otherwise.
 
     The slot's record is read whole before any of it is written: a read after a write to an array that may alias it
     waits for its own load, so a copy that interleaves them pays a memory latency a field."""
@@ -2087,9 +2105,13 @@ def _store_contact(
     prev.pressured[c] = pressured
     if pressured != 0:
         prev.pressure[c] = pressure
+    force = wp.vec3(friction[0], friction[1], friction[2])
     if a >= 0:
         normal = wp.transform_vector(wp.transform_inverse(pose_a), normal)
+        force = wp.transform_vector(wp.transform_inverse(pose_a), force)
     stored.normal = normal
+    stored.impulse = force
+    stored.spin = friction[3]
     prev.stored[c] = stored
     if fixed == 0:
         prev.body_b[c] = b
@@ -2228,6 +2250,7 @@ class _FrictionPatchState:
         self._view_rows = pool.rows(
             (
                 ContactField("next_contact", wp.int32, -1),
+                ContactField("impulse", wp.vec3),
                 *((ContactField("carrier", wp.int32, -1),) if region_normals else ()),
             ),
             on_rows=self._on_view_rows,
@@ -2961,7 +2984,9 @@ def _finish_contact(
     slip: wp.vec3,
 ):
     """Record the region's centre of pressure and release saturated anchors with tangential motion: the surfaces'
-    relative motion, the bodies' less the surfaces' own ``slip`` (:func:`_surface_slip`).
+    relative motion, the bodies' less the surfaces' own ``slip`` (:func:`_surface_slip`). Return the region's
+    friction impulse, which its anchor stores (:func:`_store_contact`): the force on body a in world coordinates and
+    the spin row's impulse (zero without friction rows).
 
     The tolerance is relative to geometry and timestep. Merely resting at the
     Coulomb limit does not prove sliding, so it must not erase static history.
@@ -2973,10 +2998,10 @@ def _finish_contact(
         # A speculative region cannot accumulate a spring while unsupported
         # and apply that error when it later lands (common on curved meshes).
         frame.valid[c] = 0
-        return
+        return wp.vec4(0.0)
     if slots_needed[c] < 3:
         # Friction was filtered, but its normal rows still prove support.
-        return
+        return wp.vec4(0.0)
     n = frame.normal[c]
     t0, t1 = contact_tangent_basis(n)
     if (frame.normal_word[c] & 1) != 0:
@@ -3013,8 +3038,11 @@ def _finish_contact(
     # Check opposing motion to distinguish slipping from impending slip. The anchor saturates on the ball of the pair
     # and the spin row, not on the pair's disk; tangential slip releases it, and opposing spin its twist alone.
     spin = float(0.0)
-    if slots_needed[c] > 3 and mu[w, s + 3] > 0.0:
-        spin = impulses[w, s + 3] / mu[w, s + 3]
+    spin_impulse = float(0.0)
+    if slots_needed[c] > 3:
+        spin_impulse = impulses[w, s + 3]
+        if mu[w, s + 3] > 0.0:
+            spin = spin_impulse / mu[w, s + 3]
     tangent_load = float(0.0)
     if mu[w, s + 1] > 0.0:
         tangent_load = wp.length(tangent) / mu[w, s + 1]
@@ -3032,6 +3060,7 @@ def _finish_contact(
                 # The spin slips: the twist at the step's end is zero. The next build adds this step's turn from the
                 # stored pose, so the stored twist cancels it, as a released anchor carries no slip.
                 frame.twist[c] = _pose_twist(q_out, q, b, frame.normal[c]) - _pose_twist(q_out, q, a, frame.normal[c])
+    return wp.vec4(tangent[0], tangent[1], tangent[2], spin_impulse)
 
 
 @wp.kernel(enable_backward=False)
@@ -3082,6 +3111,7 @@ def _finish_frame(
     carried = extent[_CARRY_EXTENT]
     finishing = routes.enabled[0] + routes.enabled[1] + routes.enabled[2] != 0
     for c in range(thread, extent[0], threads):
+        friction = wp.vec4(0.0)
         if finishing and frame.valid[c] != 0:
             slip = _surface_slip(surface_velocity, frame, c)
             route = _contact_route(routes, slot, path, c)
@@ -3091,7 +3121,7 @@ def _finish_frame(
                 parents = _route_parents(routes, route)
                 mu = _route_mu(routes, route)
                 impulses = _route_impulses(routes, route)
-                _finish_contact(
+                friction = _finish_contact(
                     c,
                     frame,
                     patches,
@@ -3113,7 +3143,7 @@ def _finish_frame(
             if frame.valid[c] != 0 and surface_velocity.shape[0] > 0:
                 _surface_travel(c, frame, q, slip, dt)
         if moves == 0 or carried == 0:
-            _store_contact(c, carried, q, body_world, frame, prev, previous_world, previous_q)
+            _store_contact(c, carried, q, body_world, frame, prev, previous_world, previous_q, friction)
 
 
 @wp.kernel(enable_backward=False)

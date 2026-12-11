@@ -21,7 +21,7 @@ from newton._src.solvers.feather_pgs.warm_start import (
     ContactCarry,
     carry_contacts,
     carry_wrench,
-    gather_carried_normals,
+    gather_carried_contacts,
     prepare_world_impulses,
 )
 from newton.tests import feather_pgs_scenes
@@ -192,24 +192,34 @@ def gather_rows(
     kept=False,
     stiffness=None,
     damping=0.0,
+    held=None,
+    slots_needed=None,
+    taken=None,
     device="cpu",
 ):
     """Carry a step's contacts (:func:`carry_of`), then launch the one identity gather over the next step's contacts,
     at ``current_slots`` of world 0's line (either row class: one row index), and return the line it seeded. ``kept``:
     the next step keeps the carried step's contact set (a substep of the same collision pass). The contacts touch
     between static shapes (gap zero) at :data:`GATHER_DT`, rows at the contact law's push-out, or material rows of
-    spring ``stiffness`` and dashpot ``damping``."""
+    spring ``stiffness`` and dashpot ``damping``. ``held``: the line as the clear left it in a world that holds its
+    contacts' slots (its contact rows kept, each contact's rows ``slots_needed``); else the world holds none and the
+    line starts at zero. ``taken``: each contact's friction impulse its region took with its stored anchor (the
+    patch view's ``impulse``; zero by default), which a step after a collision pass starts its friction rows from."""
     n = len(current_slots)
     patches = FrictionPatches()
     patches.record = wp.zeros(n, dtype=FrictionRecord, device=device)
+    patches.impulse = wp.array(taken if taken is not None else [[0.0] * 3] * n, dtype=wp.vec3, device=device)
     law = PatchRowLaw()
     law.patches = patches
     material = {}
     if stiffness is not None:
         material = {"material": 1, "stiffness": [stiffness] * n, "damping": [damping] * n}
     impulses = wp.zeros((1, len(current_types)), dtype=wp.float32, device=device)
+    if held is not None:
+        impulses = wp.array([held], dtype=wp.float32, device=device)
+    material["slots_needed"] = slots_needed if slots_needed is not None else [1] * n
     wp.launch(
-        gather_carried_normals,
+        gather_carried_contacts,
         dim=n,
         inputs=[
             field_group.upload(
@@ -226,6 +236,7 @@ def gather_rows(
             carry_of(prev_impulses, prev_types, prev_slots, device),
             row_lines(device),
             wp.array([1], dtype=wp.int32, device=device),  # world 0 acts: its contacts' slots hold their normal rows
+            wp.array([int(held is not None)], dtype=wp.int32, device=device),
             step_clock(dt_scale, device),
             # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
             field_group.upload(
@@ -256,29 +267,80 @@ def gather_rows(
 
 
 class TestFeatherPGSIdentityWarmstartKernel(unittest.TestCase):
-    def test_noncontact_dense_cache_is_cold_initialized(self):
-        """The dense initializer preserves no row without an identity contract."""
-        impulses = wp.array([[1.0, 2.0, 3.0, 4.0]], dtype=wp.float32, device="cpu")
+    def _clear(self, keep, held, acts):
+        """The clear of one world's line of 6 rows, 2 topology rows then 4 contact rows, and of its free run of 2 rows
+        from body base 6, under ``keep`` in a world that ``held`` its contacts' slots and whose rows ``acts``."""
+        impulses = wp.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], dtype=wp.float32, device="cpu")
         wp.launch(
             prepare_world_impulses,
             dim=(1, 2),
             inputs=[
                 row_lines("cpu"),
-                wp.array([4], dtype=wp.int32, device="cpu"),
-                4,
-                wp.zeros(1, dtype=wp.int32, device="cpu"),
-                wp.full(1, 4, dtype=wp.int32, device="cpu"),
-                0,
+                wp.array([6], dtype=wp.int32, device="cpu"),
+                6,
+                wp.array([2], dtype=wp.int32, device="cpu"),
+                wp.full(1, 6, dtype=wp.int32, device="cpu"),
+                2,
+                int(keep),
+                wp.array([int(held)], dtype=wp.int32, device="cpu"),
+                wp.array([2], dtype=wp.int32, device="cpu"),
+                wp.array([int(acts)], dtype=wp.int32, device="cpu"),
                 2,
             ],
             outputs=[impulses],
             device="cpu",
         )
-        np.testing.assert_array_equal(impulses.numpy()[0], np.zeros(4, dtype=np.float32))
+        return impulses.numpy()[0]
 
-    def test_only_normals_carry(self):
-        """The gather seeds each matched contact's normal row; every friction row starts cold, also where the contact
-        held the same pair last step, and no neighbour's tangent lands in another contact's span."""
+    def test_noncontact_dense_cache_is_cold_initialized(self):
+        """The initializer preserves no row without an identity contract: every live row of a world that does not hold
+        its contacts' slots, or whose rows cannot act, or without the warm start, starts at zero."""
+        for keep, held, acts in ((False, True, True), (True, False, True), (True, True, False)):
+            np.testing.assert_array_equal(self._clear(keep, held, acts), np.zeros(8, dtype=np.float32))
+
+    def test_held_world_keeps_its_contact_rows(self):
+        """Under the warm start a world that holds its contacts' slots and acts keeps its contact rows' impulses, both
+        classes', and clears its topology rows."""
+        np.testing.assert_array_equal(self._clear(True, True, True), [0.0, 0.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+
+    def test_held_world_carries_its_friction(self):
+        """In a world that holds its contacts' slots the gather writes each normal row from the carry and leaves its
+        friction and spin rows as the last step left them (a value that is not finite: zero)."""
+        c, f = ROW_CONTACT, ROW_FRICTION
+        got = gather_rows(
+            prev_impulses=[11.0, 22.0, 33.0, 44.0, 55.0],
+            prev_types=[c, f, f, f, c],
+            prev_slots=[0, 4],
+            current_types=[c, f, f, f, c],
+            current_slots=[0, 4],
+            match_indices=[-1, -1],
+            kept=True,
+            held=[11.0, 22.0, float("nan"), 44.0, 55.0],
+            slots_needed=[4, 1],
+        )
+        np.testing.assert_array_equal(got, [*carried([11.0]), 22.0, 0.0, 44.0, *carried([55.0])])
+
+    def test_new_pass_takes_the_anchors_friction(self):
+        """After a collision pass a contact with friction rows starts them from the impulse its region took with its
+        stored anchor, at the step clock's ratio; a contact without friction rows takes none."""
+        c, f = ROW_CONTACT, ROW_FRICTION
+        got = gather_rows(
+            prev_impulses=[11.0, 0.0, 0.0, 0.0, 55.0],
+            prev_types=[c, f, f, f, c],
+            prev_slots=[0, 4],
+            current_types=[c, f, f, f, c],
+            current_slots=[0, 4],
+            match_indices=[0, 1],
+            dt_scale=2.0,
+            slots_needed=[4, 1],
+            taken=[[1.0, -2.0, 3.0], [7.0, 7.0, 7.0]],
+        )
+        np.testing.assert_array_equal(got, carried([11.0, 1.0, -2.0, 3.0, 55.0], ratio=2.0))
+
+    def test_only_normals_carry_across_passes(self):
+        """After a collision pass the gather seeds each matched contact's normal row from the carry, and no
+        neighbour's tangent lands in another contact's span: the friction rows start from their region's anchor
+        alone (none here)."""
         c, f = ROW_CONTACT, ROW_FRICTION
 
         # Both contacts keep their spans (3 rows each): the normals carry, the pairs do not.

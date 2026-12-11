@@ -76,15 +76,42 @@ CONTACT_OMEGA_DT = math.pi
 """A dense contact row's spring ``w``: the substep's Nyquist frequency times the substep."""
 
 
-def contact_omega_dt(free: bool, substeps: int) -> float:
+def contact_omega_dt(free: bool, substeps: int, sweeps: int) -> float:
     """A contact row class's spring ``w`` (its angular frequency times the substep): a dense row's (a contact that
     touches a multi-body tree, the reference solver's reduced-coordinate contact) the substep's Nyquist ``pi``; a
-    free-body row's (its maximal-coordinate contact) at most twice the rate its gaps are measured, one collision pass a
-    step of ``substeps``: ``min(pi, 4 pi / substeps)``. A free body's push-out past that rate would act on a gap the
-    substeps only extrapolate, and pumps the impulses of a chain's contradicting link contacts."""
+    free-body row's (its maximal-coordinate contact) the least of ``pi``, twice the rate its gaps are measured (one
+    collision pass a step of ``substeps``: ``4 pi / substeps``) and the stiffest spring ``sweeps`` Gauss-Seidel
+    sweeps a substep keep stable under the warm start. A free body's push-out past the pass's rate would act on a gap
+    the substeps only extrapolate, and pumps the impulses of a chain's contradicting link contacts.
+
+    The sweeps' bound (the reference solver's ``contact_spring_omega_dt``, without relax sweeps): a warm-started row
+    keeps ``r = (1 / (1 + g))^sweeps`` of its carried impulse over a substep's sweeps and pushes ``beta`` of its gap
+    out (:func:`contact_spring`); along a structure's slowest modes the substep grows the motion unless
+    ``beta r <= 1 - r`` (:func:`.warm_start.carry_share`). It binds below 8 sweeps (4 sweeps ``0.691 pi``, 6
+    ``0.861 pi``). Measured on a 26-card house at 4 sweeps: past the bound it falls in 2 of 8 runs with cold
+    friction and rings at ~58 Hz with carried friction; at the bound it falls in none of 8 with either.
+
+    Dense rows keep ``pi`` at any sweep count, although their sweeps have slow modes too (a tree stance's four-foot
+    load split settles slowly at 2 sweeps with carried friction): the ragdoll piles' contacts are dense rows, and
+    the soft law's rest depth goes as ``g / beta`` (``pi`` 0.101, ``0.691 pi`` 0.212, ``0.471 pi`` 0.457). Measured
+    under the bound: the 4k ragdoll pile's depth p99 0.483 against 0.230 mm at 4 sweeps and 0.987 against 0.227 at 2,
+    and the 64-ragdoll fall's impact speed p99 6.51 m/s against 5.95 (the 16-sweep solve's 5.90)."""
     if not free:
         return CONTACT_OMEGA_DT
-    return min(CONTACT_OMEGA_DT, 4.0 * math.pi / max(int(substeps), 1))
+    sweeps = max(int(sweeps), 1)
+
+    def stable(w: float) -> bool:
+        beta, _, weight = contact_spring(w)
+        return weight**sweeps * (1.0 + beta) <= 1.0
+
+    w = min(CONTACT_OMEGA_DT, 4.0 * math.pi / max(int(substeps), 1))
+    if stable(w):
+        return w
+    lo, hi = 0.0, w
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if stable(mid) else (lo, mid)
+    return lo
 
 
 def contact_spring(omega_dt: float) -> tuple[float, float, float]:

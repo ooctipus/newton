@@ -1567,10 +1567,10 @@ def seed_lanes(classes: tuple[WalkClass, ...], device) -> int:
 
 @functools.cache
 def walk_seed_kernel(classes: tuple[WalkClass, ...], release: bool, refreshed: bool) -> wp.Kernel:
-    """The warm start's seed, ``du = sum_i Z_i lambda_i`` over the carried contact normals, of every walking tree
+    """The warm start's seed, ``du = sum_i Z_i lambda_i`` over the carried contact rows, of every walking tree
     (``arts``), a group of ``lanes`` lanes a tree (:func:`seed_lanes`): by linearity, ``L^-1 P`` of the generalized
     force the carried impulses put on the tree, each body's summed wrench (``wrench``: :data:`CARRY_UNIT` integers a
-    joint, ``(f, t)`` at the body's frame, :func:`.warm_start.gather_carried_normals`) walked up its root path by the
+    joint, ``(f, t)`` at the body's frame, :func:`.warm_start.gather_carried_contacts`) walked up its root path by the
     rows' own walk (``WALK_ROW``, the step's geometry as a row's seed takes it, ``refreshed`` as the factor), then the
     release where a tree can slip (``release``). It writes into :attr:`WalkTrees.du`, from which every sweep starts."""
     from ..device_preludes import lane_group  # noqa: PLC0415

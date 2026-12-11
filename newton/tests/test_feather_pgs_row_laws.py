@@ -652,6 +652,22 @@ def test_joint_limit_side_matches_limit_rows(test, device):
 class TestFeatherPGSRowLaws(unittest.TestCase):
     """The row-rhs producers against the row laws they compose."""
 
+    def test_free_contact_spring_by_sweeps(self):
+        """A free contact row's spring is the stiffest the sweeps keep stable under the warm start (``beta r <= 1 -
+        r``): the reference solver's documented values (its 4 + 1 sweeps' 0.780 pi is 5 sweeps here, no relax), pi
+        from 8 sweeps, never past the pass's rate; a dense row keeps pi at any sweep count (the ragdoll piles' tree
+        contacts rest 2-4x deeper under the bound, :func:`.row_laws.contact_omega_dt`)."""
+        pi = np.pi
+        for sweeps, bound in ((1, 0.318), (2, 0.471), (4, 0.691), (5, 0.780), (6, 0.861)):
+            w = row_laws.contact_omega_dt(True, 1, sweeps)
+            self.assertAlmostEqual(w / pi, bound, places=3)
+            for scale, stable in ((1.0, True), (1.001, False)):
+                beta, _, weight = row_laws.contact_spring(w * scale)
+                self.assertEqual(weight**sweeps * (1.0 + beta) <= 1.0, stable)
+        self.assertEqual(row_laws.contact_omega_dt(True, 1, 8), pi)
+        self.assertEqual(row_laws.contact_omega_dt(True, 8, 4), 0.5 * pi)
+        self.assertEqual(row_laws.contact_omega_dt(False, 1, 2), pi)
+
 
 register_device_tests(TestFeatherPGSRowLaws, globals())
 

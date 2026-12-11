@@ -164,9 +164,12 @@ class SolverFeatherPGS(SolverBase):
     Where the collision pipeline gives contacts identity (``contact_matching="latest"`` or ``"sticky"``: each contact
     matched to one of its last pass), each contact's normal row starts the step from the share of its last normal
     impulse its row law keeps stable, ``1 / (1 + dt rho)`` with ``rho`` the rate its law undoes it at (the whole
-    impulse, a material contact's its spring's share; :func:`.warm_start.carry_share`); fresh contacts, friction rows and every other row start cold, and contacts without identity
-    start every step cold. The solver takes the identity from the model's collision pipeline at construction, and a
-    step whose contacts differ in it plans the step anew (outside graph capture; under capture it raises).
+    impulse, a material contact's its spring's share; :func:`.warm_start.carry_share`), and its friction and spin rows
+    from their last impulses: kept in place on a substep that holds the pass's contacts, and after a collision pass from
+    the impulse their region took with its stored anchor (:func:`.warm_start.gather_carried_contacts`); fresh contacts
+    and every other row start cold, and contacts without identity start every step cold. The solver takes the identity
+    from the model's collision pipeline at construction, and a step whose contacts differ in it plans the step anew
+    (outside graph capture; under capture it raises).
 
     Construction chooses each world's owners, factors, rows and sweeps from the
     model's topology, the options and the device's resources (never by timing);
@@ -279,9 +282,9 @@ class SolverFeatherPGS(SolverBase):
                 step's contacts: one collision pass. What the pass decides (the contacts' friction regions) is decided
                 once; each substep integrates from the last one's state, under the step's control and applied wrenches
                 (``state_in.body_f``). A step that collides each time takes 1. The free-body contact rows' spring is at
-                most twice the pass's rate, ``min(pi, 4 pi / substeps)`` times the substep
-                (:func:`.row_laws.contact_omega_dt`). The step's substeps decide how long a contact row lives
-                (:func:`.step_plan.row_life`). Must be positive. Defaults to 1.
+                most twice the pass's rate, ``min(pi, 4 pi / substeps)`` times the substep, and at most what
+                ``pgs_iterations`` sweeps keep stable (:func:`.row_laws.contact_omega_dt`). The step's substeps decide
+                how long a contact row lives (:func:`.step_plan.row_life`). Must be positive. Defaults to 1.
             contact_row_turn (float, optional): The turn [rad] a held tree contact row's bodies may make over the
                 hold. A tree's row holds its whole walked response (its tree's coordinates), exact only at the
                 configuration that formed it: on a substep that holds the rows, a row whose bodies' predicted angular

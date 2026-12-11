@@ -118,11 +118,13 @@ def _external_forces(force: wp.array[wp.spatial_vector]):
     force[body] = wp.spatial_vector(0.03, -0.02, -0.07, 0.002, -0.003, 0.001)
 
 
-def step(case):
+def step(case, collide: bool = True):
+    """Step the case once: a collision pass first where ``collide``, else a substep that shares the last pass."""
     model, solver, state, out, control, pipeline, contacts = case
     state.clear_forces()
     wp.launch(_external_forces, dim=model.body_count, inputs=[state.body_f], device=model.device)
-    pipeline.collide(state, contacts)
+    if collide:
+        pipeline.collide(state, contacts)
     solver.step(state, out, control, contacts, DT)
     for field in STATE_FIELDS:
         wp.copy(getattr(state, field), getattr(out, field))

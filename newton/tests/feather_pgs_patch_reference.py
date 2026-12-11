@@ -313,8 +313,10 @@ def _store_history(
     prev: _PatchFrame,
     previous_world: wp.array[int],
     previous_q: wp.array[wp.transform],
+    friction: wp.array[wp.vec4],
 ):
-    """Carry contact history and input poses, independent of solver velocity passes."""
+    """Carry contact history and input poses, independent of solver velocity passes, and each anchor's finished
+    friction impulse (``friction``: the force on body a in world coordinates and the spin row's)."""
     c = wp.tid()
     if c < previous_q.shape[0]:
         previous_q[c] = q[c]
@@ -332,10 +334,14 @@ def _store_history(
     if frame.valid[c] == 0:
         return
     normal = frame.normal[c]
+    force = wp.vec3(friction[c][0], friction[c][1], friction[c][2])
     if frame.body_a[c] >= 0:
         normal = wp.transform_vector(wp.transform_inverse(q[frame.body_a[c]]), normal)
+        force = wp.transform_vector(wp.transform_inverse(q[frame.body_a[c]]), force)
     stored = StoredAnchor()
     stored.normal = normal
+    stored.impulse = force
+    stored.spin = friction[c][3]
     stored.displacement = frame.displacement[c]
     stored.anchor_a = frame.anchor_a[c]
     stored.anchor_b = frame.anchor_b[c]
@@ -428,6 +434,7 @@ def finish_patch_impulses(
     impulses: wp.array2d[float],
     dt: float,
     first: wp.array[int],
+    friction: wp.array[wp.vec4],
 ):
     """Cache solved friction and release saturated anchors with slip, one launch per route over the whole capacity:
     the contact's finish is the module's (the one-wrench law). A contact without rows (capacity rejection) keeps its
@@ -435,7 +442,7 @@ def finish_patch_impulses(
     c = wp.tid()
     if c >= count[0] or frame.valid[c] == 0 or slot[c] < 0 or path[c] != route:
         return
-    _finish_contact(
+    friction[c] = _finish_contact(
         c,
         frame,
         patches,
@@ -490,6 +497,9 @@ class ReferencePatches:
         self.view.record = wp.zeros(capacity, dtype=FrictionRecord, device=device)
         self.view.next_contact = wp.full(capacity, -1, dtype=int, device=device)
         self.view.carrier = wp.full(capacity, -1, dtype=wp.int32, device=device)
+        self.view.impulse = wp.zeros(capacity, dtype=wp.vec3, device=device)
+        # Each anchor's finished friction impulse, which the store keeps.
+        self.friction = wp.zeros(capacity, dtype=wp.vec4, device=device)
         self.body_world = model.body_world
         self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
         self.update_geometry(model)
@@ -662,6 +672,7 @@ class ReferencePatches:
                 self.previous,
                 self.previous_world,
                 self.previous_q,
+                self.friction,
             ],
             device=state.body_q.device,
         )
@@ -681,6 +692,7 @@ class ReferencePatches:
         if contacts is None:
             self.previous.valid.zero_()
             return
+        self.friction.zero_()
         for route, parents, mu, impulses, first in routes:
             wp.launch(
                 finish_patch_impulses,
@@ -703,6 +715,7 @@ class ReferencePatches:
                     impulses,
                     dt,
                     first,
+                    self.friction,
                 ],
                 device=world.device,
             )

@@ -60,7 +60,7 @@ from .warm_start import (
     bind_carry,
     carry_contacts,
     forget_carried_contacts,
-    gather_carried_normals,
+    gather_carried_contacts,
     reset_world_impulses,
     row_lanes,
 )
@@ -195,8 +195,8 @@ class Sweep:
         # Every sweep compiles the exit law and the policy's readout.
         self.policy = SolvePolicy(readout=options.diagnostics.solve_readout)
         self.readout = SolveReadoutRecord(self.policy)
-        # The warm start carries contacts' normal impulses: its gather sums each body's carried wrench (a joint's six
-        # integers, warm_start.gather_carried_normals), which the seed pass walks into the walk's du.
+        # The warm start carries contacts' impulses: its gather sums each body's carried wrench (a joint's six
+        # integers, warm_start.gather_carried_contacts), which the seed pass walks into the walk's du.
         self.carried = bool(options.contact_identity)
         self.carried_wrench = (
             wp.zeros((max(int(model.joint_count), 1), 6), dtype=wp.int64, device=model.device) if self.carried else None
@@ -1083,12 +1083,13 @@ class Sweep:
         )
 
     def warm_start(self, solver, state_in, contacts, dt: float) -> None:
-        """The impulses' start under the warm start: the rows' clear (:meth:`.placement.Placement.prepare_impulses`),
-        then the previous step's normal impulses gathered by contact identity into both row classes' normal rows and
-        their bodies' carried wrenches, one launch over the contacts (:func:`.warm_start.gather_carried_normals`): by the
-        contacts' own index where the step keeps the last step's contact set (the friction patches' word, which the row
-        pass decided), else by their match index."""
-        self.placement.prepare_impulses()
+        """The impulses' start under the warm start: the rows' clear (:meth:`.placement.Placement.prepare_impulses`,
+        which keeps the contact rows of a world that holds its contacts' slots), then the previous step's normal
+        impulses gathered by contact identity into both row classes' normal rows and, with the friction a held world
+        kept, their bodies' carried wrenches, one launch over the contacts (:func:`.warm_start.gather_carried_contacts`):
+        by the contacts' own index where the step keeps the last step's contact set (the friction patches' word, which
+        the row pass decided), else by their match index."""
+        self.placement.prepare_impulses(keep=True)
         # The sweeps' change starts here: zero, then the carried contacts' response (the seed pass, after the gather).
         if self.leaves:
             self.factor.walk_view().du.zero_()
@@ -1098,11 +1099,11 @@ class Sweep:
             self.factor.seed(self.carried_wrench)
 
     def _gather(self, solver, state_in, contacts, dt: float) -> None:
-        """The warm start's gather (:func:`.warm_start.gather_carried_normals`) over the step's contacts."""
+        """The warm start's gather (:func:`.warm_start.gather_carried_contacts`) over the step's contacts."""
         placement = self.placement
         pool = placement.contact_pool
         pool.launch(
-            gather_carried_normals,
+            gather_carried_contacts,
             pool.launch_rows(),
             inputs=[
                 bind_contact_routes(placement, contacts),
@@ -1111,6 +1112,7 @@ class Sweep:
                 bind_carry(placement),
                 placement.dense_first,
                 placement.world_acts,
+                placement.world_held,
                 # Carried support impulses are proportional to dt: the step clock rescales them.
                 self.factor.clock,
                 bind_contact_input(solver, state_in, self.factor, contacts, dt),

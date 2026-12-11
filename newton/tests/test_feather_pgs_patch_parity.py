@@ -349,11 +349,13 @@ class TestFeatherPGSPatchParity(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "hold 8 and 16 contact slots"):
             assert_history_close(small, large)
 
-    def test_warm_start_seeds_no_friction(self):
-        """Start every warm-started sweep from the carried normals and cold friction rows.
+    def test_warm_start_carries_friction(self):
+        """Start every warm-started sweep from the carried normals, and its friction and spin rows where the last
+        substep left them: in place on a substep that shares the pass, after a collision pass from the impulse the
+        region's stored anchor carried (turned with the bodies; the first pass has none).
 
-        Under the friction law the anchors' displacement is the friction's history: the warm-started dense split
-        stance seeds its matched normals, and every friction and spin row starts the sweep at zero.
+        The friction's anchor moves its rows' target and its carried impulse the sweeps' start (:mod:`.warm_start`):
+        the warm-started dense split stance seeds its matched normals and starts its friction from the last impulses.
         """
         case = sparse_scene.make_case(
             False,
@@ -364,20 +366,33 @@ class TestFeatherPGSPatchParity(unittest.TestCase):
         )
         solver = case[1]
         # On the sweep's class: a capacity's growth plans the step anew with a sweep of its own.
-        starts, dispatch = [], type(solver.sweep).solve
+        starts, ends, dispatch = [], [], type(solver.sweep).solve
 
         def recorded(sweep, *args, **kwargs):
-            starts.append((solver.placement.impulses.numpy().copy(), solver.placement.row_type.numpy().copy()))
-            return dispatch(sweep, *args, **kwargs)
+            placement = solver.placement
+            starts.append((placement.impulses.numpy().copy(), placement.row_type.numpy().copy()))
+            result = dispatch(sweep, *args, **kwargs)
+            ends.append(placement.impulses.numpy().copy())
+            return result
 
+        passes = (True, False, True, False, False)
         with mock.patch.object(type(solver.sweep), "solve", recorded):
-            for _ in range(4):
-                sparse_scene.step(case)
-        self.assertEqual(len(starts), 4)
-        for impulses, types in starts:
+            for collide in passes:
+                sparse_scene.step(case, collide)
+        self.assertEqual(len(starts), len(passes))
+        for k, (collide, (impulses, types)) in enumerate(zip(passes, starts, strict=True)):
             friction = (types == ROW_FRICTION) | (types == ROW_TORSION)
             self.assertTrue(np.any(friction))
-            np.testing.assert_array_equal(impulses[friction], 0.0)
+            if k == 0:
+                np.testing.assert_array_equal(impulses[friction], 0.0)
+                continue
+            last = ends[k - 1][friction]
+            self.assertTrue(np.any(last != 0.0))
+            if collide:
+                scale = float(np.abs(last).max())
+                np.testing.assert_allclose(impulses[friction], last, rtol=0.0, atol=1.0e-2 * scale)
+            else:
+                np.testing.assert_array_equal(impulses[friction], last)
         # The stance's normals carry from the second step on.
         for impulses, types in starts[1:]:
             self.assertGreater(float(impulses[types == ROW_CONTACT].sum()), 0.0)

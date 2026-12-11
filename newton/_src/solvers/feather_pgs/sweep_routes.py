@@ -291,8 +291,9 @@ ROW_PLACES = (
 
 
 GROUP_KINDS = (ROW_CONTACT, ROW_FRICTION, ROW_TORSION)
-"""The kinds of a grouped world's group rows: its contact rows. The claim takes a world whose groups hold every row past
-its topology rows (:func:`.sweep_levels.claim_worlds`), and a group's rows are its body pairs' contacts
+"""The contact rows' kinds (normal, friction, spin): a grouped world's group rows, and the rows whose carried impulses
+the warm start's seed holds (:func:`.factor.walk.walk_seed_kernel`). The claim takes a world whose groups hold every row
+past its topology rows (:func:`.sweep_levels.claim_worlds`), and a group's rows are its body pairs' contacts
 (:class:`.row_slots.RowGroups`)."""
 
 WINDOW_AHEAD = 3
@@ -2831,10 +2832,12 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     thread, threads = ("tid", "(int)blockDim.x") if block else ("lane", "STRIDE")
     seed = ""
     if seeded:
-        # The closed loop's kept rows, row by row on the first warp; the carried contacts are the walk's du already.
+        # The closed loop's kept rows, row by row on the first warp; the carried contacts' rows, normal, friction and
+        # spin (GROUP_KINDS), are the walk's du already (the gather's wrenches, warm_start.gather_carried_contacts).
         impulse = dense.peek("i")
         if sweep.carried:
-            impulse = f"(({dense.kind('i')}) == {ROW_CONTACT} ? 0.0f : {impulse})"
+            contact = " || ".join(f"({dense.kind('i')}) == {kind}" for kind in GROUP_KINDS)
+            impulse = f"(({contact}) ? 0.0f : {impulse})"
         kept = impulse_seed(
             "m_dense",
             impulse,

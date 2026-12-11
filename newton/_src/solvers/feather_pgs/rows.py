@@ -266,9 +266,10 @@ class RowLaws:
         laws.effective_restitution_velocity_threshold = (
             options.restitution_velocity_threshold if options.enable_restitution else np.finfo(np.float32).max
         )
-        # The free-body contact rows' spring, by its class's rule (.row_laws.contact_omega_dt); the dense rows' is the
-        # module's constant. Its push-out, relative compliance and weight (.row_laws.contact_spring).
-        laws.free_contact_omega_dt = contact_omega_dt(True, options.substeps)
+        # The free-body contact rows' spring, by its class's rule (.row_laws.contact_omega_dt: the pass's rate and the
+        # sweeps' bound); the dense rows' is the module's constant. Its push-out, relative compliance and weight
+        # (.row_laws.contact_spring).
+        laws.free_contact_omega_dt = contact_omega_dt(True, options.substeps, options.pgs_iterations)
         laws.free_contact_spring = wp.vec3(*contact_spring(laws.free_contact_omega_dt))
 
         # The rigid bodies' depenetration caps.
