@@ -27,6 +27,7 @@ from ...core.memory import Buffer, Staging, built_for
 from . import kernel_template
 from .device_preludes import VirtualLanes, substitute
 from .factor.walk import WALK_FRAME, WALK_LINK, walk_prelude, walk_row_prelude, walk_tables
+from .free_laws import FREE_LAW
 from .kernel_template import Dispatch
 from .law_source import law_preludes
 from .response_operator import Lanes, TransposedResponse, WalkedRows
@@ -238,7 +239,7 @@ def parallel_source(tier: TierSweep) -> tuple[str, Staging]:
     walk = ()
     if emit:
         # The walk last, as the general sweep declares it (sweep_routes.mf_gs_source).
-        walk = (walk_prelude(walk_tables(classes), 1, classes_half(classes)), walk_row_prelude(1))
+        walk = (FREE_LAW.prelude(), walk_prelude(walk_tables(classes), 1, classes_half(classes)), walk_row_prelude(1))
     lanes = device_lanes(tier.device_arch)
     return tier.native(body, lanes=lanes, group=NT, ring=bool(linked_rows), rows=row_preludes, walks=walk), staging
 

@@ -20,6 +20,7 @@ from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton._src.solvers.feather_pgs.tree_kinetic_layout import TreeLayout
 from newton._src.solvers.feather_pgs.tree_plan import TreePlan
 from newton._src.solvers.feather_pgs.tree_scan import WalkClass
+from newton.tests.test_feather_pgs_cache_validity import _groups
 from newton.tests.test_feather_pgs_mixed_tree_free_body import _build
 
 # A packed, warp-sized fixed-root tree: the switch changes every kernel built for it.
@@ -190,11 +191,12 @@ class TestTreeKernelSwitches(unittest.TestCase):
             with _switches(solver, clocked):
                 owners[clocked] = HeldTree(solver, solver.spec.classes.held)
             self.assertEqual(owners[clocked].clocked, clocked)
-            for group in owners[clocked].groups:
+            # The tree groups (the free bodies' group, free_bodies.FreeBodies, launches no clocked kernel).
+            for group in _groups(owners[clocked]):
                 self.assertEqual(group.clocked, clocked)
         # Outside the patch: the owners keep what they read at construction.
         self.assertIsNotNone(getattr(solver, "_stage_clocks", None))
-        for default, clocked in zip(owners[False].groups, owners[True].groups, strict=True):
+        for default, clocked in zip(_groups(owners[False]), _groups(owners[True]), strict=True):
             self.assertEqual(clocked.layout, default.layout)
             for kernel in ("repair_kernel", "finish_kernel", "predictor_kernel", "one_predictor_kernel"):
                 with self.subTest(layout=default.layout.root_families, kernel=kernel):
@@ -241,7 +243,8 @@ class TestTreeKernelSwitches(unittest.TestCase):
         newton.eval_fk(model, output.joint_q, output.joint_qd, published)
         np.testing.assert_allclose(output.body_q.numpy(), published.body_q.numpy(), atol=2e-6)
         np.testing.assert_allclose(output.body_qd.numpy(), published.body_qd.numpy(), atol=2e-5)
-        for group in owner.groups:
+        # The tree groups' factor status; the free bodies' group holds no factor.
+        for group in _groups(owner):
             np.testing.assert_array_equal(group.data.status.numpy(), 0)
 
 

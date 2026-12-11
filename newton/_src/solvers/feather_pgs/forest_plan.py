@@ -253,6 +253,10 @@ class ForestPlan:
     response (its welded bodies follow its root)."""
     response_dof_count: np.ndarray
     """Each articulation's response coordinates: its tree coordinates, none where prescribed."""
+    free_body_host: np.ndarray
+    """Each articulation that is a free body: a free rigid body that responds (:attr:`is_free_rigid_host`, not
+    prescribed), welded composites included. Its factor is its words (:data:`.factor.walk.free_words`), its integrate
+    the free class's (:mod:`.free_bodies`) or, in a world the forest takes, its forest's."""
 
     # Articulations (device).
     prescribed_articulation: wp.array | None
@@ -479,6 +483,7 @@ def _articulations(plan, model, kinematic_dof_mask, free_root, linked):
         "response_free_rigid_body_indices": response_free_rigid_body_indices,
         "prescribed_articulation_host": prescribed,
         "response_dof_count": response_dof_count,
+        "free_body_host": (is_free_rigid != 0) & (response_dof_count == 6),
         "articulation_joint_end_host": articulation_joint_end,
     }
     for name, array in arrays.items():

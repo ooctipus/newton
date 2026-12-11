@@ -41,6 +41,7 @@ import warp as wp
 from .device_preludes import CPU_MATH, substitute
 from .factor.walk import WalkTrees, walk_enter_kernel, walk_prelude, walk_row_prelude, walk_tables
 from .field_group import Field, FieldGroup, SolverArrays, bind, struct, values
+from .free_laws import FREE_LAW
 from .friction_patches import patch_normal_load
 from .kernel_template import Dispatch, KernelTemplate, items
 from .law_source import law_preludes
@@ -372,7 +373,13 @@ def seeded_class(dofs: int, response: tuple, frame: tuple, classes: tuple, mater
             norm += Zi[d] * Zi[d];
         }}
         diag.data[(size_t)world * diag.shape[1] + i] = norm + cfm;""",
-        (CPU_MATH, *law_preludes(ROW_LAW), walk_prelude(tables, 1, classes_half(classes)), walk_row_prelude(1)),
+        (
+            CPU_MATH,
+            *law_preludes(ROW_LAW),
+            FREE_LAW.prelude(),
+            walk_prelude(tables, 1, classes_half(classes)),
+            walk_row_prelude(1),
+        ),
         EMITTED,
     )
 

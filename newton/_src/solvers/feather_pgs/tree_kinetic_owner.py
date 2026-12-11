@@ -39,6 +39,17 @@ _FRAME_FIELDS = ("joint_X_p", "joint_X_c")
 _MAPPING_FIELDS = ("group_to_art", "art_to_world", "art_dof_start", "free_root_joint_indices")
 
 
+def publish_twists(solver, arts) -> None:
+    """Register articulations ``arts`` as ones whose predictor publishes its bodies' predicted twists
+    (``solver._predicted_twist``, allocated by the first publisher): a contact's verdict reads them where every
+    responding tree's is published (:meth:`.placement.Placement.hold_acts`)."""
+    if getattr(solver, "_predicted_twist", None) is None:
+        model = solver.model
+        solver._predicted_twist = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
+        solver._predicted_twist_arts_host = np.zeros(model.articulation_count, np.int32)
+    solver._predicted_twist_arts_host[np.asarray(arts, np.int64).reshape(-1)] = 1
+
+
 def proof_runs(flags) -> bool:
     """Whether a held-tree group's ``validate_model`` runs its proof for a notification's flags.
 
@@ -171,10 +182,7 @@ class TreeKineticState:
         # The rest law's state a word a slot, which the end of substep in one launch holds by (finish).
         self._asleep = None if solver.sleep is None else solver.sleep.tree_asleep.flatten()
         if self.publishes_twists:
-            if getattr(solver, "_predicted_twist", None) is None:
-                solver._predicted_twist = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=device)
-                solver._predicted_twist_arts_host = np.zeros(model.articulation_count, np.int32)
-            solver._predicted_twist_arts_host[np.asarray(arts, np.int64).reshape(-1)] = 1
+            publish_twists(solver, arts)
         free = [r for r, is_free in enumerate(self.layout.free_roots) if is_free]
         free_root_local = root_locals[free] if free else np.zeros(1, np.int32)
         free_root_dof = (
@@ -260,6 +268,11 @@ class TreeKineticState:
             device,
             watched=_FRAME_FIELDS,
         )
+
+    @property
+    def kind(self) -> str:
+        """The group's kind, its plan's (:attr:`.held_tree.HeldGroupPlan.kind`), as every held group declares it."""
+        return self.sparse.kind
 
     def record(self) -> dict:
         """The group's record in the held tree's (``routes.held_tree.groups``)."""
@@ -392,9 +405,10 @@ class TreeKineticState:
         if not (self.clocked or self.prescribed or self.solver.options.diagnostics.audit):
             factor = self.solver.factor
             walking = getattr(factor, "walk_class_host", None)
+            words = layout.words_roots or (False,) * len(layout.roots)
             roots = tuple(
                 ()
-                if walking is None
+                if walking is None or words[r]
                 else tuple(sorted(int(k) for k in np.unique(walking[self._root_arts[:, r]]) if k >= 0))
                 for r in range(len(layout.roots))
             )
@@ -511,8 +525,10 @@ class TreeKineticState:
         factor, layout = self.solver.factor, self.layout
         walking = getattr(factor, "walk_class_host", None)
         classes = []
+        words = layout.words_roots or (False,) * len(layout.root_families)
         for r, family in enumerate(layout.root_families):
-            if family <= 0:
+            # A free body on its words holds no walk (the predictor's words case answers it).
+            if family <= 0 or words[r]:
                 classes.append(None)
                 continue
             arts = self._root_arts[:, r]
@@ -752,7 +768,14 @@ class TreeKineticState:
         none where it ends in the step's: the step's one leave and hold pass them."""
         if not self.ends_in_one():
             return np.zeros(0, np.int32), np.zeros(0, np.int32)
-        # Each group's coordinates, from its articulation's first on (the finish's: accelerations).
-        first = self.solver.forest.articulation_dof_start.numpy()[self.sparse.plan.group_to_art.numpy()]
+        # Each group's coordinates, from its articulation's first on (the finish's: accelerations), but its free bodies
+        # on their words (layout.words_roots): the step's leave and hold pass them.
+        forest = self.solver.forest
+        first = forest.articulation_dof_start.numpy()[self.sparse.plan.group_to_art.numpy()]
         dofs = (first[:, None] + np.arange(self.layout.dofs)).ravel()
-        return self._root_arts.ravel().astype(np.int32), dofs.astype(np.int32)
+        arts = self._root_arts.ravel().astype(np.int32)
+        words = arts[forest.free_body_host[arts]]
+        if words.size:
+            free = (forest.articulation_dof_start_host[words][:, None] + np.arange(6)).ravel()
+            dofs = dofs[~np.isin(dofs, free)]
+        return arts[~forest.free_body_host[arts]], dofs.astype(np.int32)

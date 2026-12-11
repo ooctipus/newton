@@ -972,7 +972,7 @@ class RowLaws:
             wp.launch(
                 row_build.body_twists,
                 dim=max(int(model.body_count), 1),
-                inputs=[contact_input, solver.forest.body_to_articulation],
+                inputs=[contact_input, solver.forest.body_to_articulation, solver.factor.walk_trees],
                 device=model.device,
             )
         wp.launch(

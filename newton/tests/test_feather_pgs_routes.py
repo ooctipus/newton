@@ -86,8 +86,13 @@ class TestRoutesSolveOneLaw(unittest.TestCase):
             converged = np.abs(results[regions, SWEEPS][0] - results[regions, SWEEPS // 2][0]).max()
             self.assertLess(converged, 1.0e-6 * speed, f"{scene.name}: route regions={regions} has not converged")
         (v_regions, l_regions), (v_rows, l_rows) = results[True, SWEEPS], results[False, SWEEPS]
-        # The motion: every body's twist, against the speed a step of gravity gives.
-        self.assertLess(np.abs(v_regions - v_rows).max(), 1.0e-5 * speed, f"{scene.name}: the routes' motions differ")
+        # The motion: every body's twist, against the speed a step of gravity gives, plus the rounding of the speeds
+        # the rows read: each route's velocity terms sum the bodies' float32 speeds, whose rounding (an eps of the
+        # largest speed a sum, a sum or two a route) its converged twist carries.
+        rounding = 4.0 * np.finfo(np.float32).eps * np.abs(v_rows).max()
+        self.assertLess(
+            np.abs(v_regions - v_rows).max(), 1.0e-5 * speed + rounding, f"{scene.name}: the routes' motions differ"
+        )
         # The loads: each world's normal impulse and friction impulse.
         scale = max(np.abs(l_rows).max(), 1.0e-12)
         np.testing.assert_allclose(l_regions, l_rows, rtol=0.0, atol=1.0e-4 * scale, err_msg=f"{scene.name}: loads")

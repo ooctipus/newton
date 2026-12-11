@@ -1606,6 +1606,10 @@ class WalkClass:
     half: tuple[int, ...] = ()
     """Each coordinate's column half (:data:`WALK_LINEAR`, :data:`WALK_ANGULAR`, or :data:`WALK_BOTH`, read from the
     record), compiled into the class's walk; empty: every coordinate's read from its record."""
+    words: bool = False
+    """Whether the class's trees are free bodies (:attr:`.forest_plan.ForestPlan.free_body_host`), each held as its
+    words (:data:`.free_laws.free_words`) in place of its records: the free class (:data:`.factor.walk.FREE_BODY_WALK`).
+    A tree of the same table that is not a free body (one a moving parent's loop closures hold) is another class."""
 
     def __post_init__(self):
         if len(self.first) != len(self.parent) + 1 or any(p >= b for b, p in enumerate(self.parent)):

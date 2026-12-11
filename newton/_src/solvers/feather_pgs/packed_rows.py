@@ -261,7 +261,9 @@ def row_classes(walks, art_class, art_world, world_count, joints, contact_body, 
     arts = np.flatnonzero(art_class >= 0)
     art, local = host_index.expand(end[arts] - start[arts])
     joint = start[arts][art] + local
-    endpoint = base[art_class[arts][art]] + local
+    # A free body's welded bodies ride on its root (its class walks the root alone): their endpoint is the root's.
+    cls = art_class[arts][art]
+    endpoint = base[cls] + np.minimum(local, np.diff(base)[cls] - 1)
     body_class = np.full(max(contact_body.size, 1), -1, dtype=np.int32)
     held = child[joint] >= 0
     body_class[child[joint][held]] = endpoint[held]

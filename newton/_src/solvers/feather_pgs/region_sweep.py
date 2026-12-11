@@ -76,8 +76,9 @@ from .device_preludes import (
     lane_sum,
     lane_sync,
 )
-from .factor.walk import FREE_BODY_WALK, WALK_COORDINATE, WalkTrees, leave_columns, walk_down_prelude
+from .factor.walk import WalkTrees
 from .field_group import SolverArrays
+from .free_laws import free_leave, free_twist
 from .friction_patches import PatchRowLaw, patch_friction_location
 from .projection_laws import friction_ball_metric
 from .region_laws import (
@@ -100,7 +101,6 @@ from .row_laws import ROW_CONTACT, ROW_TORSION, contact_restitution_rhs
 from .row_metadata import rhs_soft
 from .row_records import DenseRows, row_sides
 from .sweep_levels import level_pass
-from .tree_scan import indent_text
 
 REGION_IDLE = wp.constant(-2)
 """A region's state: it holds nothing."""
@@ -612,68 +612,45 @@ def add_closed_changes(
 # A free body's basis: its twist per unit of walk coordinates
 # ---------------------------------------------------------------------------------------------------------------------
 
-LEAVE_GROUP = 3
-"""The columns of a free body's leave (:func:`free_body_leaves`) walked together, a pass over its records each."""
-
-_LEAVES = dual_native(
-    f"""
-    const int d0 = walk.dof_start.data[art];
-    const float* data = walk.data.data + (size_t)d0 * {WALK_COORDINATE};
-    wp::spatial_matrix out;
-{indent_text(leave_columns(FREE_BODY_WALK, LEAVE_GROUP), 4)}
-    return out;
-""",
-    preludes=(walk_down_prelude((FREE_BODY_WALK,), ahead=0),),
-)
-
-
-@wp.func_native(_LEAVES)
-def free_body_leaves(walk: WalkTrees, art: int) -> wp.spatial_matrix:
-    """The leave of the free body ``art`` (a one-body tree, :data:`.factor.walk.FREE_BODY_WALK`) of each unit walk
-    coordinate ``m``: row ``m`` its six joint velocities, column ``m`` of ``P^T L^-T``. The walk's own steps, the
-    columns :data:`LEAVE_GROUP` a pass over the body's records (:func:`.factor.walk.leave_columns`)."""
-    ...
-
 
 @wp.kernel(enable_backward=False, module="unique")
 def free_body_basis(
     free_art: wp.array[int],
     walk: WalkTrees,
-    motion: wp.array[wp.spatial_vector],
     dof_start: wp.array[int],
     v_hat: wp.array[float],
     body_basis: wp.array2d[wp.spatial_vector],
     body_inertia: wp.array2d[wp.mat33],
     body_twist: wp.array[wp.spatial_vector],
 ):
-    """Each free body's basis: the twist about its origin (linear part first) a unit of each of its six walk
-    coordinates gives, ``T = S P^T L^-T`` (its motion columns ``S`` at the step's poses, the held factor's leave),
-    stored by twist component (``body_basis[f, j] . u`` is component ``j``); its inverse inertia about its origin
-    ``T T^T`` as three blocks (``vv``, ``vw``, ``ww``); and its predicted twist ``S v_hat``.
+    """Each free body's basis from its words (:data:`.factor.walk.free_words`): the twist about its origin (linear
+    part first) a unit of each of its six walk coordinates gives, ``T = S L^-T`` (:func:`.factor.walk.free_leave`,
+    :func:`.factor.walk.free_twist`), stored by twist component (``body_basis[f, j] . u`` is component ``j``); its
+    inverse inertia about its origin ``T T^T`` as three blocks (``vv``, ``vw``, ``ww``); and its predicted twist
+    ``S v_hat``.
 
     A wrench about the body's origin enters the walk's coordinates through the same basis (``u = T^T wrench``), which
-    is the whitened row ``L^-1 P J^T`` of that wrench: a region's rows need no walk of their own."""
+    is the whitened row ``L^-1 S^T J^T`` of that wrench: a region's rows need no walk of their own."""
     f = wp.tid()
     art = free_art[f]
     first = dof_start[art]
+    words = walk.words[art]
     T = wp.spatial_matrix()
-    predicted = wp.spatial_vector()
-    lefts = free_body_leaves(walk, art)
+    v = wp.spatial_vector()
     for m in range(6):
-        left = lefts[m]
-        column = wp.spatial_vector()
-        for k in range(6):
-            column += motion[first + k] * left[k]
+        unit = wp.spatial_vector()
+        unit[m] = 1.0
+        column = free_twist(words, free_leave(words, unit))
         for j in range(6):
             T[j, m] = column[j]
-        predicted += motion[first + m] * v_hat[first + m]
+        v[m] = v_hat[first + m]
     for j in range(6):
         body_basis[f, j] = wp.spatial_vector(T[j, 0], T[j, 1], T[j, 2], T[j, 3], T[j, 4], T[j, 5])
     A = T * wp.transpose(T)
     body_inertia[f, 0] = wp.mat33(A[0, 0], A[0, 1], A[0, 2], A[1, 0], A[1, 1], A[1, 2], A[2, 0], A[2, 1], A[2, 2])
     body_inertia[f, 1] = wp.mat33(A[0, 3], A[0, 4], A[0, 5], A[1, 3], A[1, 4], A[1, 5], A[2, 3], A[2, 4], A[2, 5])
     body_inertia[f, 2] = wp.mat33(A[3, 3], A[3, 4], A[3, 5], A[4, 3], A[4, 4], A[4, 5], A[5, 3], A[5, 4], A[5, 5])
-    body_twist[f] = predicted
+    body_twist[f] = free_twist(words, v)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2708,7 +2685,6 @@ class Regions:
             inputs=[
                 self.free_art,
                 self.factor.walk_view(),
-                self.factor.joint_S_s,
                 self.forest.articulation_dof_start,
                 v_hat,
             ],

@@ -31,6 +31,7 @@ from ...core.execution import Beside, Work, shape
 from ...core.host_unique import distinct
 from . import coordinate_trees, field_group, host_index
 from .device_proof import DeviceProof
+from .free_bodies import FreeBodies
 from .tree_kinetic_owner import TreeKineticState, proof_runs
 from .tree_kinetic_plan import index_tables, make_plan, one_table, tree_joints
 from .tree_kinetic_state import HELD_REGISTERS, GroupTrees, HeldResponse
@@ -190,8 +191,8 @@ class HeldGroupPlan:
     """
 
     kind: str
-    """``"sparse"``, ``"tree"``, ``"prescribed"``, ``"rest"``, ``"forest"`` or ``"coordinate"`` (the one-coordinate
-    class, :mod:`.coordinate_trees`)."""
+    """``"sparse"``, ``"tree"``, ``"prescribed"``, ``"rest"``, ``"forest"``, ``"coordinate"`` (the one-coordinate
+    class, :mod:`.coordinate_trees`) or ``"free"`` (the free class, :mod:`.free_bodies`): the held group's ``kind``."""
     key: tuple
     """The group's identity across classes, its kind's rank first: composed groups keep the builders' order."""
     trees: np.ndarray
@@ -379,6 +380,15 @@ def _size_groups(inputs, member, compact, coordinate) -> list:
     return groups
 
 
+def _free_group(inputs, member) -> tuple:
+    """The class's free bodies (:attr:`.forest_plan.ForestPlan.free_body_host`) as the free class's group
+    (:class:`.free_bodies.FreeBodies`): none where the class holds none."""
+    trees, places = _part(np.flatnonzero(member), member)
+    if not trees.size:
+        return ()
+    return (HeldGroupPlan("free", (6,), trees, places, None, 6, "words"),)
+
+
 def held_class(inputs, worlds, *, packed=None, compact=None, coordinate=None) -> HeldClass:
     """The held plan of the world class of ``worlds``, with the class plan's choices: the native sparse factor
     (``packed``, :class:`.class_plan.Packed`), the compact diagonal's size (``compact``) and its family as the
@@ -391,11 +401,28 @@ def held_class(inputs, worlds, *, packed=None, compact=None, coordinate=None) ->
     """
     forest = inputs.forest
     member = np.isin(forest.articulation_world, worlds)
+    # A world the forest takes keeps its one-body free bodies (roots on their words, integrated by the forest's
+    # launches); the free class holds the welded composites and the free bodies of the classes no forest holds.
+    free = member & forest.free_body_host
+    joints = forest.articulation_joint_end_host - inputs.model.articulation_start.numpy()[:-1]
+    composite = free & (joints > 1)
+    override = inputs.pins.grouping
+    whole = (
+        None
+        if coordinate is not None or packed is not None
+        else _forest_families(inputs, worlds, member & ~composite, compact)
+    )
+    if whole is not None and (forest_default(whole, compact) if override is None else override == "forest"):
+        reason = "A world the forest takes keeps its one-body free bodies on their words."
+        return HeldClass(
+            worlds, "forest", reason, (_forest_group(inputs, *whole, compact), *_free_group(inputs, composite))
+        )
+    member &= ~free
+    free = _free_group(inputs, free)
     if packed is not None:
         trees, places = _part(forest.group_to_art_host[packed.size], member)
         group = HeldGroupPlan("sparse", (0,), trees, places, operator_metadata(packed.plan), response="sparse")
-        return HeldClass(worlds, "sparse", None, (group,) if trees.size else ())
-    override = inputs.pins.grouping
+        return HeldClass(worlds, "sparse", None, ((group,) if trees.size else ()) + free)
     forest_layout = None if coordinate is not None else _forest_families(inputs, worlds, member, compact)
     if override is not None:
         wants = override == "forest"
@@ -407,7 +434,7 @@ def held_class(inputs, worlds, *, packed=None, compact=None, coordinate=None) ->
             if override is not None
             else "Default: a prescribed root and no diagonal-mass family make one group per world cheaper."
         )
-        return HeldClass(worlds, "forest", reason, (_forest_group(inputs, *forest_layout, compact),))
+        return HeldClass(worlds, "forest", reason, (_forest_group(inputs, *forest_layout, compact), *free))
     if wants and coordinate is not None:
         reason = "The one-coordinate class owns the compact diagonal family, so no group spans a world."
     elif wants:
@@ -419,7 +446,7 @@ def held_class(inputs, worlds, *, packed=None, compact=None, coordinate=None) ->
             "Default: per-size groups (the layout admits no forest, has no prescribed root, or has a "
             "diagonal-mass family the forest applies at a loss)."
         )
-    return HeldClass(worlds, "per_size", reason, tuple(_size_groups(inputs, member, compact, coordinate)))
+    return HeldClass(worlds, "per_size", reason, (*_size_groups(inputs, member, compact, coordinate), *free))
 
 
 def forest_default(layout, compact) -> bool:
@@ -516,6 +543,8 @@ class HeldGroup:
         forest = group.kind == "forest"
         self.forest_arts = group.trees if forest else None
         self.root_families = group.root_families
+        # A forest's roots that are free bodies (forest_plan's free_body_host): roots on their words.
+        self.words_roots = tuple(bool(v) for v in solver.forest.free_body_host[group.trees[0]]) if forest else ()
         group_to_art = wp.array(group.trees[:, 0].copy() if forest else group.trees, dtype=int, device=device)
         self.plan = bind_group_trees(solver, group.host, group_to_art)
         self.families = self._families(group)
@@ -589,6 +618,9 @@ class HeldTree:
             self._proof = DeviceProof(list(self._coverage_arrays()), solver.model.device)
         self.groups = []
         for group in plan.groups:
+            if group.kind == "free":
+                self.groups.append(FreeBodies(solver, group))
+                continue
             if group.kind == "coordinate":
                 # A tree group's proof holds the model topology, the joint axes and art_to_world and watches the joint
                 # frames, and the coverage proof every size's group map, so the one-coordinate class needs no proof of
@@ -624,7 +656,7 @@ class HeldTree:
         narrow = [False] * len(self.groups)
         if found.cuda:
             for i, group in enumerate(self.groups):
-                if group is not self.coordinate_trees:
+                if hasattr(group, "layout"):
                     layout = group.layout
                     launch = shape(
                         Work(group.group_count, lanes=layout.lanes, block=layout.block, registers=HELD_REGISTERS), found

@@ -11,10 +11,22 @@ import warp as wp
 import newton
 from newton._src.core import memory
 from newton._src.solvers.feather_pgs import tree_kinetic_state
+from newton._src.solvers.feather_pgs.free_bodies import FreeBodies
 from newton._src.solvers.feather_pgs.held_tree import HeldTree
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton.tests.feather_pgs_law_harness import recomputing
 from newton.tests.feather_pgs_patch_parity import assert_history_close
+
+
+def _trees(owner):
+    """The held tree's tree groups: every group but the free class's (FreeBodies), which holds no cache."""
+    return [group for group in owner.groups if not isinstance(group, FreeBodies)]
+
+
+def _dofs(owner):
+    """Each group's coordinates a tree, the free class's six included, sorted."""
+    return sorted(group.size if isinstance(group, FreeBodies) else group.layout.dofs for group in owner.groups)
+
 
 DT = 1.0 / 240.0
 # PGS iterations of the parity subtests.
@@ -249,12 +261,14 @@ def _rollout(
     pgs_iterations=None,
     observe=None,
     coordinate=None,
+    wrench=None,
 ):
     """Roll out a scene and return the solver, its owner, the body pose trajectory and the final twists.
 
     ``pgs_iterations`` defaults to :data:`PATCH_PARITY_ITERATIONS`. ``observe`` is called after every step with the
     solver and its contacts. ``coordinate=False`` pins the star to the held tree (``star='held'``); otherwise the
-    cabinet's drawers take the held-tree owner's one-coordinate class.
+    cabinet's drawers take the held-tree owner's one-coordinate class. ``wrench``: each body's external wrench
+    (``body_f``) every step.
     """
     if pgs_iterations is None:
         pgs_iterations = PATCH_PARITY_ITERATIONS
@@ -318,6 +332,8 @@ def _rollout(
             solver.notify_state_changed(tray_articulations)
         pipeline.collide(states[0], contacts)
         states[0].clear_forces()
+        if wrench is not None:
+            states[0].body_f.assign(wrench)
         solver.step(states[0], states[1], control, contacts, DT)
         states.reverse()
         if observe is not None:
@@ -355,9 +371,9 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         self.assertTrue(plain_solver.forest.has_free_rigid_bodies)
         owner_solver, owner, cached, cached_qd = _rollout(model, owner=True)
         self.assertIsInstance(owner, HeldTree)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [3, 6])
-        self.assertEqual(sorted(group.layout.bodies for group in owner.groups), [1, 4])
-        self.assertTrue(any(group.layout.root_dofs == 6 for group in owner.groups))
+        self.assertEqual(_dofs(owner), [3, 6])
+        self.assertEqual([group.layout.bodies for group in _trees(owner)], [4])
+        self.assertTrue(any(isinstance(group, FreeBodies) for group in owner.groups))
         self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
         # Same physics through both routes: poses within a tenth of a millimetre after 120 steps.
         np.testing.assert_allclose(cached[:, :, :3], plain[:, :, :3], atol=1.0e-4, rtol=0.0)
@@ -367,7 +383,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         final = cached[-1].reshape(model.world_count, -1, 7)
         self.assertTrue(np.all(final[:, 4, 2] > 0.04))
         self.assertTrue(np.all(final[:, 1, 2] > 0.2))
-        self.assertEqual(int(owner.groups[0].status.numpy().sum()), 0)
+        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in _trees(owner))), 0)
         self._assert_patch_history(plain_solver, owner_solver)
 
     def test_multi_coordinate_descendant_joints_are_owned(self):
@@ -376,7 +392,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         _plain_solver, _plain_owner, plain, plain_qd = _rollout(model, owner=False)
         _owner_solver, owner, cached, cached_qd = _rollout(model, owner=True)
         self.assertIsInstance(owner, HeldTree)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [4, 6])
+        self.assertEqual(_dofs(owner), [4, 6])
         self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
         np.testing.assert_allclose(cached[:, :, :3], plain[:, :, :3], atol=1.0e-4, rtol=0.0)
         np.testing.assert_allclose(cached[:, :, 3:], plain[:, :, 3:], atol=1.0e-4, rtol=0.0)
@@ -402,6 +418,46 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         np.testing.assert_allclose(cached[:, :, 3:], plain[:, :, 3:], atol=1.0e-4, rtol=0.0)
         np.testing.assert_allclose(cached_qd, plain_qd, atol=2.0e-3, rtol=0.0)
 
+    def test_forest_free_body_answers_a_wrench(self):
+        """A box the forest holds as a free body on its words answers an external wrench as the free class does: its
+        force stays at its centre of mass and projects on its coordinates' axes (the force half's words case)."""
+        model = _build(wp.get_device("cuda:0"), prescribed=True)
+        wrench = np.zeros((model.body_count, 6), dtype=np.float32)
+        boxes = np.arange(model.world_count) * (model.body_count // model.world_count) + 4
+        wrench[boxes] = (3.0, -2.0, 4.0, 0.05, 0.02, -0.04)
+        _free_solver, free_owner, free, free_qd = _rollout(model, owner=True, wrench=wrench)
+        self.assertTrue(any(isinstance(group, FreeBodies) for group in free_owner.groups))
+        _rollout.forest = True
+        try:
+            _forest_solver, owner, cached, cached_qd = _rollout(model, owner=True, wrench=wrench)
+        finally:
+            _rollout.forest = False
+        self.assertEqual(len(owner.groups), 1)
+        self.assertEqual(owner.groups[0].layout.words_roots, (False, True, False))
+        self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
+        np.testing.assert_allclose(cached[:, :, :3], free[:, :, :3], atol=1.0e-4, rtol=0.0)
+        np.testing.assert_allclose(cached[:, :, 3:], free[:, :, 3:], atol=1.0e-4, rtol=0.0)
+        np.testing.assert_allclose(cached_qd, free_qd, atol=2.0e-3, rtol=0.0)
+
+    def test_forest_free_body_rests_held(self):
+        """A box the forest holds on its words rests under the rest law: asleep, the step's hold keeps its solved
+        velocity zero, so its pose holds."""
+        model = _build(wp.get_device("cuda:0"), prescribed=False)
+        boxes = np.arange(model.world_count) * (model.body_count // model.world_count) + 4
+        _rollout.forest = True
+        try:
+            _solver, owner, cached, _cached_qd = _rollout(
+                model, owner=True, steps=240, swing_joint=1 << 20, attrs={"sleep_velocity_threshold": 0.05}
+            )
+        finally:
+            _rollout.forest = False
+        self.assertEqual(len(owner.groups), 1)
+        self.assertIn(True, owner.groups[0].layout.words_roots)
+        # The boxes' poses over the last 40 steps hold to rounding.
+        held = cached[-40:, boxes]
+        np.testing.assert_allclose(held, np.broadcast_to(held[-1], held.shape), atol=1.0e-6, rtol=0.0)
+        self.assertTrue(np.all(cached[-1, boxes, 2] > 0.04))
+
     def test_free_root_trees_above_twelve_coordinates_are_owned(self):
         """An 18-coordinate free-root walker (a quadruped's class) gets a held family and tracks the ordinary route."""
         model = _build(wp.get_device("cuda:0"), quadruped=True)
@@ -412,7 +468,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         self.assertFalse(plain_solver.constraint_capacity_status()["dense"])
         _owner_solver, owner, cached, cached_qd = _rollout(model, owner=True, rows=256)
         self.assertIsInstance(owner, HeldTree)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [3, 6, 18])
+        self.assertEqual(_dofs(owner), [3, 6, 18])
         self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
         # Same physics through both routes; the walker's twenty-odd contact rows
         # per world accumulate a little more factor-order noise than the arm scenes.
@@ -422,7 +478,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         # The walker stands: its trunk stays above its resting height after the rollout.
         final = cached[-1].reshape(model.world_count, -1, 7)
         self.assertTrue(np.all(final[:, 0, 2] > 0.2))
-        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in owner.groups)), 0)
+        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in _trees(owner))), 0)
 
     def test_quadruped_scenes_are_owned(self):
         """Quadruped scenes (the legged recipes' class) hand their dynamics to the owner."""
@@ -430,7 +486,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         _plain_solver, _plain_owner, plain, plain_qd = _rollout(model, owner=False, rows=256)
         _owner_solver, owner, cached, cached_qd = _rollout(model, owner=True, rows=256)
         self.assertIsInstance(owner, HeldTree)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [3, 6, 18])
+        self.assertEqual(_dofs(owner), [3, 6, 18])
         self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
         np.testing.assert_allclose(cached[:, :, :3], plain[:, :, :3], atol=3.0e-4, rtol=0.0)
         np.testing.assert_allclose(cached[:, :, 3:], plain[:, :, 3:], atol=3.0e-4, rtol=0.0)
@@ -500,7 +556,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         owner_solver, owner, cached, cached_qd = _rollout(model, owner=True, rows=192, swing_stride=17)
         self.assertIsInstance(owner, HeldTree)
         self.assertIsNotNone(owner_solver.spec.classes.tiers)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [6, 17])
+        self.assertEqual(_dofs(owner), [6, 17])
         self.assertTrue(np.isfinite(cached).all() and np.isfinite(cached_qd).all())
         np.testing.assert_allclose(cached[:, :, :3], plain[:, :, :3], atol=3.0e-4, rtol=0.0)
         np.testing.assert_allclose(cached[:, :, 3:], plain[:, :, 3:], atol=3.0e-4, rtol=0.0)
@@ -532,10 +588,10 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         self.assertTrue(plain_solver.forest.has_prescribed_response)
         owner_solver, owner, cached, cached_qd = _rollout(model, owner=True)
         self.assertIsInstance(owner, HeldTree)
-        self.assertEqual(sorted(group.layout.dofs for group in owner.groups), [3, 6, 6])
+        self.assertEqual(_dofs(owner), [3, 6, 6])
         self.assertTrue(any(getattr(group.sparse, "prescribed", False) for group in owner.groups))
         # Lane widths follow from each group's tree (tree_kinetic_state.held_lanes); every block is whole.
-        for group in owner.groups:
+        for group in _trees(owner):
             self.assertEqual(
                 group.layout.lanes,
                 tree_kinetic_state.held_lanes(group.tree, group.group_count, memory.device(model.device)),
@@ -556,7 +612,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         np.testing.assert_allclose(final[:, 5, 2], 0.03, atol=1.0e-4, rtol=0.0)
         tray_qd = cached_qd.reshape(model.world_count, -1, 6)[:, 5]
         self.assertGreater(float(np.abs(tray_qd).max()), 0.9 * TRAY_VELOCITY)
-        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in owner.groups)), 0)
+        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in _trees(owner))), 0)
         self._assert_patch_history(plain_solver, owner_solver)
 
     def test_fixed_root_repose_keeps_the_owner(self):
@@ -580,7 +636,7 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
                 if owner:
                     # Every finish and every recomputing repair adds one to its tree's generation.
                     held = solver.factor.held
-                    generations.append([int(group.data.generation.numpy().sum()) for group in held.groups])
+                    generations.append([int(group.data.generation.numpy().sum()) for group in _trees(held)])
                 if len(steps) == rewrite_after:
                     model.joint_X_p.assign(model.joint_X_p.numpy())
                     solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
@@ -599,10 +655,10 @@ class TestFeatherPGSMixedTreeFreeBody(unittest.TestCase):
         # The welded bases moved by the lift and hold the new pose.
         bases = model.joint_child.numpy()[_fixed_root_joints(model)]
         np.testing.assert_allclose(cached[-1, bases, 2] - cached[repose_after - 2, bases, 2], lift, atol=1.0e-6)
-        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in owner.groups)), 0)
+        self.assertEqual(int(sum(int(group.status.numpy().sum()) for group in _trees(owner))), 0)
         # Generations added by each step; entry k is the step after the k-th observation.
         added = np.diff(np.asarray(generations), axis=0)
-        trees = np.asarray([group.group_count for group in owner.groups])
+        trees = np.asarray([group.group_count for group in _trees(owner)])
         np.testing.assert_array_equal(added[rewrite_after - 1], trees, err_msg="unmoved frames keep every cache")
         np.testing.assert_array_equal(added[repose_after - 1], 2 * trees, err_msg="a moved root repairs every tree")
 

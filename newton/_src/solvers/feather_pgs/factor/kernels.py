@@ -42,6 +42,43 @@ def quat_rotate_rounded(q: wp.quat, x: wp.vec3) -> wp.vec3:
 
 
 @wp.func
+def free_root_integrate(
+    p_s: wp.vec3,
+    r_s: wp.quat,
+    r_ac: wp.vec3,
+    v_com: wp.vec3,
+    w_s: wp.vec3,
+    a_s: wp.vec3,
+    m_s: wp.vec3,
+    dt: float,
+):
+    """A free root's symplectic Euler step: its anchor pose ``(p_s, r_s)``, its centre of mass at ``r_ac`` in the anchor
+    frame, its coordinates ``(v_com, w_s)`` (the centre of mass's velocity, the spin) and their rates ``(a_s, m_s)``;
+    returns the new anchor pose and coordinates.
+
+    joint_qdd's linear rows give the acceleration of the articulation-frame origin, a point fixed in the root body, so
+    its velocity also changes by transport as the body rotates: that is the omega x v term. SolverFeatherstone performs
+    the same conversion explicitly (a_com = a + alpha x x_com + omega x v_com); omitting it leaves the free base short
+    by a term proportional to the spin. The same term must appear in the velocity predictor and be removed by the
+    velocity-to-acceleration conversion (see apply_free_root_transport_to_predictor /
+    remove_free_root_transport_from_qdd), or constraint rows are built against a velocity this integration never
+    realizes. The anchor is reconstructed from the integrated centre of mass instead of advancing it with the
+    linearized lever velocity: the centre of mass is the point whose velocity the coordinate stores, so it is
+    integrated directly and the anchor placed at x_com - R_new * r_ac. A force-free centre of mass then stays
+    stationary to roundoff, where the linearized form (p += (v - w x R_old*r_ac) * dt) has O(omega^2 * |r_ac| * dt^2)
+    local error, which accumulates into first-order global drift. SolverFeatherstone integrates body poses around the
+    centre of mass the same way.
+    """
+    w_new = w_s + m_s * dt
+    v_new = v_com + (a_s + free_root_transport(v_com, w_s)) * dt
+    drdt_s = wp.quat(w_new, 0.0) * r_s * 0.5
+    r_s_new = wp.normalize(r_s + drdt_s * dt)
+    x_com_new = p_s + wp.quat_rotate(r_s, r_ac) + v_new * dt
+    p_s_new = x_com_new - quat_rotate_rounded(r_s_new, r_ac)
+    return p_s_new, r_s_new, v_new, w_new
+
+
+@wp.func
 def jcalc_integrate(
     type: int,
     child: int,
@@ -114,25 +151,6 @@ def jcalc_integrate(
         v_com = wp.vec3(joint_qd[dof_start + 0], joint_qd[dof_start + 1], joint_qd[dof_start + 2])
         w_s = wp.vec3(joint_qd[dof_start + 3], joint_qd[dof_start + 4], joint_qd[dof_start + 5])
 
-        # symplectic Euler. joint_qdd's linear rows give the acceleration of the articulation-frame
-        # origin, a point fixed in the root body, so its velocity also changes by transport as the
-        # body rotates: that is the omega x v term. SolverFeatherstone performs the same conversion
-        # explicitly (a_com = a + alpha x x_com + omega x v_com); omitting it leaves the free base
-        # short by a term proportional to the spin. The same term must appear in the velocity
-        # predictor and be removed by the velocity-to-acceleration conversion (see
-        # apply_free_root_transport_to_predictor / remove_free_root_transport_from_qdd), or
-        # constraint rows are built against a velocity this integration never realizes.
-        w_prev = w_s
-        w_s = w_s + m_s * dt
-        if parent < 0:
-            v_com = v_com + (a_s + free_root_transport(v_com, w_prev)) * dt
-        else:
-            # A descendant free joint's coordinate is a RELATIVE twist in the parent anchor
-            # frame; the root transport rule above is not derived for it, so integrate
-            # component-wise until the parent-frame transport is.
-            v_com = v_com + a_s * dt
-        w_s_integrate = w_s
-
         p_s = wp.vec3(joint_q[coord_start + 0], joint_q[coord_start + 1], joint_q[coord_start + 2])
 
         r_s = wp.quat(
@@ -143,26 +161,20 @@ def jcalc_integrate(
         # body_com[child] in anchor coordinates.
         r_ac = wp.transform_point(wp.transform_inverse(X_cj), body_com[child])
 
-        drdt_s = wp.quat(w_s_integrate, 0.0) * r_s * 0.5
-        r_s_new = wp.normalize(r_s + drdt_s * dt)
-
+        p_s_new = p_s
+        r_s_new = r_s
         if parent < 0:
-            # Reconstruct the root anchor from the integrated COM instead of
-            # advancing it with the linearized lever velocity: the COM is the
-            # point whose velocity the coordinate stores, so integrate it
-            # directly and place the anchor at x_com - R_new * r_ac.  A
-            # force-free COM then stays stationary to roundoff, where the
-            # linearized form (p += (v - w x R_old*r_ac) * dt) has
-            # O(omega^2 * |r_ac| * dt^2) local error, which accumulates into
-            # first-order global drift.
-            # SolverFeatherstone integrates body poses around the COM the
-            # same way.
-            x_com_new = p_s + wp.quat_rotate(r_s, r_ac) + v_com * dt
-            p_s_new = x_com_new - quat_rotate_rounded(r_s_new, r_ac)
+            p_s_new, r_s_new, v_com, w_s = free_root_integrate(p_s, r_s, r_ac, v_com, w_s, a_s, m_s, dt)
         else:
-            # Descendant free joints keep the linearized relative update until
-            # the moving-parent-frame transport is derived.
-            dpdt_s = v_com - wp.cross(w_s_integrate, wp.quat_rotate(r_s, r_ac))
+            # A descendant free joint's coordinate is a RELATIVE twist in the parent anchor
+            # frame; the root transport rule (free_root_integrate) is not derived for it, so
+            # integrate component-wise, with the linearized relative update, until the
+            # moving-parent-frame transport is.
+            w_s = w_s + m_s * dt
+            v_com = v_com + a_s * dt
+            drdt_s = wp.quat(w_s, 0.0) * r_s * 0.5
+            r_s_new = wp.normalize(r_s + drdt_s * dt)
+            dpdt_s = v_com - wp.cross(w_s, wp.quat_rotate(r_s, r_ac))
             p_s_new = p_s + dpdt_s * dt
 
         # update transform

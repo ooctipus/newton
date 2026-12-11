@@ -218,6 +218,11 @@ class WalkedRows:
         Zi[(offset + c) * ZS] += z;
         incident += j * s_v[offset + c];
     }};
+    // A free body walks by its words (free_words): its seed is about its centre of mass, its tree's origin.
+    if (k < 0 && walk.free >= 0 && walk.cls.data[art] == walk.free) {{
+        FREE_ROW(reinterpret_cast<const float*>(walk.words.data + art), seed, sink);
+        return;
+    }}
     float shift[3];
     WALK_SHIFT(walk, art, shift);
     WALK_ROW(data, link, now, now_link, shift, body, k, seed, sink);

@@ -27,6 +27,8 @@ from .contact_laws import (
     prescribed_target,
     surface_target,
 )
+from .factor.walk import WalkTrees, walks_free
+from .free_laws import free_twist
 from .friction_patches import PatchRowLaw, patch_spin_row, patch_tangent_row, ring_parent
 from .row_laws import (
     ROW_CONTACT,
@@ -43,34 +45,6 @@ from .row_records import row_sides
 
 
 @wp.func
-def endpoint_projection(
-    data: ContactInput, body: int, art: int, size: int, dof: int, row: int, point: wp.vec3, direction: wp.vec3
-):
-    """Read current response masks and current world-origin motion columns: contact row ``row``'s entry at
-    coordinate ``dof`` (:func:`.contact_laws.contact_row_entry`)."""
-    value = float(0.0)
-    if body >= 0 and art >= 0 and data.response_dofs[art] == size:
-        if (data.body_mask[body] & (wp.uint32(1) << wp.uint32(dof))) != wp.uint32(0):
-            value = contact_row_entry(row, data.motion[data.dof_start[art] + dof], direction, point, data.origin[art])
-    return value
-
-
-@wp.func
-def incident_projection(data: ContactInput, body: int, art: int, row: int, point: wp.vec3, direction: wp.vec3):
-    """Contact row ``row``'s projection of ``body``'s frozen incident velocity (the predictor, not the live output
-    velocity) at ``point`` along ``direction``: its current motion columns at the point (:func:`endpoint_projection`)."""
-    result = float(0.0)
-    if art >= 0 and body >= 0:
-        size = data.response_dofs[art]
-        for dof in range(size):
-            result += (
-                endpoint_projection(data, body, art, size, dof, row, point, direction)
-                * data.incident[data.dof_start[art] + dof]
-            )
-    return result
-
-
-@wp.func
 def body_twist(data: ContactInput, body: int, art: int):
     """``body``'s predicted twist (linear part first) about its tree's origin, formed once a substep
     (:func:`body_twists`); zero off a tree. A held contact row's incident velocity and its bodies' turn over the hold
@@ -82,14 +56,21 @@ def body_twist(data: ContactInput, body: int, art: int):
 
 
 @wp.kernel(enable_backward=False)
-def body_twists(data: ContactInput, body_to_articulation: wp.array[int]):
+def body_twists(data: ContactInput, body_to_articulation: wp.array[int], walk: WalkTrees):
     """Each body's predicted twist into ``data.twist``, once a substep that holds its rows, before the one writer reads
     it (:func:`body_twist`): its current motion columns times the frozen incident velocity (the predictor's ``v_hat``)
-    over the coordinates its response mask sets, in ascending order."""
+    over the coordinates its response mask sets, in ascending order; a free body's from its words
+    (:func:`.factor.walk.free_twist`)."""
     body = wp.tid()
     art = body_to_articulation[body]
     twist = wp.spatial_vector()
-    if art >= 0:
+    if walks_free(walk, art) and data.response_dofs[art] > 0:
+        first = data.dof_start[art]
+        v = wp.spatial_vector()
+        for k in range(6):
+            v[k] = data.incident[first + k]
+        twist = free_twist(walk.words[art], v)
+    elif art >= 0:
         mask = data.body_mask[body]
         first = data.dof_start[art]
         for dof in range(data.response_dofs[art]):

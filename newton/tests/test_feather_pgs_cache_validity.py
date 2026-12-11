@@ -22,6 +22,7 @@ from newton._src.solvers.feather_pgs import (
     tree_kinetic_state,
 )
 from newton._src.solvers.feather_pgs.factor.kernels import Clock
+from newton._src.solvers.feather_pgs.free_bodies import FreeBodies
 from newton._src.solvers.feather_pgs.held_tree import HeldTree
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton._src.solvers.feather_pgs.tree_kinetic_owner import TreeKineticState
@@ -47,8 +48,10 @@ def _set_clock(factor, refresh, ahead=0):
 
 
 def _groups(owner):
-    """The owner's cache groups: a mixed owner composes several, a sparse tree owner is one."""
-    return list(owner.groups) if hasattr(owner, "groups") else [owner]
+    """The owner's cache groups: a mixed owner composes several, a sparse tree owner is one. The free bodies' group
+    (:class:`.free_bodies.FreeBodies`) holds no cache: it reads the coordinates every substep."""
+    groups = list(owner.groups) if hasattr(owner, "groups") else [owner]
+    return [group for group in groups if not isinstance(group, FreeBodies)]
 
 
 def _generations(owner):
@@ -187,8 +190,10 @@ class TestFeatherPGSJointNotification(unittest.TestCase):
         solver = SolverFeatherPGS(model)
         owner = solver.factor.held
         self.assertIsInstance(owner, HeldTree)
-        validity_arrays = [solver.factor.fk_id_cache_valid, *(group.geometry_valid for group in owner.groups)]
-        invalidators = [cached_state_binding._invalidate_kernel(group._cache_to_art.shape[1]) for group in owner.groups]
+        validity_arrays = [solver.factor.fk_id_cache_valid, *(group.geometry_valid for group in _groups(owner))]
+        invalidators = [
+            cached_state_binding._invalidate_kernel(group._cache_to_art.shape[1]) for group in _groups(owner)
+        ]
 
         def mark_valid():
             for array in validity_arrays:
@@ -366,7 +371,7 @@ class TestFeatherPGSJointNotification(unittest.TestCase):
         model.joint_X_p.assign(moved)
         solver.notify_model_changed(JOINT)
         np.testing.assert_array_equal(solver.factor.fk_id_cache_valid.numpy(), 0)
-        for group in owner.groups:
+        for group in _groups(owner):
             np.testing.assert_array_equal(group.geometry_valid.numpy(), 0)
         rollout.block()
         np.testing.assert_array_equal(solver.factor.fk_id_cache_valid.numpy(), 1)
@@ -376,7 +381,7 @@ class TestFeatherPGSJointNotification(unittest.TestCase):
         np.testing.assert_array_equal(solver.factor.fk_id_cache_valid.numpy(), 1)
         solver.notify_model_changed(JOINT | newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
         np.testing.assert_array_equal(solver.factor.fk_id_cache_valid.numpy(), 0)
-        for group in owner.groups:
+        for group in _groups(owner):
             np.testing.assert_array_equal(group.geometry_valid.numpy(), 0)
 
 
@@ -757,7 +762,7 @@ class TestFeatherPGSColdCapture(unittest.TestCase):
                 return TestFeatherPGSInputBank._owned(name, device, update_mass_matrix_interval=1)
             model = _build(device, worlds=8)
             solver = _mixed_solver(model, lanes=8, update_mass_matrix_interval=1)
-            self.assertEqual([group.layout.pack for group in _groups(solver.factor.held)], [4, 4])
+            self.assertEqual([group.layout.pack for group in _groups(solver.factor.held)], [4])
             return model, solver, solver.factor.held
 
         for name in ("mixed", "packed", "forest", "sparse"):
@@ -865,7 +870,7 @@ class TestFeatherPGSRepairLaunches(unittest.TestCase):
             solver = SolverFeatherPGS(model)
             owner = HeldTree(solver, solver.spec.classes.held)
             groups = []
-            for group in owner.groups:
+            for group in _groups(owner):
                 self.assertTrue(group.bank_compare)
                 # The finish, or the end of substep in one launch where the group takes it (ends_in_one).
                 finish = group.end_kernel if group.ends_in_one() else group.finish_kernel
@@ -968,8 +973,12 @@ class TestFeatherPGSEndLaunches(unittest.TestCase):
                             rollout.step()
                         ended = solver.factor.held.ends()[0]
                     finals[one] = {field: getattr(rollout.states[0], field).numpy() for field in STATE_FIELDS}
-                    ends = [getattr(group, "end_kernel", None) is not None for group in solver.factor.held.groups]
-                    self.assertEqual(ended.size > 0, one and any(ends))
+                    # A tree group ends in one launch where it takes it; the free bodies' group always does.
+                    ends = [
+                        isinstance(group, FreeBodies) or (one and getattr(group, "end_kernel", None) is not None)
+                        for group in solver.factor.held.groups
+                    ]
+                    self.assertEqual(ended.size > 0, any(ends))
                     if one and solver.factor.walk_leave is not None:
                         left = solver.factor.leave_arts
                         self.assertFalse(left is not None and np.isin(left.numpy(), ended).any())

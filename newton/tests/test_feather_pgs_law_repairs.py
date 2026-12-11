@@ -1206,8 +1206,8 @@ class TestDepenetrationCapOnRoutes(unittest.TestCase):
         capped = dataclasses.replace(scene, build=build)
         options = {"friction_anchor_beta": 0.2, "pgs_iterations": iterations}
         run = conformance.simulate(capped, route, "cuda", options=options)
-        for path, value in route.expect.items():
-            self.assertEqual(conformance.route_value(run.routes, path), value, path)
+        failures = conformance._failures(conformance._record_checks(route, run.routes))
+        self.assertFalse(failures, conformance._message(failures))
         data, _joints, _mass = conformance.model_data(scene)
         worst, deepest = 0.0, 0.0
         for step, entry in enumerate(run.contacts):

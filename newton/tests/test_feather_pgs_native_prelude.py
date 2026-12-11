@@ -148,19 +148,48 @@ def _splices(module_file, text, prelude_names):
     return violations
 
 
+def guard_branches(text):
+    """Return ``(cuda, cpu, after)`` of the text after an opening guard: its CUDA branch, its ``#else`` branch and
+    the text after its ``#endif``. Conditionals nested in a branch stay in it.
+
+    Raises:
+        AssertionError: The guard is never closed.
+    """
+    depth, offset, cuda_end, cpu_start = 0, 0, None, None
+    for line in text.splitlines(keepends=True):
+        directive = line.strip().replace(" ", "")
+        if directive.startswith("#if"):
+            depth += 1
+        elif directive.startswith("#endif"):
+            if depth == 0:
+                if cuda_end is None:
+                    cuda_end = cpu_start = offset
+                return text[:cuda_end], text[cpu_start:offset], text[offset + len(line) :]
+            depth -= 1
+        elif depth == 0 and directive.startswith("#else"):
+            cuda_end, cpu_start = offset, offset + len(line)
+        offset += len(line)
+    raise AssertionError("the architecture guard is never closed")
+
+
 def split_preludes(snippet, preludes):
     """Return ``(lead, declared prelude names, body, dual)`` of a snippet composed by ``cuda_native`` or ``dual_native``.
 
-    A ``dual_native`` snippet follows its CUDA preludes with ``#else``, their CPU twins in the same order and
-    ``#endif``.
+    A ``dual_native`` snippet closes its guard before its body: its CUDA preludes, ``#else``, their CPU twins in the
+    same order and ``#endif``. The guard's ``#else`` is found by the snippet's own nesting, so preludes outside
+    ``preludes`` (built per kernel) may follow the declared ones on each side, holding none of ``preludes``.
 
     Raises:
         AssertionError: The snippet does not open with one guard after an empty or newline lead, or a dual
-            snippet's CPU twins do not repeat its preludes.
+            snippet's CPU twins do not repeat its preludes or a listed prelude is spliced into an unlisted one.
     """
     lead, guard, rest = snippet.partition(ARCHITECTURE_GUARD)
     if not guard or lead not in ("", "\n"):
         raise AssertionError("the snippet does not open with its architecture guard")
+    cuda, cpu, after = guard_branches(rest)
+    dual = bool(after.strip())
+    if dual:
+        rest = cuda
     declared = []
     matched = True
     while matched:
@@ -172,12 +201,17 @@ def split_preludes(snippet, preludes):
                 rest = rest[len(prelude.source) + 1 :]
                 matched = True
                 break
-    dual = rest.startswith("#else\n")
     if dual:
-        twins = "#else\n" + "".join(f"{prelude.cpu}\n" for prelude in declared) + "#endif\n"
-        if any(prelude.cpu is None for prelude in declared) or not rest.startswith(twins):
+        twins = "".join(f"{prelude.cpu}\n" for prelude in declared)
+        # Twins of preludes outside ``preludes`` may follow only where such preludes follow on the CUDA side.
+        exact = cpu == twins or (rest and cpu.startswith(twins))
+        if any(prelude.cpu is None for prelude in declared) or not exact:
             raise AssertionError("the CPU twins of a dual snippet do not follow its preludes")
-        rest = rest[len(twins) :]
+        # The unlisted preludes hold no listed one: listed text past the declared run is a splice, as in a body.
+        unlisted = rest + cpu[len(twins) :]
+        if any(prelude.source in unlisted for prelude in preludes):
+            raise AssertionError("a listed prelude is spliced into an unlisted one")
+        rest = after
     return lead, [prelude.name for prelude in declared], rest, dual
 
 
@@ -247,6 +281,17 @@ class TestDevicePreludeComposition(unittest.TestCase):
         self.assertEqual(
             split_preludes(snippet, (first, second)), ("\n", ["first", "second"], "    body(a, b);\n", True)
         )
+        # A prelude the parse does not know, with conditionals of its own, still leaves the body and the twins found.
+        nested = DevicePrelude("nested", "#ifndef B\n    int b = 1;\n#endif", "#ifndef B\n    int b = 0;\n#endif")
+        guarded = "#if defined(__CUDA_ARCH__)\n    a();\n#else\n    c();\n#endif\n"
+        self.assertEqual(
+            split_preludes(dual_native(guarded, preludes=(first, nested)), (first,)), ("\n", ["first"], guarded, True)
+        )
+        spliced = DevicePrelude("spliced", "#ifndef B\n" + first.source + "\n#endif", "    int c = 0;")
+        with self.assertRaisesRegex(AssertionError, "spliced into an unlisted"):
+            split_preludes(dual_native(guarded, preludes=(spliced,)), (first,))
+        with self.assertRaisesRegex(AssertionError, "CPU twins"):
+            split_preludes("\n#if defined(__CUDA_ARCH__)\n    int a = 1;\n#else\n#endif\n" + guarded, (first,))
         with self.assertRaisesRegex(ValueError, "CPU twin"):
             dual_native("x", preludes=(DevicePrelude("cuda_only", "    int c;"),))
 

@@ -24,7 +24,7 @@ from ...core.execution import fill_lanes
 from . import field_group
 from .contact_input import ContactFrame, ContactInput, ContactRoutes, contact_frame
 from .factor.kernels import Clock, clock_dt_ratio
-from .factor.walk import CARRY_UNIT, WALK_FRAME, WalkTrees
+from .factor.walk import CARRY_UNIT, WALK_FRAME, WalkTrees, walks_free
 from .field_group import Field
 from .friction_patches import PatchRowLaw
 from .row_build import contact_gap_rate
@@ -188,8 +188,11 @@ def responds(art: int, walk: WalkTrees, response_dofs: wp.array[int]) -> bool:
 @wp.func
 def carry_side(wrench: wp.array2d[wp.int64], walk: WalkTrees, art: int, body: int, point: wp.vec3, force: wp.vec3):
     """Add the force at the world ``point`` to ``body``'s carried wrench at its frame (the walk's: its frame point is
-    the articulation's, relative to the factor's origin), as a row's seed forms it (``WALK_WRENCH``)."""
+    the articulation's, relative to the factor's origin), as a row's seed forms it (``WALK_WRENCH``); a free body's at
+    its root's, about its centre of mass (its frame point zero: the seed's, ``FREE_ROW``), whichever of its bodies."""
     joint = walk.body_joint[body]
+    if walks_free(walk, art):
+        joint = walk.joint_start[art]
     frame_point = wp.vec3(
         walk.link[joint, WALK_FRAME], walk.link[joint, WALK_FRAME + 1], walk.link[joint, WALK_FRAME + 2]
     )

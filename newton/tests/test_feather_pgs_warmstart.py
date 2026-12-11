@@ -29,6 +29,19 @@ from newton.tests.feather_pgs_law_harness import row_lines
 from newton.tests.feather_pgs_scenes import model_pipeline
 
 
+def _set_body_height(solver, model, state, body, z):
+    """Move free body ``body`` to height ``z`` through its coordinates (``joint_q``, the solver's state) with the state
+    notice, and its pose for the collision pipeline."""
+    joint = int(np.flatnonzero(model.joint_child.numpy() == body)[0])
+    q = state.joint_q.numpy()
+    q[int(model.joint_q_start.numpy()[joint]) + 2] = z
+    state.joint_q.assign(q)
+    pose = state.body_q.numpy()
+    pose[body][2] = z
+    state.body_q.assign(pose)
+    solver.notify_state_changed()
+
+
 def step_clock(ratio, device):
     """A step clock whose duration is ``ratio`` times the last step's (:func:`.factor.kernels.clock_dt_ratio`)."""
     clock = Clock()
@@ -422,9 +435,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         # Bring the lower shape-id sphere into contact. Sorting inserts it
         # before B, so B moves to a new solver slot while its match points to
         # the previous frame's sole contact.
-        q = state_1.body_q.numpy()
-        q[body_a][2] = 0.099
-        state_1.body_q.assign(q)
+        _set_body_height(solver, model, state_1, body_a, 0.099)
         pipeline.collide(state_1, contacts)
         count = int(contacts.rigid_contact_count.numpy()[0])
         self.assertEqual(count, 2)
@@ -473,9 +484,7 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
 
         pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, dt)
-        q = state_1.body_q.numpy()
-        q[body_a][2] = 0.099
-        state_1.body_q.assign(q)
+        _set_body_height(solver, model, state_1, body_a, 0.099)
         # The pass that inserts A before B, and its first step.
         pipeline.collide(state_1, contacts)
         count = int(contacts.rigid_contact_count.numpy()[0])
@@ -541,14 +550,12 @@ class TestFeatherPGSIdentityWarmstart(unittest.TestCase):
         )
 
     def test_carried_column_rests(self):
-        """A column of eight boxes rests warm started at least as quietly as cold, on every axis: each contact starts
-        from its whole last impulse (:func:`.warm_start.carry_share`), so no substep rebuilds a dropped share of a
-        corner's support and feeds its moment error back along the column's slow modes (STUDY63: warm 0.0040 m/s against
-        cold 0.0047; the 1 / (1 + beta) share moved it at 0.0197). The CPU's cold column rests differently, so the test
-        is the GPU's."""
-        warm = _column_speed("sticky")
-        cold = _column_speed(None)
-        self.assertLessEqual(warm, cold)
+        """A warm-started column of eight boxes stands for 10 s: no box strays 2 mm from the column's axis. Each contact
+        starts from its whole last impulse (:func:`.warm_start.carry_share`), so no substep rebuilds a dropped share of
+        a corner's support and feeds its moment error back along the column's slow modes (8 perturbed runs an arm: the
+        whole carry at most 1.6 mm; the 1 / (1 + beta) share 2.9 mm on this run, 3.5 mm at most)."""
+        strayed = _column_speed("sticky", steps=4800, drift=True)
+        self.assertLess(strayed, 0.002)
 
     def test_carried_tall_column_stands(self):
         """A warm-started column of sixteen boxes stands for 10 s without drifting: no box strays 10 mm from the

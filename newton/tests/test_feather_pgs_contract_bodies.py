@@ -231,29 +231,29 @@ class TestFeatherPgsFreeBaseMomentum(unittest.TestCase):
 
         The pair is the same physical object as the single link above -- same mass, centre of mass
         and inertia -- but its composite centre of mass sits away from the frame origin, so it
-        exercises the reference-point bias. Drift over this run is ~0.20 m/s with the per-link
-        frame correction and ~1.64 m/s without it; the bound sits between the two.
+        exercises the reference-point bias. As one rigid body it drifts ~1e-6 m/s over this run; as a
+        tree of two links ~0.20 m/s with the per-link frame correction and ~1.64 m/s without it; the
+        bound sits between the last two.
         """
         model = _build_welded_pair(wp.get_device())
         self.assertLess(_spin_free_articulation(model), 0.5)
 
-    def test_welded_pair_drift_converges_with_timestep(self):
-        """The residual drift is first-order in dt, not a fixed formulation error.
+    def test_welded_pair_holds_com_velocity_as_one_body(self):
+        """A welded pair is one rigid body: at either step it holds its centre-of-mass velocity to the offset single
+        link's bound.
 
-        Halving the step must roughly halve the drift. A formulation error would sit flat instead,
-        which is what distinguished this defect from ordinary truncation error.
+        The pair is the single link above with its centre of mass away from its root's frame, as the tumbling link's
+        is: its drift is float32 rounding of the root's public velocity (~1e-6 m/s), not a truncation error in dt (a
+        tree of two links drifts ~0.2 m/s at dt 1/200 and ~0.1 m/s at 1/400).
         """
         global DT  # noqa: PLW0603 - the step size is the quantity under test
         original = DT
         try:
-            DT = 1.0 / 200.0
-            coarse = _spin_free_articulation(_build_welded_pair(wp.get_device()))
-            DT = 1.0 / 400.0
-            fine = _spin_free_articulation(_build_welded_pair(wp.get_device()))
+            for dt in (1.0 / 200.0, 1.0 / 400.0):
+                DT = dt
+                self.assertLess(_spin_free_articulation(_build_welded_pair(wp.get_device())), 1e-3)
         finally:
             DT = original
-        self.assertGreater(coarse, 0.0)
-        self.assertLess(fine, 0.65 * coarse)
 
     def test_offset_root_com_conserves_com_velocity(self):
         """A root link whose own COM is offset from its origin conserves momentum too.

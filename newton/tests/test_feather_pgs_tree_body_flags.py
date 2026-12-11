@@ -395,8 +395,8 @@ class TestFeatherPGSTreeBodyFlags(unittest.TestCase):
                         if forest == "1":
                             self.assertEqual([group.layout.root_families for group in groups], [(0, 6)])
                         else:
-                            operators = sorted(group.sparse.kind for group in groups)
-                            self.assertEqual(operators, ["prescribed", "tree"])
+                            # Every held group declares its kind: the box's prescribed group, the probe's free one.
+                            self.assertEqual([group.kind for group in groups], ["prescribed", "free"])
                     runs[cached] = self._phases(
                         model, solver, probe, (KINEMATIC, DYNAMIC), load=probe, wrench=wrench, steps=30
                     )

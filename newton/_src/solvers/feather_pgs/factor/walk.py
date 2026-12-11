@@ -24,7 +24,8 @@ from ....core import memory
 from ....core.execution import Use, Work
 from ....sim import JointType
 from .. import tree_scan as ts
-from ..device_preludes import DevicePrelude, substitute
+from ..device_preludes import DevicePrelude, dual_native, substitute
+from ..free_laws import FREE_LAW, free_words, free_words_of
 from ..tree_plan import UP_FIRST, TreePlan
 from ..tree_scan import WALK_AHEAD, WALK_BOTH, WALK_TOUCH, WALK_UNROLL, WalkClass, indent_text
 from .kernels import Clock, clock_advance
@@ -38,7 +39,6 @@ __all__ = [
     "WALK_NOW",
     "WALK_PIVOT",
     "WALK_UNPACKED",
-    "leave_columns",
     "leave_work",
     "seed_lanes",
     "walk_down_prelude",
@@ -1036,6 +1036,27 @@ _WALK_ROW = """    // WALK_WRENCH(q, sign, d, at, origin, o, torque): a row's se
             now = nullptr;
         }
         WALK_UP(data, link, now, now_link, shift, body, top, p, w, sink);
+    };
+    // FREE_ROW(w, seed, sink): a free body's rows from its words w (free_words, the 13 floats), in place of its walk:
+    // each row's wrench seed[6 r + i] about its centre of mass (its tree's origin, its frame point zero) taken along
+    // its coordinates' axes, J (FreeLaw::free_cover), then whitened, z (FreeLaw::free_down); handed to sink as WALK_ROW
+    // hands them: each coordinate's rows in turn, its last coordinate first (a walk goes up from a body's last
+    // coordinate; the class layout ranks a body side's footprints in that order).
+    const auto FREE_ROW = [&](const float* w, const float* seed, auto&& sink) {
+        wp::vec_t<13, float> W;
+        for (int i = 0; i < 13; ++i) W[i] = w[i];
+        float j[6 * $rows], z[6 * $rows];
+        for (int r = 0; r < $rows; ++r) {
+            const float* q = seed + 6 * r;
+            const wp::spatial_vector J = FreeLaw::free_cover(W, wp::spatial_vector(wp::initializer_array<6, float>{q[0], q[1], q[2], q[3], q[4], q[5]}));
+            const wp::spatial_vector Z = FreeLaw::free_down(W, J);
+            for (int c = 0; c < 6; ++c) {
+                j[6 * r + c] = J[c];
+                z[6 * r + c] = Z[c];
+            }
+        }
+        for (int c = 5; c >= 0; --c)
+            for (int r = 0; r < $rows; ++r) sink(r, c, z[6 * r + c], j[6 * r + c]);
     };"""
 
 
@@ -1044,13 +1065,16 @@ def walk_row_prelude(rows: int) -> DevicePrelude:
     """The seed walk of ``rows`` rows (``WALK_ROW``) and a wrench seed's formation (``WALK_WRENCH``), for both devices:
     every row reader's (the one writer's units and natives, the parallel tiers' rows, the local blocks' seeds) binds its
     sink to it. It follows the walk prelude whose
-    ``WALK_UP`` and ``WALK_SEED`` it calls, and only readers that walk seeds declare it."""
+    ``WALK_UP`` and ``WALK_SEED`` it calls and the free law's (:data:`.free_laws.FREE_LAW`) whose words ``FREE_ROW``
+    calls, and only readers that walk seeds declare it."""
     text = substitute(_WALK_ROW, rows=rows)
     return DevicePrelude(f"walk_row_{rows}", text, cpu=text)
 
 
-FREE_BODY_WALK = WalkClass((-1,), (0, 6), (0, 0, 0, 1, 1, 1))
-"""A free rigid body's walking class: one body of six coordinates."""
+FREE_BODY_WALK = WalkClass((-1,), (0, 6), (0, 0, 0, 1, 1, 1), words=True)
+"""The free bodies' walking class: one body of six coordinates held as its words, the class of every free body
+(:attr:`.forest_plan.ForestPlan.free_body_host`) and of nothing else (:attr:`.tree_scan.WalkClass.words`)."""
+
 
 _WALK_ACCESS = """    // The class emitter's reads, ahead of its chain, by the one access (WALK_READ, WALK_READ_LINK) and the coherent
     // load kind (LD): the walk issues each where its text places it, WALK_AHEAD items ahead of the step that reads it
@@ -1125,44 +1149,6 @@ def _walk_down(
         (void)cls;
 {walk}
     }};"""
-
-
-def leave_columns(walk: WalkClass, group: int) -> str:
-    """The leave ``P^T L^-T e_m`` of every unit coordinate ``m`` of a one-body class's tree, ``group`` columns a pass
-    over its coordinates' records: each record read once a pass (``WALK_IN``) and each column's chain stepped by the
-    leave's own step (:func:`.tree_scan.walk_texts`, :data:`.tree_scan.LEAVE`), so column ``m`` is the walk down of
-    ``e_m`` (``WALK_DOWN``), its every value formed by the same expressions. Native statements under
-    :func:`walk_down_prelude`'s words for the class, from the tree's first record ``data``, into ``out.data[m]``
-    (``wp::spatial_matrix``, column ``m``'s coordinates)."""
-    coordinates = walk.first[-1]
-    if len(walk.parent) != 1 or coordinates > 6 or not walk.half or not 0 < group <= coordinates:
-        raise ValueError(
-            "a leave by columns walks one body of at most six coordinates of known halves, a group of them"
-        )
-    step = ts.walk_texts(
-        ts.LEAVE,
-        source="$U",
-        sink="out.data[$m][$c] = q;",
-        value="0.0f",
-        prior="0.0f",
-        coordinate=WALK_COORDINATE,
-        link=WALK_LINK,
-    )["step"]
-    lines = [f"TOUCH(data + {WALK_COORDINATE} * ({c}));" for c in range(coordinates)]
-    for g in range(0, coordinates, group):
-        columns = range(g, min(g + group, coordinates))
-        lines += [f"float walk_v{m}[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};" for m in columns]
-        for c in range(coordinates):
-            lines.append(
-                f"const auto walk_x{g}_{c} = WALK_IN(data + {WALK_COORDINATE} * ({c}), 0.0f, 0.0f, {walk.half[c]});"
-            )
-            for m in columns:
-                lines.append(
-                    Template(step).substitute(
-                        U="1.0f" if m == c else "0.0f", X=f"walk_x{g}_{c}", V=f"walk_v{m}", m=m, c=c
-                    )
-                )
-    return "\n".join(lines)
 
 
 @functools.cache
@@ -1289,12 +1275,28 @@ $classes"""
 """A walking tree's leave (:func:`walk_leave_kernel`, :func:`leave_roots`), its ``art`` and class ``cls`` bound: its
 change and velocity, then its class's walk down (``$classes``)."""
 
+_LEAVE_FREE = """        const float* const change = walk.du.data + walk.dof_start.data[art];
+        float* const v = v_out.data + walk.dof_start.data[art];
+        const wp::spatial_vector dv = FreeLaw::free_leave(
+            walk.words.data[art], wp::spatial_vector(wp::initializer_array<6, float>{change[0], change[1], change[2], change[3], change[4], change[5]}));
+        for (int k = 0; k < 6; ++k) v[k] += dv[k];
+"""
+"""A free body's leave, ``v += L^-T du`` by its words (``FreeLaw::free_leave``): one text for the step's leave
+(:func:`walk_leave_kernel`) and the free group's finish (:func:`leave_free_body`), so either leaves it to the bit."""
+
 _LEAVE = (
     """    const int tree = tid / lanes, lane = tid - tree * lanes;
     if (tree >= arts.shape[0]) return;
     const int art = arts.data[tree];
     const int cls = walk_class.data[art];
     if (cls < 0) return;
+    if (cls == walk.free) {
+        // A free body (free_words): v += L^-T du by its words (FreeLaw::free_leave).
+        if (lane != 0) return;
+"""
+    + _LEAVE_FREE
+    + """        return;
+    }
 """
     + _LEAVE_TREE
 )
@@ -1417,6 +1419,7 @@ def walk_leave_kernel(classes: tuple[WalkClass, ...], release: bool) -> wp.Kerne
         body,
         items("tid", flat=True),
         preludes=(
+            FREE_LAW.prelude(),
             walk_down_prelude(classes, WALK_UNROLL, tuple(leave_ahead(walk) for walk in classes), release=release),
             DevicePrelude("memory_fetch", *memory.words("FETCH")),
         ),
@@ -1493,6 +1496,23 @@ _SEED = """    // The warm start's seed of tree art: du = L^-1 P sum_i J_i^T lam
     const int art = arts.data[tree];
     const int cls = walk.cls.data[art];
     if (cls < 0) return;
+    if (cls == walk.free) {
+        // A free body (free_words): du = L^-1 S^T Q of its one body's carried wrench about its centre of mass, by the
+        // group's first lane (FREE_ROW).
+        if (LANE != 0) return;
+        wp::int64* const carried = wrench.data + (size_t)walk.joint_start.data[art] * 6;
+        float q[6];
+        bool held = false;
+        for (int k = 0; k < 6; ++k) {
+            held = held || carried[k] != 0;
+            q[k] = (float)((double)carried[k] * $unit);
+        }
+        if (!held) return;
+        for (int k = 0; k < 6; ++k) carried[k] = 0;
+        float* const du = walk.du.data + walk.dof_start.data[art];
+        FREE_ROW(reinterpret_cast<const float*>(walk.words.data + art), q, [&](int, int c, float z, float) { du[c] += z; });
+        return;
+    }
     WALK_TREE(cls);
     const int j0 = walk.joint_start.data[art], d0 = walk.dof_start.data[art], n = walk.dofs.data[art];
     const int joints = walk.joint_end.data[art] - j0;
@@ -1579,6 +1599,7 @@ def walk_seed_kernel(classes: tuple[WalkClass, ...], release: bool, refreshed: b
         items("tid", flat=True),
         preludes=(
             lane_group("lanes"),
+            FREE_LAW.prelude(),
             walk_prelude(tables, 1, ts.classes_half(classes), refreshed),
             walk_row_prelude(1),
         ),
@@ -1656,7 +1677,10 @@ class WalkTrees:
       predictor's border writes (:func:`.tree_kinetic_state.border_solve`, FL3.9): the rows take ``R``, the leave
       ``R^T`` and the audit's coordinates ``R^-T``;
     - ``cls``: each walking articulation's class (:attr:`.tree_factor.TreeFactor.walk_classes`), by which a lane reads
-      its tree's path from the classes' tables in constant memory (``WALK_TREE``, :func:`walk_prelude`).
+      its tree's path from the classes' tables in constant memory (``WALK_TREE``, :func:`walk_prelude`);
+    - ``words``: each free body's words by its articulation (:data:`free_words`, a tree of :data:`FREE_BODY_WALK`),
+      which every reader of a free body's factor takes in place of its records, and ``free``, the free bodies' class
+      (-1: none; :func:`walks_free`).
     """
 
     data: wp.array2d[float]
@@ -1675,6 +1699,24 @@ class WalkTrees:
     release: WalkRelease
     du: wp.array[float]
     cls: wp.array[int]
+    words: wp.array[free_words]
+    free: int
+
+
+@wp.func
+def walks_free(walk: WalkTrees, art: int) -> bool:
+    """Whether articulation ``art`` is a free body (:data:`free_words`)."""
+    if walk.free < 0 or art < 0:
+        return False
+    return walk.cls[art] == walk.free
+
+
+@wp.func_native(dual_native(_LEAVE_FREE, preludes=(FREE_LAW.prelude(),)))
+def leave_free_body(art: int, walk: WalkTrees, v_out: wp.array[float]):
+    """Free body ``art``'s leave onto ``v_out``, ``v += L^-T du`` by its words: the step's leave's text
+    (:data:`_LEAVE_FREE`), for the free group's finish where it leaves (the audit's step leave takes the free bodies
+    instead, so either path leaves them to the bit)."""
+    ...
 
 
 _ENTER = """    if (tid >= arts.shape[0]) return;
@@ -1683,6 +1725,13 @@ _ENTER = """    if (tid >= arts.shape[0]) return;
     if (world < 0 || offset < 0) return;
     const int j0 = walk.joint_start.data[art], d0 = walk.dof_start.data[art];
     float* u = coordinates.data + (size_t)world * coordinates.shape[1] + offset;
+    if (walk.free >= 0 && walk.cls.data[art] == walk.free) {
+        // A free body (free_words): u = L^T v by its words (FreeLaw::free_enter).
+        const float* v = velocity.data + d0;
+        const wp::spatial_vector e = FreeLaw::free_enter(walk.words.data[art], wp::spatial_vector(wp::initializer_array<6, float>{v[0], v[1], v[2], v[3], v[4], v[5]}));
+        for (int k = 0; k < 6; ++k) u[k] = e[k];
+        return;
+    }
     // The class's walk down inverted (its path compiled), from the tree's velocity.
     WALK_ENTER(walk.cls.data[art], walk.data.data + (size_t)d0 * $coordinate, walk.link.data + (size_t)j0 * $link,
                velocity.data + d0, u);
@@ -1711,7 +1760,7 @@ def walk_enter_kernel(classes: tuple[WalkClass, ...]) -> wp.Kernel:
         ),
         substitute(_ENTER, coordinate=WALK_COORDINATE, link=WALK_LINK),
         items("tid", flat=True),
-        preludes=(walk_down_prelude(classes, WALK_UNROLL, down=False, enter=True, release=True),),
+        preludes=(FREE_LAW.prelude(), walk_down_prelude(classes, WALK_UNROLL, down=False, enter=True, release=True)),
         dual=True,
         native_name="walk_enter_native",
     ).kernel()
@@ -2052,10 +2101,14 @@ def walk_step_kernel(classes: tuple[WalkClass, ...]) -> wp.Kernel:
         articulation_origin: wp.array[wp.vec3],
         clock: wp.array[Clock],
         dt: float,
+        free: int,
+        joint_X_p: wp.array[wp.transform],
+        body_com: wp.array[wp.vec3],
         # outputs
         walk_data: wp.array2d[float],
         walk_link: wp.array2d[float],
         walk_origin: wp.array[wp.vec3],
+        walk_words: wp.array[free_words],
     ):
         tid = wp.tid()
         if tid == 0:
@@ -2066,6 +2119,23 @@ def walk_step_kernel(classes: tuple[WalkClass, ...]) -> wp.Kernel:
         if tree < 0 or tree >= arts.shape[0]:
             return
         art = arts[tree]
+        if walk_class[art] == free:
+            # A free body a forest holds (one body, free_words): its words and its centre of mass as its tree's origin
+            # at the step's pose, every step (free_bodies.free_predict's, at one body).
+            j = articulation_start[art]
+            body = joint_child[j]
+            d0 = joint_qd_start[j]
+            X = body_q[body]
+            walk_words[art] = free_words_of(
+                X,
+                body_mass[body],
+                body_inertia[body],
+                wp.transform_get_rotation(joint_X_p[j]),
+                wp.vec3(armature[d0], armature[d0 + 1], armature[d0 + 2]),
+                wp.vec3(armature[d0 + 3], armature[d0 + 4], armature[d0 + 5]),
+            )
+            walk_origin[art] = wp.transform_point(X, body_com[body])
+            return
         if mass_update_mask[art] == 0:
             return
         j0 = articulation_start[art]

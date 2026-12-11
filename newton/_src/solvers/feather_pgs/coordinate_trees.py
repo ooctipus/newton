@@ -627,6 +627,8 @@ class CoordinateTrees:
         for its ``family``; the owner's tree groups hold the topology proof."""
         self.solver = solver
         self.plan = group
+        # The group's kind, its plan's (HeldGroupPlan.kind), as every held group declares it.
+        self.kind = group.kind
         self.size = group.size
         self.sparse = self
         device = solver.model.device

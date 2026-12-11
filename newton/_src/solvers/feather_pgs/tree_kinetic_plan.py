@@ -132,6 +132,8 @@ def make_plan(model, operator, *, complete=True):
             # serves it as above, although a new plan would refuse it here.
             if families[r] != 0 and np.any(kinematic[:, root]):
                 raise ValueError("A dynamic forest root must not be kinematic")
+    # A forest's free bodies on their words (the owner's words_roots: forest_plan's free_body_host).
+    words_roots = list(getattr(operator, "words_roots", ())) or [False] * len(root_locals)
     tree = TreePlan.build(parent, counts[0])
     mass = tree.factor
     offsets = tuple(int(v) for v in np.cumsum(np.concatenate(([0], counts[0])))[list(root_locals)])
@@ -148,6 +150,7 @@ def make_plan(model, operator, *, complete=True):
         root_offsets=offsets,
         root_families=tuple(int(v) for v in getattr(operator, "root_families", ())) or (dofs,),
         free_roots=tuple(free_roots),
+        words_roots=tuple(words_roots),
         own_bias=own_bias,
     )
     return layout, parent, tables

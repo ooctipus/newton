@@ -17,6 +17,7 @@ from newton._src.solvers.feather_pgs.held_tree import HeldTree
 from newton._src.solvers.feather_pgs.publication_data import PublicationData
 from newton._src.solvers.feather_pgs.solver_feather_pgs import SolverFeatherPGS
 from newton._src.solvers.feather_pgs.tree_kinetic_layout import TreeLayout
+from newton.tests.test_feather_pgs_cache_validity import _groups
 from newton.tests.test_feather_pgs_mixed_tree_free_body import DT, _build
 
 # A packed fixed-root tree, a free root body, a two-warp free-root tree and a forest with a free root.
@@ -160,7 +161,8 @@ class TestTreeKineticStages(unittest.TestCase):
             kept[first] = values[first]
             self.assertFalse(np.array_equal(kept, values), name)
             tables[name] = wp.array(kept, dtype=getattr(model, name).dtype, device=device)
-        for group in owner.groups:
+        # The tree groups: the free bodies' group reads no index table (free_bodies.FreeBodies).
+        for group in _groups(owner):
             for name, kernel, published in (
                 ("finish", group.finish_kernel, output),
                 ("repair", group.repair_kernel, state),

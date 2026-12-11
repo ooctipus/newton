@@ -177,3 +177,5 @@ test_mesh_surface_velocity
 test_shape_contact_pairs
 test_solver_collision_frequency
 test_contact_normal_surface
+test_feather_pgs_tree_body_flags
+test_feather_pgs_free_words

@@ -314,3 +314,4 @@ test_viewer_viser
 test_warning_policy
 vbd.test_vbd_current_mesh_filter
 test_contact_normal_surface
+test_feather_pgs_free_words

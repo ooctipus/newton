@@ -974,6 +974,7 @@ def identity_walk(dofs: int, device) -> WalkTrees:
         setattr(walk, name, wp.array(values, dtype=wp.int32, device=device))
     walk.release = release_view(1, 0, 1, device)
     walk.du = wp.zeros(dofs, dtype=wp.float32, device=device)
+    walk.free = -1  # no free body (factor.walk.walks_free)
     return walk
 
 

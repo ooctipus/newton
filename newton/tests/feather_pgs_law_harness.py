@@ -915,6 +915,14 @@ def walk_inverse(solver, art: int) -> np.ndarray:
     are whitened by. With ``inverse`` this, ``H^-1 = inverse^T inverse`` (the walk's ``L L^T = H`` with
     ``L = inverse^-1``), a row's footprints are ``z = inverse J^T`` and its response ``H^-1 J^T = inverse^T z``."""
     factor = solver.factor
+    walk = factor.walk_view()
+    if walk.free >= 0 and int(walk.cls.numpy()[art]) == walk.free:
+        # A free body's walk is its words (factor.walk.free_words): L^-1 = diag(s, U^-1) in its coordinates.
+        w = walk.words.numpy()[art].astype(np.float64)
+        inverse = np.zeros((6, 6))
+        inverse[:3, :3] = np.diag(w[:3])
+        inverse[3, 3:], inverse[4, 4:], inverse[5, 5] = w[3:6], w[6:8], w[8]
+        return inverse
     d0 = int(solver.forest.articulation_dof_start.numpy()[art])
     j0, j1 = int(solver.model.articulation_start.numpy()[art]), int(solver.forest.articulation_joint_end_host[art])
     walk_class = walk_class_of(factor, art)
@@ -1057,6 +1065,7 @@ def chain_walk(device, lowers) -> WalkTrees:
     release.step = release_steps((1, 1, 1), device)
     walk.release = release
     walk.du = wp.zeros(total, dtype=wp.float32, device=device)
+    walk.free = -1  # no free body (factor.walk.walks_free)
     return walk
 
 
@@ -1089,6 +1098,7 @@ def diagonal_walk(inverse, device, dofs=None, offsets=None):
     release.step = release_steps((1, 1, 1), device)
     walk.release = release
     walk.du = wp.zeros(worlds * dofs, dtype=wp.float32, device=device)
+    walk.free = -1  # no free body (factor.walk.walks_free)
     return walk
 
 

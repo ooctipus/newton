@@ -144,6 +144,17 @@ BASE_OPTIONS = {
 }
 
 
+def _first_held(kind: str):
+    """The held tree's first group's operator (``held_tree.groups.0.operator``): ``kind``, or the free class
+    (:class:`.free_bodies.FreeBodies`, whose group sorts last) where a scene's trees are free bodies alone."""
+
+    def held(actual) -> bool:
+        return actual in (kind, "free")
+
+    held.__name__ = f"{kind!r} or 'free' alone"
+    return held
+
+
 @dataclasses.dataclass(frozen=True)
 class Route:
     """One way the solver can run a scene, forced by options and flags and identified by its route record."""
@@ -1393,7 +1404,7 @@ MF_HELD = Route(
         "sweep.route": "matrix_free_gs",
         "sweep.tiers": None,
         "held_tree.owner": "mixed",
-        "held_tree.groups.0.operator": "tree",
+        "held_tree.groups.0.operator": _first_held("tree"),
     },
 )
 MF_PARALLEL = Route(
@@ -1428,7 +1439,7 @@ SPARSE = Route(
         "sweep.route": "sparse_pgs",
         "contact_rows.producer": "walk",
         "held_tree.owner": "tree",
-        "held_tree.groups.0.operator": "sparse",
+        "held_tree.groups.0.operator": _first_held("sparse"),
         "sparse_mass_matrix.contact_triplets": False,
     },
 )
@@ -1438,14 +1449,22 @@ MF_FOREST = Route(
     # The franka recipe's grouping: one held forest per world under the default rules.
     options=_MF,
     pins={"grouping": "forest"},
-    expect={"sweep.route": "matrix_free_gs", "held_tree.owner": "forest", "held_tree.groups.0.operator": "forest"},
+    expect={
+        "sweep.route": "matrix_free_gs",
+        "held_tree.owner": "forest",
+        "held_tree.groups.0.operator": _first_held("forest"),
+    },
 )
 MF_KINEMATIC = Route(
     "mf_kinematic_table",
     "cuda",
     # A kinematic table (a prescribed root) makes one held forest per world the default, as on the franka task.
     options=_MF,
-    expect={"sweep.route": "matrix_free_gs", "held_tree.owner": "forest", "held_tree.groups.0.operator": "forest"},
+    expect={
+        "sweep.route": "matrix_free_gs",
+        "held_tree.owner": "forest",
+        "held_tree.groups.0.operator": _first_held("forest"),
+    },
 )
 # The kuka recipes' class, a hub (a hand beside its cube): the Jacobi tiers step its rows at once, by the one writer's
 # rows (a world whose rows all separate takes no sweep, or the class holds no joint limits).
@@ -1496,7 +1515,7 @@ SPARSE_DIAGONAL_TREE = Route(
         "sweep.route": "sparse_diagonal",
         "contact_rows.producer": "walk",
         "held_tree.coordinate_trees.enabled": False,
-        "held_tree.groups.0.operator": "tree",
+        "held_tree.groups.0.operator": _first_held("tree"),
     },
 )
 

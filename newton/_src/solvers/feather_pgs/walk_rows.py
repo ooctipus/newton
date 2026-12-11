@@ -54,7 +54,6 @@ from .device_preludes import dual_native, lane_group, memory_words, substitute
 from .factor.closure import CLOSURE_ROWS, close_world, closure_lanes, closure_staging
 from .factor.fields import Preelim
 from .factor.walk import (
-    FREE_BODY_WALK,
     WALK_COORDINATE,
     WALK_FRAME,
     WALK_LINK,
@@ -65,6 +64,7 @@ from .factor.walk import (
     walk_tables,
 )
 from .field_group import Field
+from .free_laws import FREE_LAW, free_row
 from .friction_patches import PatchRowLaw
 from .kernel_template import python_kernel
 from .packed_rows import RowClasses, class_rank
@@ -74,7 +74,6 @@ from .row_build import (
     body_twist,
     contact_row_kind,
     contact_row_law,
-    incident_projection,
     member_row_law,
     twist_incident,
     write_contact_row,
@@ -812,6 +811,8 @@ $start    for (int side = 0; side < 2; ++side) {
         const int art = $art;
         if (art < 0 || (side == 1 && art == $first) || LOAD_inputs(sink.response_dofs.data + art) <= 0) continue;
         const int j0 = LOAD_inputs(walk.joint_start.data + art), d0 = LOAD_inputs(walk.dof_start.data + art);
+        const bool free = walk.free >= 0 && LOAD_inputs(walk.cls.data + art) == walk.free;
+        const float* const words = free ? reinterpret_cast<const float*>(walk.words.data + art) : nullptr;
 $side
         const float* data = walk.data.data + (size_t)d0 * $coordinate;
         const float* link = walk.link.data + (size_t)j0 * $link;
@@ -874,9 +875,14 @@ $wrench
                     if (r < rows) incident[r] += j * LOAD_inputs(vh + c);
                     store(r, c, z, j);
                 };
-                float shift[3];
-                WALK_SHIFT(walk, art, shift);
-                WALK_ROW(data, link, now, now_link, shift, local, -1, seed, sink);
+                // A free body walks by its words (free_words): its seed is about its centre of mass, its tree's origin.
+                if (free) {
+                    FREE_ROW(words, seed, sink);
+                } else {
+                    float shift[3];
+                    WALK_SHIFT(walk, art, shift);
+                    WALK_ROW(data, link, now, now_link, shift, local, -1, seed, sink);
+                }
             }
         }
         // A slipping tree's release (the predictor's border), root-most slip first, on the side's entries along each
@@ -1016,7 +1022,9 @@ def _support_snippet(parent, first, rows: int, spin: bool, half: int, registers:
     )
     walk = walk_prelude(((parent, first),), rows, half)
     words = memory_words(_INPUTS, _ROWS)
-    return dual_native(body, preludes=(walk, walk_row_prelude(rows), *((class_rank(),) if classes else ()), words))
+    return dual_native(
+        body, preludes=(FREE_LAW.prelude(), walk, walk_row_prelude(rows), *((class_rank(),) if classes else ()), words)
+    )
 
 
 @wp.struct
@@ -1504,7 +1512,9 @@ def packed_walker(
         body = substitute(_STAGED, body=body, block=WRITERS["packed"].block, entries=stage)
         tag += f"_staged{stage}"
     words = memory_words(_PACKED_INPUTS, _ROWS)
-    snippet = dual_native(body, preludes=(walk, walk_row_prelude(rows), *((class_rank(),) if classes else ()), words))
+    snippet = dual_native(
+        body, preludes=(FREE_LAW.prelude(), walk, walk_row_prelude(rows), *((class_rank(),) if classes else ()), words)
+    )
     return unit_walker(f"packed_walk_{rows}{tag}", snippet, staged=bool(stage))
 
 
@@ -2193,9 +2203,63 @@ def packed_sink(solver) -> RowSink:
 # The free bodies' rows: packed rows of the line, each side six entries
 # ---------------------------------------------------------------------------------------------------------------------
 
-walk_body_row = packed_walker(1, False, True, walk_tables((FREE_BODY_WALK,)))
-"""The one unit walker into the free bodies' rows (:func:`packed_walker`), packed rows of the line in the sides layout:
-a row's sides in its ``a``/``b`` order, six entries each."""
+
+@wp.func
+def free_body_incident(sink: RowSink, body: int, art: int, d: wp.vec3, at: wp.vec3, torque: int) -> float:
+    """A row's incident ``J v_hat`` on one free body's side (:func:`.factor.walk.free_row`; zero without a
+    response)."""
+    incident = float(0.0)
+    if body >= 0 and art >= 0:
+        if sink.response_dofs[art] > 0:
+            jl, ja, _zl, _za = free_row(sink.walk.words[art], d, at - sink.walk.origin[art], torque)
+            d0 = sink.walk.dof_start[art]
+            for j in range(3):
+                incident += jl[j] * sink.v_hat[d0 + j] + ja[j] * sink.v_hat[d0 + 3 + j]
+    return incident
+
+
+@wp.func
+def free_body_row(sink: RowSink, unit: RowUnit):
+    """A unit's one row into the free bodies' rows (:func:`free_body_sink`) from its bodies' words
+    (:data:`.factor.walk.free_words`, :func:`.factor.walk.free_row`): each side's six entries ``z = L^-1 J^T`` in its
+    ``a``/``b`` order (the packed rows' sides layout, the rest of the row zero), its diagonal ``|z|^2 + cfm`` and its
+    incident ``J v_hat``; a side without a response (a static or kinematic body) holds none."""
+    line = unit.line
+    slot = unit.slot
+    first = sink.layout.sides[line, slot][0]
+    d = wp.vec3(unit.frame[0, 0], unit.frame[0, 1], unit.frame[0, 2])
+    z = wp.vector(dtype=float, length=12)
+    norm = float(0.0)
+    incident = float(0.0)
+    for k in range(2):
+        body = unit.body_a
+        art = unit.art_a
+        at = unit.point
+        sign = float(1.0)
+        if k == 1:
+            body = unit.body_b
+            art = unit.art_b
+            at = unit.point_b
+            sign = -1.0
+        if body >= 0 and art >= 0:
+            if sink.response_dofs[art] > 0:
+                jl, ja, zl, za = free_row(sink.walk.words[art], d * sign, at - sink.walk.origin[art], unit.torque)
+                base = int(0)
+                if art != first:
+                    base = 6
+                d0 = sink.walk.dof_start[art]
+                for j in range(3):
+                    z[base + j] = zl[j]
+                    z[base + 3 + j] = za[j]
+                    incident += jl[j] * sink.v_hat[d0 + j] + ja[j] * sink.v_hat[d0 + 3 + j]
+                norm += wp.dot(zl, zl) + wp.dot(za, za)
+    for e in range(sink.entries.shape[2]):
+        v = float(0.0)
+        if e < 12:
+            v = z[e]
+        sink.entries[line, slot, e] = v
+    sink.diag[line, slot] = norm + sink.cfm
+    sink.row_incident[line, slot] = incident
 
 
 CONTACT_ROW_LANES = wp.constant(4)
@@ -2210,14 +2274,14 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     Contact ``c``'s rows ``first, first + lanes, ...`` where the allocation routed it to the free bodies (``path`` 1):
     the contact's front end formed once by each of its lanes (:func:`.contact_input.contact_frame`), then each row's
     records by the contact law and the row as its own unit
-    (:func:`contact_row_unit`), walked by the one unit walker into the free bodies' rows (:data:`walk_body_row`; the
+    (:func:`contact_row_unit`), walked by the one unit walker into the free bodies' rows (:func:`free_body_row`; the
     spin row a torque), with its diagonal ``|z|^2 + cfm``, its incident velocity and its rhs by the row law
     (:func:`.row_kernels.row_bias`), as every writer's, then its streamed record.
 
     A substep that holds the rows (``hold``, :func:`.step_plan.row_life`) of a world that keeps its contacts' slots
     (``world_held``, :data:`.placement.CONTACT_PASS`) re-forms each row's rhs alone: its law's words at the current
-    poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' current motion columns at the
-    row's point (:func:`.row_build.incident_projection`, stored as the walk's), its rhs by the row law
+    poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' words at the row's point
+    (:func:`free_body_incident`, stored as the walk's), its rhs by the row law
     (:func:`.row_kernels.row_bias_words`) and its record's rhs (:func:`.response_builds_rows.record_writers`'
     ``write_held_record``, the one writer's held row's); its entries, diagonal and the rest of its record stay the
     substep's that formed them."""
@@ -2254,14 +2318,15 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
                 direction, point = contact_row_frame(
                     row, frame.normal, frame.tangent0, frame.tangent1, frame.point, frame.friction_point
                 )
-                incident = incident_projection(data, frame.body_a, data.art0[c], row, point, direction)
-                incident -= incident_projection(data, frame.body_b, data.art1[c], row, point, direction)
+                torque = int(row == CONTACT_SPIN_ROW)
+                incident = free_body_incident(sink, frame.body_a, data.art0[c], direction, point, torque)
+                incident -= free_body_incident(sink, frame.body_b, data.art1[c], direction, point, torque)
                 sink.row_incident[line, slot + row] = incident
                 row_bias_words(rows, bias, line, slot + row, incident, phi, beta, target, restitution)
                 write_held_record(records, rows, incident, line, slot + row)
             return
         for row in range(first, count, lanes):
-            walk_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
+            free_body_row(sink, contact_row_unit(data, law, frame, c, row, line, slot + row))
             incident = sink.row_incident[line, slot + row]
             row_bias(rows, bias, line, slot + row, incident)
             write_row_record(records, rows, incident, line, slot + row, False)
@@ -2305,7 +2370,7 @@ def write_free_body_rows(device_arch, split: bool = False) -> wp.Kernel:
 
 
 def free_body_sink(solver) -> RowSink:
-    """The free bodies' sink (:class:`RowSink`, :data:`walk_body_row`): the packed rows of the line from its body base
+    """The free bodies' sink (:class:`RowSink`, :func:`free_body_row`): the packed rows of the line from its body base
     (the free bodies' slots count from it), each side's entries after the row's first side (the packed rows' sides
     layout, whatever the dense rows' layout: :func:`.sweep_routes.free_body_rows`)."""
     placement = solver.placement

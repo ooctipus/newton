@@ -36,6 +36,10 @@ class TreeLayout:
     # Per root, whether it stands on a free joint. Any other root's coordinates
     # are a joint's, which the stages treat as a descendant's.
     free_roots: tuple[bool, ...] = ()
+    # Per root, whether it is a free body on its words (a one-body free rigid body, forest_plan's free_body_host):
+    # no walk holds it; the predictor answers its force by its words, the finish
+    # leaves its change by them, the publication forms them.
+    words_roots: tuple[bool, ...] = ()
     # A joint with its own bias acceleration: a D6 whose axes form a chain
     # (linear and angular axes, or several angular ones). The motion scan
     # then reads each joint's own bias instead of taking it as zero.

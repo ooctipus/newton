@@ -63,6 +63,7 @@ from .factor.kernels import (
     turn_moments,
 )
 from .factor.walk import (
+    FREE_BODY_WALK,
     WALK_COORDINATE,
     WALK_JOIN_SLOTS,
     WALK_LINK,
@@ -79,6 +80,7 @@ from .factor.walk import (
     walk_work,
 )
 from .field_group import SolverArrays
+from .free_laws import free_words
 from .path_selection import json_value
 from .row_laws import LINK_ROWS
 from .spatial_laws import motor_line, spring_damper_stiffness
@@ -433,6 +435,8 @@ class TreeFactor:
         view.du = wp.zeros(1, dtype=wp.float32, device=device)
         view.release = release_view(max(int(model.articulation_count), 1), 0, 1, device)
         view.cls = wp.zeros(1, dtype=wp.int32, device=device)
+        view.words = wp.zeros(1, dtype=free_words, device=device)
+        view.free = -1
         return view
 
     def _setup_passive_joint_forces(self) -> None:
@@ -670,6 +674,21 @@ class TreeFactor:
         if self.armature is not None and self.armature.size:
             self.dof_armature.assign(self.armature.astype(np.float32))
 
+    def plan_refresh(self, held_free: np.ndarray) -> None:
+        """The walk's refresh's trees (:meth:`walk_step`): every walking tree but the free bodies ``held_free`` (the free
+        class's, whose words are their own predict's, :func:`.free_bodies.free_predict`); a free body a forest holds
+        forms its words in the refresh's one-body blocks. Its launch (walk_work): on CUDA a lane a body of a batch and a
+        join slot, the articulated trees' groups by their own count; a one-body tree's chain is its one body, a group
+        of its own shape (TreeLanes)."""
+        arts = self.walk_arts.numpy()
+        device = self.model.device
+        split, bodies, held = self._walk_split
+        refreshed = arts[~held_free[arts]]
+        self.refresh_arts = wp.array(refreshed, dtype=wp.int32, device=device) if refreshed.size else None
+        first = execution.shape(walk_work(split or 1, bodies, held), memory.device(device))
+        second = execution.shape(walk_work(max(refreshed.size - split, 1), 1, 0), memory.device(device))
+        self.walk_shape = TreeLanes(int(refreshed.size), split, first.lanes, second.lanes, first.block)
+
     def install(self, solver) -> None:
         """Hold the dynamics (:func:`.held_tree.install`); the drive rows' preparation overlaps FK/ID beside the step's
         stream (:class:`.core.execution.Beside`)."""
@@ -677,6 +696,15 @@ class TreeFactor:
 
         self.held = held_tree.install(solver)
         model = self.model
+        # A free body a forest holds takes its turns from the turn kernels (the forest's force half reads turn_tau) and
+        # its words from the refresh; the free class's take both in their own predict.
+        free_held = np.zeros(max(int(model.articulation_count), 1), dtype=bool)
+        for group in self.held.groups:
+            if type(group).__name__ == "FreeBodies":
+                free_held[group.arts.numpy()] = True
+        self._turn_trees(model, free_held)
+        if self.walk_arts is not None:
+            self.plan_refresh(free_held)
         self.dynamics = execution.Beside(model.device) if self.parallel_drives and model.device.is_cuda else None
 
     def record(self, classes, placement) -> dict:
@@ -875,7 +903,7 @@ class TreeFactor:
         for a factor."""
         self.held.predict(state_in, self, control, dt)
 
-    def _turn_trees(self, model) -> None:
+    def _turn_trees(self, model, free_held=None) -> None:
         """The trees holding a joint of two or more turns, each one's turning joints in joint order with their bodies,
         their turns' first coordinate and count and their linear axes (:func:`.factor.kernels.turn_forces`), each tree
         joint's parent joint, and the stream the turns' forces run on beside the factor refresh."""
@@ -892,7 +920,10 @@ class TreeFactor:
             parent_joint[: model.joint_count] = np.where(
                 articulated & (parent >= 0), child_joint[np.maximum(parent, 0)], -1
             )
-            turning = np.flatnonzero(articulated & (dof_dim[:, 1] > 1)).astype(np.int32)
+            # A free body's turns are its own integrate's (free_bodies.free_predict).
+            trees_free = np.zeros(0, dtype=bool) if free_held is None else free_held
+            free = articulated & (trees_free[np.maximum(tree, 0)] if trees_free.size else False)
+            turning = np.flatnonzero(articulated & ~free & (dof_dim[:, 1] > 1)).astype(np.int32)
             turning = turning[np.argsort(tree[turning], kind="stable")]
             _trees, first = np.unique(tree[turning], return_index=True)
             starts = np.append(first, turning.size).astype(np.int32)
@@ -1016,7 +1047,8 @@ class TreeFactor:
         device = model.device
         arts = np.asarray(articulations, dtype=np.int32)
         start = model.articulation_start.numpy()
-        end = forest.articulation_joint_end_host
+        # A free body walks as its root alone (FREE_BODY_WALK, its words): a welded composite's welds are no walk's.
+        end = np.where(forest.free_body_host, start[:-1] + 1, forest.articulation_joint_end_host)
         # The trees of more than one body first, then the one-body trees (free rigid bodies among them): the
         # refresh gives each part its own lane groups (TreeLanes), whole blocks apart; the leave's groups are one.
         single = end[arts] - start[arts] <= 1
@@ -1082,11 +1114,8 @@ class TreeFactor:
             raise ValueError(f"The walk holds at most {WALK_JOIN_SLOTS} joins of a tree at once, a tree needs {held}")
         # The refresh's launch (walk_work): on CUDA a lane a body of a batch and a join slot, the articulated trees'
         # groups by their own count; a one-body tree's chain is its one body, a group of its own shape (TreeLanes).
-        bodies = max([1, *(len(walk.parent) for walk in classes)])
-        split = int(np.count_nonzero(~single))
-        first = execution.shape(walk_work(split or 1, bodies, held), memory.device(device))
-        second = execution.shape(walk_work(max(arts.size - split, 1), 1, 0), memory.device(device))
-        self.walk_shape = TreeLanes(int(arts.size), split, first.lanes, second.lanes, first.block)
+        self._walk_split = (int(np.count_nonzero(~single)), max([1, *(len(walk.parent) for walk in classes)]), held)
+        self.plan_refresh(forest.free_body_host)
         self.walk_refresh = walk_step_kernel(self.walk_classes)
         # The one flag every walk reader's text is chosen by: whether a record (and a step column) can have a side.
         self.walk_side = both
@@ -1130,6 +1159,11 @@ class TreeFactor:
             device,
         )
         view.cls = self.walk_class
+        # The free bodies' class (-1: none; WalkClass.words) and their words, which their predict writes
+        # (free_bodies.free_predict).
+        self.free_class = classes.index(FREE_BODY_WALK) if FREE_BODY_WALK in classes else -1
+        view.words = wp.zeros(max(int(model.articulation_count), 1), dtype=free_words, device=device)
+        view.free = self.free_class
         self.walk_trees = view
         self.plan_leave()
 
@@ -1227,21 +1261,25 @@ class TreeFactor:
     def _walk_tables(self, arts, start, end, qd_start, path) -> tuple[tuple[WalkClass, ...], np.ndarray]:
         """The walking classes of the trees ``arts`` in the order they first occur, and each articulation's class (-1
         for one not walked): a tree's class is its bodies' parents, their first coordinates with the count after the
-        last, and its coordinates' halves (:attr:`walk_half_host`), so trees of equal tables share one."""
+        last, and its coordinates' halves (:attr:`walk_half_host`), so trees of equal tables share one; a free body's
+        (:attr:`.forest_plan.ForestPlan.free_body_host`) is the free class, by its words
+        (:attr:`.tree_scan.WalkClass.words`)."""
         model = self.model
         walk_class = np.full(max(int(model.articulation_count), 1), -1, dtype=np.int32)
         if arts.size == 0:
             return (), walk_class
         j0, j1 = start[arts].astype(np.int64), end[arts].astype(np.int64)
         d0, d1 = qd_start[j0].astype(np.int64), qd_start[j1].astype(np.int64)
-        # Equal tables have equal joint and coordinate counts: rank the tables of each (joints, coordinates) group.
-        counts = np.stack((j1 - j0, d1 - d0), axis=1)
+        # Equal tables have equal joint and coordinate counts: rank the tables of each (joints, coordinates, free body)
+        # group; a free body's table is the free class's alone.
+        words = self.forest.free_body_host[arts].astype(np.int64)
+        counts = np.stack((j1 - j0, d1 - d0, words), axis=1)
         group = row_ids(counts)
         key = np.full(arts.size, -1, dtype=np.int64)
         found = 0
         for g in range(int(group.max()) + 1):
             members = np.flatnonzero(group == g)
-            joints, coordinates = (int(n) for n in counts[members[0]])
+            joints, coordinates = (int(n) for n in counts[members[0], :2])
             body = j0[members, None] + np.arange(joints)
             rows = np.concatenate(
                 (path[body, 0], path[body, 1], self.walk_half_host[d0[members, None] + np.arange(coordinates)]), axis=1
@@ -1264,6 +1302,7 @@ class TreeFactor:
                     tuple(path[a:b, 0].tolist()),
                     (*path[a:b, 1].tolist(), d - c),
                     tuple(self.walk_half_host[c:d].tolist()),
+                    bool(words[t]),
                 )
             )
         return tuple(classes), walk_class
@@ -1286,11 +1325,14 @@ class TreeFactor:
         welds hold none). A tree that does not refresh takes nothing here. Its first thread advances the step's clock
         past this step (``dt``); a model where no tree walks advances it alone (:meth:`advance_clock`)."""
         model = self.model
+        if self.refresh_arts is None:
+            self.advance_clock(dt)
+            return
         wp.launch(
             self.walk_refresh,
             dim=self.walk_shape.threads,
             inputs=[
-                self.walk_arts,
+                self.refresh_arts,
                 *self.walk_shape.inputs(),
                 self.mass_update_mask,
                 model.articulation_start,
@@ -1310,8 +1352,11 @@ class TreeFactor:
                 self.articulation_origin,
                 self.clock,
                 dt,
+                self.free_class,
+                model.joint_X_p,
+                model.body_com,
             ],
-            outputs=[self.walk_data, self.walk_link, self.walk_origin],
+            outputs=[self.walk_data, self.walk_link, self.walk_origin, self.walk_trees.words],
             block_dim=self.walk_shape.block,
             device=model.device,
         )

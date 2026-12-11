@@ -41,6 +41,7 @@ from .factor.walk import (
     walk_loads_prelude,
 )
 from .field_group import Field
+from .free_laws import FREE_LAW
 from .kernel_template import KernelTemplate, items, python_kernel
 from .publication_data import PublicationData
 from .sleep import HELD_SUBSTEPS
@@ -2179,7 +2180,7 @@ def _half_kernel(prefix, schedules, layout, response, classes, flag, body, prelu
     source = layout.native(
         _HALF + body,
         REST_EXIT=rest_exit(layout),
-        preludes=(*SPATIAL.preludes(), STATUS_CLOCK, SHARED_STORAGE, *preludes),
+        preludes=(*SPATIAL.preludes(), FREE_LAW.prelude(), STATUS_CLOCK, SHARED_STORAGE, *preludes),
         SCRATCH=_placed_block(layout, "s", layout.sizes()["PRED_SCRATCH"]),
         FLAG_STAGE=f"{_packed(layout, flag, 'int', 1)}int& {flag}={flag}_all[SUB];",
         FLAG=flag,
@@ -2211,6 +2212,7 @@ def _force_fragments(layout: TreeLayout, classes: tuple) -> dict:
     slip count for the response half's border."""
     walked = tuple(cls for cls in classes if cls is not None)
     diagonal = _diagonal_roots(layout)
+    words = tuple(r for r, w in enumerate(layout.words_roots) if w)
     external = dict.fromkeys(("FRAME", "CARRY", "PROJECT"), "")
     if walked or diagonal:
         names = {
@@ -2234,6 +2236,24 @@ def _force_fragments(layout: TreeLayout, classes: tuple) -> dict:
                 else f"if({_on_diagonal(layout, 'i')}){{{project[0]}}}else{{{project[1]}}}"
             ),
         }
+    if words:
+        # A free body's wrench stays at its centre of mass and projects on its coordinates' axes A (its words,
+        # FreeLaw::free_cover): coordinate k takes component k of S^T Q. A forest whose responding roots are free
+        # bodies alone (beside prescribed roots) projects their wrenches by this alone.
+        mask = sum(1 << layout.roots[r] for r in words)
+        if external["FRAME"]:
+            external["FRAME"] = f"if(!(({mask}ull>>local)&1ull)){{{external['FRAME']}}}"
+        cases = "".join(
+            f"case {r}:k=i-{layout.root_offsets[r]};a=plan.arts.data[group*{len(layout.roots)}+{r}];break;"
+            for r in words
+        )
+        words_project = (
+            "{const int r=plan.root_of.data[body];int k=0,a=0;switch(r){" + cases + "default:break;}"
+            "const float* q=s+6*body;"
+            "value+=FreeLaw::free_cover(walk.words.data[a],wp::spatial_vector(wp::initializer_array<6, float>{q[0], q[1], q[2], q[3], q[4], q[5]}))[k];}"
+        )
+        others = f"else{{{external['PROJECT']}}}" if external["PROJECT"] else ""
+        external["PROJECT"] = f"if({_on_roots(layout, words, 'i')}){words_project}{others}"
     return {
         "CLEAR_SLIPS": "".join(
             f"walk.release.count.data[{_root_articulation(layout, r)}]=0;" for r, _, _ in _walk_roots(layout)
@@ -2327,6 +2347,17 @@ def _walk_cases(layout: TreeLayout, classes: tuple) -> str:
                 + cls.walk_twice(up, down, hand=hand, registers=memory.REGISTERS_PER_THREAD)
                 + "\n"
             )
+        elif layout.words_roots and layout.words_roots[r]:
+            # A free body answers by its words: H^-1 x (FreeLaw::free_solve).
+            body = (
+                f"const int a = {_root_articulation(layout, r)};\n"
+                "const int d0 = p.art_dof_start.data[a];\n"
+                "const float* x = trial.force.data + d0;\n"
+                "float* out = trial.response.data + d0;\n"
+                "const wp::spatial_vector y = FreeLaw::free_solve(walk.words.data[a], "
+                "wp::spatial_vector(wp::initializer_array<6, float>{x[0], x[1], x[2], x[3], x[4], x[5]}));\n"
+                "for (int k = 0; k < 6; ++k) out[k] = y[k];\n"
+            )
         cases.append(f"    case {r}: {{\n{body}\n        break;\n    }}")
     return "\n".join(cases)
 
@@ -2345,7 +2376,10 @@ def get_walk_solve_kernel(*, layout: TreeLayout = REFERENCE_LAYOUT, classes):
             REST_EXIT=rest_exit(layout),
         ),
         items("tid", flat=True),
-        preludes=(walk_down_prelude(walked_classes, ts.WALK_UNROLL),) if walked_classes else (),
+        preludes=(
+            FREE_LAW.prelude(),
+            *((walk_down_prelude(walked_classes, ts.WALK_UNROLL),) if walked_classes else ()),
+        ),
         dual=True,
         native_name="tree_kinetic_walk_native",
     ).kernel()
@@ -2463,6 +2497,7 @@ def get_one_predictor_kernel(
         REST_EXIT=rest_exit(layout),
         preludes=(
             *SPATIAL.preludes(),
+            FREE_LAW.prelude(),
             STATUS_CLOCK,
             SHARED_STORAGE,
             # The walk's solve declares the walk down and its words (LD, TOUCH); the halves read by LDG and LD.
