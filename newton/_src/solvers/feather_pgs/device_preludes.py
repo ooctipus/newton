@@ -204,6 +204,12 @@ _LANE_GROUP = """    const int LANES = $lanes, WIDTH = LANES < 32 ? LANES : 32;
     const int WARP = LANES <= 32 ? 0 : (int)(threadIdx.x >> 5), WARPS = LANES <= 32 ? 1 : LANES >> 5;
     const auto SYNC = [&]() { if (LANES <= 32) __syncwarp(MASK); else __syncthreads(); };
     const auto WARP_SYNC = [&]() { __syncwarp(MASK); };
+    // The groups a warp packs (LANES < 32) that take a branch together: PACKED(lanes, p) the lanes of ``lanes`` whose
+    // group takes it, PACKED_SYNC(lanes) those lanes meet, so packed groups run a branch at once, not one after the
+    // other; a group of a warp or more is its own pack (MASK, SYNC).
+    const auto PACKED = [&](unsigned lanes, bool p) -> unsigned { return LANES < 32 ? __ballot_sync(lanes, p) : MASK; };
+    const auto PACKED_SYNC = [&](unsigned lanes) { if (LANES < 32) __syncwarp(lanes); else SYNC(); };
+    const auto ACTIVE = []() -> unsigned { return __activemask(); };
     const auto ALL = [&](bool p) -> bool { return LANES <= 32 ? __all_sync(MASK, p) : __syncthreads_and(p); };
     const auto ANY = [&](bool p) -> bool { return LANES <= 32 ? __any_sync(MASK, p) : __syncthreads_or(p); };
     const auto BALLOT = [&](bool p) -> unsigned {
@@ -272,6 +278,9 @@ _LANE_GROUP_CPU = """    const int LANES = 1, WIDTH = 1;
     const int LANE = 0, STRIDE = 1, SUB = 0, GROUPS = 1, WARP = 0, WARPS = 1;
     const auto SYNC = []() {};
     const auto WARP_SYNC = []() {};
+    const auto PACKED = [](unsigned, bool p) -> unsigned { return p ? 1u : 0u; };
+    const auto PACKED_SYNC = [](unsigned) {};
+    const auto ACTIVE = []() -> unsigned { return 1u; };
     const auto ALL = [](bool p) -> bool { return p; };
     const auto ANY = [](bool p) -> bool { return p; };
     const auto BALLOT = [](bool p) -> unsigned { return p ? 1u : 0u; };

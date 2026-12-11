@@ -390,18 +390,25 @@ def _held(p: GroupTrees, group: int) -> int:
     return wp.where(p.asleep_substeps[slot] >= HELD_SUBSTEPS, 1, 0)
 
 
+def resting(layout: TreeLayout) -> str:
+    """Native expression: the group's tree rests, asleep since :data:`.sleep.HELD_SUBSTEPS` substeps (``false`` where
+    no tree of the layout can rest, :attr:`.TreeLayout.rests`): :func:`rest_exit` leaves on it, and the halves read it
+    before any lane leaves (``LIVE``)."""
+    if not layout.rests:
+        return "false"
+    return (
+        "(p.rest_slot.data[group]>=0&&p.tree_asleep.data[p.rest_slot.data[group]]>=0"
+        f"&&p.asleep_substeps.data[p.rest_slot.data[group]]>={HELD_SUBSTEPS})"
+    )
+
+
 def rest_exit(layout: TreeLayout) -> str:
     """A held repair's, force's, walk's or predictor's exit, before any load of its tree, where the tree is asleep
     since :data:`.sleep.HELD_SUBSTEPS` substeps (a group whose trees can rest, :attr:`.TreeLayout.rests`; none
     elsewhere): its velocity is held at zero, so every such pass of it would write what is there. Its finish runs (it
     writes the caller's output bank). It runs again from the substep it wakes in, whose repair compares the banks with
     the state its last finish stamped."""
-    if not layout.rests:
-        return ""
-    return (
-        "{const int slot=p.rest_slot.data[group];"
-        f"if(slot>=0&&p.tree_asleep.data[slot]>=0&&p.asleep_substeps.data[slot]>={HELD_SUBSTEPS})return;}}"
-    )
+    return f"if({resting(layout)})return;" if layout.rests else ""
 
 
 def held_lanes(tree: TreePlan, groups: int, device: Device) -> int:
@@ -594,8 +601,9 @@ _FORCE = cached_force.ForceOperands(
 )
 
 _HALF = r"""
-    if(group>=p.group_to_art.shape[0])return;
-    $REST_EXIT
+    const bool LIVE_GROUP=group<p.group_to_art.shape[0]&&!($RESTING);
+    const unsigned LIVE=PACKED(ACTIVE(),LIVE_GROUP);
+    if(!LIVE_GROUP)return;
     const int art=p.group_to_art.data[group];
     const int ds=p.art_dof_start.data[art],js=p.art_joint_start.data[art];
     const int lane=LANE,stride=STRIDE;
@@ -697,7 +705,7 @@ _RESPONSE_STAGE = r"""$START    for(int col=lane;col<$DOFS;col+=stride) {
         if(!valid)RAISE(cache.status.data[group],4);
         $DECIDE
     }
-    SYNC();
+    $END_SYNC
 """
 """A response's readout: each coordinate's ``qdd`` (its response word, ``NAN`` where the tree is not valid) and
 ``v_hat``; the trial's also takes the drives' decision (``$DECIDE``)."""
@@ -710,7 +718,8 @@ $CLOCK0    for(int i=lane;i<$DOFS;i+=stride) {
     }
     SYNC();
 $CLOCK1    $TRIAL
-$CLOCK4    if(moved!=0) {
+$CLOCK4    const unsigned MOVED=PACKED(LIVE,moved!=0);
+    if(moved!=0) {
     $SATURATE
     $BORDER
     $SECOND_RESPONSE
@@ -779,7 +788,7 @@ SATURATE_DRIVES = r"""    for(int i=lane;i<$DOFS;i+=stride) {
         s[$WHITE+i]=released;
         s[i]=kept;
     }
-    SYNC();
+    PACKED_SYNC(MOVED);
 """
 """The drives' decision (:func:`.spatial_laws.motor_step`), read from the trial solve just made, the step's: a drive
 past its motor's reach at its step's end velocity becomes its stall (``+-limit``, no ``K``), its torque-speed line
@@ -2047,13 +2056,17 @@ def border_solve(layout: TreeLayout, classes: tuple) -> str:
         "        }}}}\n"
     )
 
+    # The groups a warp packs that take a root's decided step meet after its release's slips (HELD_APPLY's turns, as
+    # many as its own slips): the walk down runs at once for all of them.
+    meet = "            PACKED_SYNC(MOVED{r});\n" if layout.lanes < 32 else ""
+
     def step(r, offset):
         # The class's walk up of the force words into the response words, R^T R between the walks, every slip on its
         # lane at once (HELD_APPLY), the walk down in place; the join states and the twists in the dead body words.
         walk_up, walk_down = classes[r].held(f"(s+$SIX_BODIES+{offset})", f"(s+$WHITE+{offset})", "s")
         return (
             f"        if((moved&{2 << r})&&lane<WIDTH) {{{tree.format(art=_root_articulation(layout, r))}{hold.format(r=r)}\n"
-            f"{walk_up}\n            HELD_APPLY(a,s+$WHITE+{offset},slips{r});\n{walk_down}\n        }}\n"
+            f"{walk_up}\n            HELD_APPLY(a,s+$WHITE+{offset},slips{r});\n{meet.format(r=r)}{walk_down}\n        }}\n"
         )
 
     frames = "".join(
@@ -2070,9 +2083,10 @@ def border_solve(layout: TreeLayout, classes: tuple) -> str:
         + "".join(f"int slips{r}=0;" for r, _ in roots)
         + "\n"
         + frames
-        + "        SYNC();\n"
+        + "        PACKED_SYNC(MOVED);\n"
+        + "".join(f"        const unsigned MOVED{r}=PACKED(MOVED,(moved&{2 << r})&&lane<WIDTH);\n" for r, _ in roots)
         + "".join(step(r, offset) for r, offset in roots)
-        + "        SYNC();\n    }\n"
+        + "        PACKED_SYNC(MOVED);\n    }\n"
     )
     return substitute(text, {**layout.sizes(), "WALK_COORDINATE": WALK_COORDINATE, "WALK_LINK": WALK_LINK})
 
@@ -2179,7 +2193,7 @@ def _half_kernel(prefix, schedules, layout, response, classes, flag, body, prelu
 
     source = layout.native(
         _HALF + body,
-        REST_EXIT=rest_exit(layout),
+        RESTING=resting(layout),
         preludes=(*SPATIAL.preludes(), FREE_LAW.prelude(), STATUS_CLOCK, SHARED_STORAGE, *preludes),
         SCRATCH=_placed_block(layout, "s", layout.sizes()["PRED_SCRATCH"]),
         FLAG_STAGE=f"{_packed(layout, flag, 'int', 1)}int& {flag}={flag}_all[SUB];",
@@ -2397,9 +2411,15 @@ def _response_fragments(layout: TreeLayout, clocked: bool, twists: bool, classes
     clocks = _native_clocks(clocked, "f", stages=5, column=8)
     velocity = _FORCE.velocity("dof", "f.qdd.data[dof]")
 
-    def stage(action, start="", decide=""):
+    def stage(action, start="", decide="", end="SYNC();"):
         return substitute(
-            _RESPONSE_STAGE, layout.sizes(), START=start, TRANSPOSE_ACTION=action, VELOCITY=velocity, DECIDE=decide
+            _RESPONSE_STAGE,
+            layout.sizes(),
+            START=start,
+            TRANSPOSE_ACTION=action,
+            VELOCITY=velocity,
+            DECIDE=decide,
+            END_SYNC=end,
         )
 
     # The decided step's response: the border's words, on the roots it changed.
@@ -2412,7 +2432,7 @@ def _response_fragments(layout: TreeLayout, clocked: bool, twists: bool, classes
         "RESPONSE": _trial_response(layout),
         "SATURATE": substitute(SATURATE_DRIVES, layout.sizes(), ROOT=_root(layout)),
         "BORDER": border_solve(layout, classes),
-        "SECOND_RESPONSE": stage(changed + "float value=s[$WHITE+col];"),
+        "SECOND_RESPONSE": stage(changed + "float value=s[$WHITE+col];", end="PACKED_SYNC(MOVED);"),
         "TRANSPORT_BLOCK": _transport_block(layout),
         "TWIST_BLOCK": _twist_block() if twists else "",
         **{name: text for name, text in clocks.items() if name not in ("CLOCK2", "CLOCK3")},
@@ -2494,7 +2514,7 @@ def get_one_predictor_kernel(
     walked = tuple(cls for cls in classes if cls is not None)
     source = layout.native(
         _HALF + _ONE_PREDICTOR,
-        REST_EXIT=rest_exit(layout),
+        RESTING=resting(layout),
         preludes=(
             *SPATIAL.preludes(),
             FREE_LAW.prelude(),
