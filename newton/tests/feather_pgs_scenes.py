@@ -1270,13 +1270,15 @@ def _limb(
     return joints, body
 
 
-def sprawl(*, mu: float = 0.8, fingers: int = 5, finger_links: int = 4, worlds: int = 1) -> Scene:
+def sprawl(*, mu: float = 0.8, fingers: int = 5, finger_links: int = 4, worlds: int = 1, box: bool = False) -> Scene:
     """A humanoid-like free torso lying on the ground with two hands, two legs and a neck: 66 coordinates.
 
     Arms (4 links) end in ``fingers`` fingers of ``finger_links`` links fanned
     in the ground plane, legs have 5 links and the neck 2. Every link carries a
     3 cm sphere and every joint lies at the spheres' height, so the whole tree
     rests on the ground through one contact per link plus the torso's box.
+    ``box``: a free 0.5 kg box lies across an arm's second and third links (the warehouse's case: a free body's rows
+    beside a walked tree's, in one world).
     """
     radius = 0.03
 
@@ -1339,10 +1341,17 @@ def sprawl(*, mu: float = 0.8, fingers: int = 5, finger_links: int = 4, worlds: 
             builder, torso, wp.vec3(0.2, 0.0, 0.0), 0.0, links=2, length=0.08, radius=radius, mass=0.2, mu=mu
         )
         builder.add_articulation(joints + neck)
+        if box:
+            body = builder.add_body(
+                xform=wp.transform(wp.vec3(0.08, 0.37, 2.0 * radius + 0.023)),
+                mass=0.5,
+                inertia=_box_inertia(0.5, 0.06, 0.12, 0.02),
+            )
+            builder.add_shape_box(body, hx=0.06, hy=0.12, hz=0.02, cfg=_cfg(mu=mu, density=0.0))
         return _finalize(_replicate(builder, worlds, None) if worlds > 1 else builder, device)
 
     return Scene(
-        "sprawl",
+        "sprawl_box" if box else "sprawl",
         build,
         dt=1.0 / 240.0,
         steps=60,

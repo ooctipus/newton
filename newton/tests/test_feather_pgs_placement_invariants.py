@@ -112,6 +112,25 @@ def test_support_classes_step_as_sides(test, device):
             np.testing.assert_allclose(qd, qd_sides, rtol=0.0, atol=1e-4 * np.abs(qd_sides).max(), err_msg=scene.name)
 
 
+def test_free_body_rows_beside_a_tree_step_as_sides(test, device):
+    """A free body's rows beside a walked tree's in one world, stored by support classes (the warehouse's case: a free
+    box lying on an arm of the sprawl): the free body's entries rank in its class's order (a walk's, up from its last
+    coordinate), so the classes step as the rows' sides, bit for bit on the CPU and to rounding on CUDA. Handing the
+    free body's coordinates first to last spun the box up within a step."""
+    cpu = wp.get_device(device).is_cpu
+    scene = scenes.sprawl(worlds=4, box=True)
+    steps = 30 if cpu else 1
+    classes, qd = _run(scene, device, {"placement": "general"}, steps)
+    sides, qd_sides = _run(scene, device, {"placement": "general", "row_support": False}, steps)
+    test.assertTrue(classes.placement.classed, classes.placement.row_classes_reason)
+    test.assertFalse(sides.placement.classed)
+    test.assertEqual(int(np.count_nonzero(classes.forest.free_body_host)), 4)
+    if cpu:
+        np.testing.assert_array_equal(qd, qd_sides)
+    else:
+        np.testing.assert_allclose(qd, qd_sides, rtol=0.0, atol=1e-4 * np.abs(qd_sides).max())
+
+
 class TestPlacementInvariants(unittest.TestCase):
     pass
 
@@ -126,6 +145,12 @@ add_function_test(
     TestPlacementInvariants,
     "test_support_classes_step_as_sides",
     test_support_classes_step_as_sides,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestPlacementInvariants,
+    "test_free_body_rows_beside_a_tree_step_as_sides",
+    test_free_body_rows_beside_a_tree_step_as_sides,
     devices=get_test_devices(),
 )
 
