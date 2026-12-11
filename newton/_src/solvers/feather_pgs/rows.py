@@ -680,17 +680,17 @@ class RowLaws:
         for size in sizes:
             self._launch_prefix_warp(solver, self.joint_limit_warp_kernels[size], size, law, support)
 
-    def bound_topology(self, solver, contacts: Contacts | None) -> None:
+    def bound_topology(self, solver, contacts: Contacts | None, rows_held: bool) -> None:
         """Snapshot where each world's topology rows (mimics, links, limits) end and its contacts start
         (``topology_rows``), where the row pass holds the dense rows' order, and decide which worlds keep their
-        contacts' rows (the contact set is a collision pass's); the placement clears the dense rows' diagonals in the
-        same launch (:meth:`.placement.Placement.bound_topology`). Whether the contact set is the last step's is the
+        contacts' rows (the contact set is a collision pass's); on a substep that forms its rows (not ``rows_held``)
+        the placement clears the dense rows' diagonals in the same launch (:meth:`.placement.Placement.bound_topology`). Whether the contact set is the last step's is the
         word the patch build published (:meth:`build_patches`, before this), with whether it held the frame's regions;
         no frame is kept where it did not run."""
         placement = solver.placement
         holds = _holds_contact_rows(contacts)
         placement.bound_topology(
-            self.friction_patches.frame_words() if holds else placement.arrays.placeholder(wp.int32)
+            self.friction_patches.frame_words() if holds else placement.arrays.placeholder(wp.int32), rows_held
         )
 
     def write_contacts(

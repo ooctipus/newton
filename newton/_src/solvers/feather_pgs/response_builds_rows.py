@@ -233,8 +233,10 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
     def write_held_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int):
         """Store the record of row ``slot`` that a substep holds (``contact_row_life``): its rhs (its rhs plus
         ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`) and, for a
-        dense row, the moving words it takes from its record's own diagonal (the row pass zeroes the dense rows'
-        diagonals), its diagonal restored to the row; the rest of its record stays the substep's that formed it."""
+        dense row, the moving words it takes from its record's own diagonal, its diagonal restored to the row (the row
+        pass clears none on a substep that holds, but a world whose rows run in the arena has its contact rows'
+        diagonals zeroed every substep as it moves to its run, :func:`.placement._take_runs`); the rest of its record
+        stays the substep's that formed it."""
         at = record_at(records, line, slot)
         if at >= 0:
             law_rhs = rows.rhs[line, slot]

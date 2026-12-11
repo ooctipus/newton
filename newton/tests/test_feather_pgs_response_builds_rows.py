@@ -283,10 +283,10 @@ class TestHeldDenseRows(unittest.TestCase):
 
     def test_held_row_takes_the_fresh_rows_rhs_where_its_tree_rests(self):
         """One step of two substeps from rest: rows held on the second substep (``contact_row_life=2``) keep the
-        diagonals the first substep formed (those of a step of that one substep alone, bit for bit; the row's
-        diagonal is its record's, restored over the row pass's clear) and re-form their rhs at the second substep's
-        poses; where the tree barely moved (it starts at rest, one 2 ms substep), each held row's rhs word is the fresh
-        rows' (``contact_row_life=1``) to float rounding of the tree's motion. A fresh friction row's diagonal is not
+        diagonals the first substep formed (those of a step of that one substep alone, bit for bit; the row keeps its
+        diagonal, which its record holds too: the row pass clears none on a substep that holds) and re-form their rhs at
+        the second substep's poses; where the tree barely moved (it starts at rest, one 2 ms substep), each held row's
+        rhs word is the fresh rows' (``contact_row_life=1``) to float rounding of the tree's motion. A fresh friction row's diagonal is not
         the held one's: it takes the friction point the first substep's impulses moved."""
         words = {}
         for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2)):
@@ -389,6 +389,37 @@ class TestHeldDenseRows(unittest.TestCase):
         np.testing.assert_array_equal(held["words"][spinning], fresh["words"][spinning])
         np.testing.assert_array_equal(held["words"][~spinning, 0], first["words"][~spinning, 0])
         self.assertFalse(np.array_equal(held["words"][~spinning, 0], fresh["words"][~spinning, 0]))
+
+    def test_held_box_lands_on_a_line_without_records(self):
+        """A free 1 kg box dropped from 0.5 m (2.9 m/s at the ground), one collision pass a 1/60 s step of four
+        substeps, the warm start carrying its contacts' impulses, its rows held (``contact_row_life`` 2 and 4) on a line
+        whose dense rows keep no records: it lands as rows formed every substep land it. A held row keeps the diagonal
+        the substep that formed it left; were it cleared, the row would sit out its held substeps while the carried
+        impulse acted alone, and the box would leave the ground (1.7 m/s at life 2, 6.5 m/s at life 4)."""
+        import newton  # noqa: PLC0415
+
+        for life in (2, 4):
+            builder = newton.ModelBuilder()
+            builder.add_ground_plane()
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()))
+            shape = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.6, gap=0.01)
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=shape)
+            model = builder.finalize(device=DEVICE)
+            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+            solver = newton.solvers.SolverFeatherPGS(model, substeps=4, contact_row_life=life, pgs_iterations=4)
+            placement = solver.placement
+            self.assertFalse(placement.writes_records and placement.record_first == 0, "no dense row keeps a record")
+            contacts = pipeline.contacts()
+            state, out, control = model.state(), model.state(), model.control()
+            rise = 0.0
+            for _ in range(30):
+                pipeline.collide(state, contacts)
+                state.clear_forces()
+                solver.step(state, out, control, contacts, 1.0 / 60.0)
+                state, out = out, state
+                rise = max(rise, float(state.body_qd.numpy()[0][2]))
+            with self.subTest(life=life):
+                self.assertLess(rise, 0.05, "the box must not leave the ground")
 
 
 class TestLineImpulses(unittest.TestCase):

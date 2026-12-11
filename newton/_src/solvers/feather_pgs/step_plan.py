@@ -654,7 +654,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s4, "prepare_fused_limits", spec.classes.fused_sizes, (laws, "prepare_fused_limits", solver, STATE_IN, DT)),
         (s4, "write_limits", limit_sizes, (laws, "write_limits", solver, STATE_IN, DT, limit_sizes)),
         (s4, "join_patches", True, (patch_build, "join")),
-        (s4, "bound_topology", True, (laws, "bound_topology", solver, CONTACTS)),
+        (s4, "bound_topology", True, (laws, "bound_topology", solver, CONTACTS, ROWS_HELD)),
         (s4, "write_topology_rows", topology is not None, (STEP, "beside", topology, *walk, WRITE_TOPOLOGY)),
         (s4, "write_contacts", True, (laws, "write_contacts", solver, STATE_IN, factor, CONTACTS, DT, route.producer)),
         # The free bodies' run (their contacts) where a colored world holds one.

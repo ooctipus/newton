@@ -1582,16 +1582,19 @@ class Placement:
         """The one writer's unit sources (:mod:`.walk_rows`): an int per row, by world line and row."""
         self.unit_source = self.line_array("unit_source", wp.int32, rows=self.dense_max_constraints, fill=0)
 
-    def bound_topology(self, frame) -> None:
+    def bound_topology(self, frame, rows_held: bool) -> None:
         """Snapshot where each world's topology rows end (:meth:`.rows.RowLaws.bound_topology`) and, where the packed
-        rows hold the response (:attr:`clears_diagonals`), zero the dense rows' diagonals for the one writer's
-        ``|Z|^2 + cfm``, in one launch (:func:`_bound_topology`). The sparse diagonal's and native sparse factors'
+        rows hold the response (:attr:`clears_diagonals`) on a substep that forms its rows, zero the dense rows'
+        diagonals for the one writer's ``|Z|^2 + cfm``, in one launch (:func:`_bound_topology`). A substep that holds
+        its rows (``rows_held``) clears none: a held row keeps its entries and diagonal where they are, and the writer
+        stores a row it forms again whole. The sparse diagonal's and native sparse factors'
         writers store theirs with its CFM. The free bodies' rows, from ``body_base``, keep theirs: their writers stored
         them in the row pass (:mod:`.walk_rows`). No producer between the topology rows and the one writer reads or
         writes the dense rows' diagonals. The same launch decides which worlds keep their contacts' rows this step
         (``frame``: the words whether the step's contact frame is the last step's and whether its patch build held the
         frame's regions, :meth:`.friction_patches.FrictionPatches.frame_words`)."""
-        cleared = min(int(self.dense_max_constraints), int(self.line_rows)) if self.clears_diagonals else 0
+        clears = self.clears_diagonals and not rows_held
+        cleared = min(int(self.dense_max_constraints), int(self.line_rows)) if clears else 0
         wp.launch(
             _bound_topology,
             dim=self.forest.world_count * max(cleared, 1),
