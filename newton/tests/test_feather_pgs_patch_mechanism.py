@@ -191,6 +191,7 @@ class _Scene:
             rigid_contact_normal=wp.zeros(contacts, dtype=wp.vec3, device=device),
             rigid_contact_margin0=wp.zeros(contacts, dtype=float, device=device),
             rigid_contact_margin1=wp.zeros(contacts, dtype=float, device=device),
+            rigid_contact_normal_surface=wp.zeros(contacts, dtype=wp.int32, device=device),
             # Each slot's identity in its pass, which orders a pair's contacts in the frame.
             rigid_contact_key=wp.array(np.arange(contacts), dtype=wp.int64, device=device),
         )
@@ -288,6 +289,8 @@ class _Scene:
             margin = np.concatenate((np.asarray(margin), np.zeros((self.capacity - n, 2))))
             self.contacts.rigid_contact_margin0.assign(margin[:, 0])
             self.contacts.rigid_contact_margin1.assign(margin[:, 1])
+        # Every declaration of whose surface gives a normal, by slot.
+        self.contacts.rigid_contact_normal_surface.assign(np.arange(self.capacity) % 4)
         self.contacts.rigid_contact_count.assign([count])
         _pipeline_order(self.model, self.contacts, count)
         return count
@@ -409,7 +412,7 @@ _CURRENT_EXACT = (
     "body_b",
     "shape_a",
     "shape_b",
-    "flipped",
+    "normal_word",
     "support_gap_limit",
     "eligible",
 )
@@ -572,13 +575,21 @@ _BUILD_SCRATCH = ("members", "centres", "used")
 _PLACEMENT_SCRATCH = ("history", "claim", "proposal")
 
 
+def _pass_word(words):
+    """The part of frame normal words a collision pass decides: the flip and the surface that turns the held normal
+    (bits 0-2). The surface's normal in its body's frame is its build's, at the build's poses: a kept frame keeps its
+    pass's first."""
+    return words & 7
+
+
 def assert_same_state(twin, patches, context="", records=True):
     """Require bitwise-equal arrays in two patch states, the frames' state and what the builds place, and the same
     listed regions. The builds' own scratch (:data:`_BUILD_SCRATCH`, :data:`_PLACEMENT_SCRATCH`) differs between a
     build that makes a frame's regions and one that carries them, so it is not compared.
 
     ``records`` compares the frame records as well: the sorted frame, and the
-    sort's extent, which a kept build leaves empty.
+    sort's extent, which a kept build leaves empty. Without them (a kept frame against
+    a build that sorts) the normal word compares its pass's part (:func:`_pass_word`).
     """
     single, others = (int(count) for count in patches.regions.numpy())
     live = int(patches.extent.numpy()[1])
@@ -601,11 +612,10 @@ def assert_same_state(twin, patches, context="", records=True):
                 continue
             if frame == "current" and name in _PLACEMENT_SCRATCH:
                 continue
-            np.testing.assert_array_equal(
-                getattr(getattr(twin, frame), name).numpy(),
-                getattr(getattr(patches, frame), name).numpy(),
-                f"{context} {frame}.{name}",
-            )
+            mine, theirs = getattr(getattr(twin, frame), name).numpy(), getattr(getattr(patches, frame), name).numpy()
+            if name == "normal_word" and not records:
+                mine, theirs = _pass_word(mine), _pass_word(theirs)
+            np.testing.assert_array_equal(mine, theirs, f"{context} {frame}.{name}")
     for name in ("record", "next_contact"):
         np.testing.assert_array_equal(
             getattr(twin.view, name).numpy(), getattr(patches.view, name).numpy(), f"{context} view.{name}"
@@ -1263,7 +1273,7 @@ class _TiledScene:
     """
 
     # Per-contact arrays of a frame.
-    _FIELDS = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
+    _FIELDS = ("shape0", "shape1", "point0", "point1", "normal", "normal_surface", "margin0", "margin1")
 
     def __init__(self, device, seed, copies, *, worlds, contacts):
         self.base = base = _Scene("cpu", seed, worlds=worlds, contacts=contacts, shapeless_pairs=False)
@@ -1791,6 +1801,7 @@ _CONTACT_FIELDS = (
     "rigid_contact_normal",
     "rigid_contact_margin0",
     "rigid_contact_margin1",
+    "rigid_contact_normal_surface",
     "rigid_contact_key",
 )
 
@@ -1937,7 +1948,7 @@ _PASS_FIELDS = (
     "body_b",
     "shape_a",
     "shape_b",
-    "flipped",
+    "normal_word",
     "owner",
 )
 
@@ -1945,11 +1956,10 @@ _PASS_FIELDS = (
 def _assert_same_pass(held, plain, live, context):
     """Require a held build's pass fields (:data:`_PASS_FIELDS`) and ring bitwise as those of a build that sorts."""
     for name in _PASS_FIELDS:
-        np.testing.assert_array_equal(
-            getattr(held.current, name).numpy()[:live],
-            getattr(plain.current, name).numpy()[:live],
-            f"{context} current.{name}",
-        )
+        mine, theirs = getattr(held.current, name).numpy()[:live], getattr(plain.current, name).numpy()[:live]
+        if name == "normal_word":
+            mine, theirs = _pass_word(mine), _pass_word(theirs)
+        np.testing.assert_array_equal(mine, theirs, f"{context} current.{name}")
     np.testing.assert_array_equal(
         held.view.next_contact.numpy()[:live], plain.view.next_contact.numpy()[:live], f"{context} view.next_contact"
     )

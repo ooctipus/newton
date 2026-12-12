@@ -34,6 +34,7 @@ from newton._src.solvers.feather_pgs.friction_patches import (
     StoredAnchor,
     _build_pair,
     _finish_contact,
+    _held_word,
     _local_surface,
     _PatchFrame,
     _region_anchor,
@@ -75,7 +76,7 @@ def pair_codes(keys, stride=None):
     return codes
 
 
-_RECORDS = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
+_RECORDS = ("shape0", "shape1", "point0", "point1", "normal", "normal_surface", "margin0", "margin1")
 
 
 def frame_order(model, contacts):
@@ -115,6 +116,7 @@ def _prepare(
     point0: wp.array[wp.vec3],
     point1: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
+    normal_surface: wp.array[int],
     margin0: wp.array[float],
     margin1: wp.array[float],
     shape_body: wp.array[int],
@@ -197,6 +199,7 @@ def _prepare(
     # filtered regions must still be able to carry their anchor history.
     frame.support_gap_limit[c] = wp.max(support_gap_limit, 0.0)
     frame.eligible[c] = int(eligible)
+    word = _held_word(normal_surface[c], a, b, q, -n)
     flip = int(ka > kb)
     if flip != 0:
         t = a
@@ -214,7 +217,7 @@ def _prepare(
     frame.body_b[c] = b
     frame.shape_a[c] = sa
     frame.shape_b[c] = sb
-    frame.flipped[c] = flip
+    frame.normal_word[c] = flip | word
     frame.surface_a[c] = surface_b if flip != 0 else surface_a
     frame.surface_b[c] = surface_a if flip != 0 else surface_b
     frame.center[c] = contact_point(translation_a, offset_a, separation, 0.5)
@@ -570,7 +573,7 @@ class ReferencePatches:
             "body_b",
             "shape_a",
             "shape_b",
-            "flipped",
+            "normal_word",
             "owner",
             "valid",
             "used",
@@ -612,6 +615,7 @@ class ReferencePatches:
                 contacts.rigid_contact_point0,
                 contacts.rigid_contact_point1,
                 contacts.rigid_contact_normal,
+                contacts.rigid_contact_normal_surface,
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
                 model.shape_body,

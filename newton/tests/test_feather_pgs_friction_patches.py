@@ -13,6 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.contact_data import NORMAL_SURFACE_SHAPE0, NORMAL_SURFACE_SHAPE1
 from newton._src.solvers.feather_pgs.friction_patches import (
     FrictionPatches,
     _FrictionPatchState,
@@ -107,6 +108,7 @@ def _patch_fixture(
         ),
         rigid_contact_margin0=wp.zeros(n, dtype=float, device=device),
         rigid_contact_margin1=wp.zeros(n, dtype=float, device=device),
+        rigid_contact_normal_surface=wp.zeros(n, dtype=wp.int32, device=device),
         # Each contact's identity in its pass, which orders a pair's contacts in the frame.
         rigid_contact_key=wp.array(np.arange(n), dtype=wp.int64, device=device),
     )
@@ -475,6 +477,51 @@ class TestFrictionPatchHistory(unittest.TestCase):
         # Each member's rows see the pair from body B to body A: the carrier its record negated, the reversed member
         # the record itself.
         carried = normals.numpy()[carrier]
+        expected = [-carried, carried] if carrier == 0 else [carried, -carried]
+        np.testing.assert_array_equal(directions.numpy(), expected)
+
+    def test_turned_record_turns_its_rows_and_frame(self):
+        """Past the held rows' bound, act along each contact's turned record: its frame's normal (the anchor's plane)
+        along its own, and a region's rows along its carrier's, the carrier's (a free pair) and each member's alike."""
+        tilt = 0.05
+        record = [np.sin(tilt), 0.0, np.cos(tilt)]
+        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0], [0.1, 0, 0]], normals=[[0, 0, -1], record])
+        contacts.rigid_contact_shape0.assign([0, 1])
+        contacts.rigid_contact_shape1.assign([1, 0])
+        # Body 0's surface gives both normals: the first contact's shape 0, the reversed second's shape 1.
+        contacts.rigid_contact_normal_surface.assign([int(NORMAL_SURFACE_SHAPE0), int(NORMAL_SURFACE_SHAPE1)])
+        contacts.contact_generation = wp.array([1], dtype=wp.int32, device="cpu")
+        built = contacts.rigid_contact_normal.numpy().copy()
+        patches.build(model, state, contacts, row_turn=0.05)
+        # The store keeps the build's poses, from which the next substep's held frame moves.
+        zeros = wp.zeros(2, dtype=int, device="cpu")
+        lengths = wp.array([3, 3], dtype=int, device="cpu")
+        parents = wp.array([[0, 0, 0], [0, 0, 0]], dtype=int, device="cpu")
+        mu = wp.array([[0.5, 0.5, 0.5], [0.5, 0.5, 0.5]], dtype=float, device="cpu")
+        impulses = wp.array([[2, 1, 0], [2, 1, 0]], dtype=float, device="cpu")
+        solved = SimpleNamespace(body_q=state.body_q, body_qd=wp.zeros(2, dtype=wp.spatial_vector, device="cpu"))
+        routes = patch_routes([(0, parents, mu, impulses, row_lines(parents.device))])
+        com = wp.zeros(2, dtype=wp.vec3, device="cpu")
+        patches.finish(state, solved, com, zeros, zeros, zeros, lengths, routes, 0.005)
+        # Body 0 turns 0.2 rad about x, past the bound: the held frame turns each record with body 0's surface.
+        turn = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.2)
+        state.body_q.assign([wp.transform(wp.vec3(0.0), turn), wp.transform_identity()])
+        patches.build(model, state, contacts, row_turn=0.05)
+        records = contacts.rigid_contact_normal.numpy()
+        np.testing.assert_allclose(records, [wp.quat_rotate(turn, wp.vec3(*n)) for n in built], atol=1.0e-3)
+        # The frame's normal is the record in the frame's order.
+        words = patches.current.normal_word.numpy()[:2]
+        self.assertTrue(np.all(words & 8))
+        orientation = np.where(words & 1, 1.0, -1.0)[:, None]
+        np.testing.assert_array_equal(patches.current.normal.numpy()[:2], orientation * records)
+        # Each member's rows act along the carrier's turned record, each in its own pair orientation.
+        codes = patches.view.carrier.numpy()[:2]
+        self.assertEqual(len(np.unique(codes >> 1)), 1)
+        carrier = int(codes[0] >> 1)
+        directions = wp.empty(2, dtype=wp.vec3, device="cpu")
+        normals = contacts.rigid_contact_normal
+        wp.launch(_region_normals, dim=2, inputs=[patches.view, normals], outputs=[directions], device="cpu")
+        carried = records[carrier]
         expected = [-carried, carried] if carrier == 0 else [carried, -carried]
         np.testing.assert_array_equal(directions.numpy(), expected)
 

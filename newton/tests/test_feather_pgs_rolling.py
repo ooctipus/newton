@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for a held contact on a rolling body: where the collision declares a contact touches
-(``Contacts.rigid_contact_point_share``), a cylinder's or cone's curved side held as its axis point plus a radius, and
-FeatherPGS rolling bodies that keep their energy while a collision pass's contacts are held over its substeps."""
+(``Contacts.rigid_contact_point_share``), a cylinder's or cone's curved side held as its axis point plus a radius,
+FeatherPGS rolling bodies that keep their energy while a collision pass's contacts are held over its substeps, and a
+held contact's normal moved with the surface that gives it (``Contacts.rigid_contact_normal_surface``)."""
 
 import unittest
 
@@ -11,6 +12,20 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.contact_data import (
+    NORMAL_SURFACE_BOTH_FLAT,
+    NORMAL_SURFACE_BOTH_ROUNDED,
+    NORMAL_SURFACE_SHAPE0,
+    NORMAL_SURFACE_SHAPE1,
+)
+from newton._src.solvers.feather_pgs.contact_laws import contact_bodies
+from newton._src.solvers.feather_pgs.friction_patches import (
+    _from_octahedral,
+    _held_normal,
+    _held_word,
+    _octahedral,
+    _PatchContacts,
+)
 from newton.solvers import SolverFeatherPGS
 
 _DT, _SUBSTEPS = 0.01, 8
@@ -37,6 +52,57 @@ def _contacts(model, device):
         name: getattr(contacts, f"rigid_contact_{name}").numpy()[:n]
         for name in ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1", "point_share")
     }
+
+
+@wp.func
+def _centre(q: wp.array[wp.transform], body: int):
+    if body < 0:
+        return wp.vec3(0.0)
+    return wp.transform_get_translation(q[body])
+
+
+@wp.kernel
+def _held_normals(
+    poses: wp.array2d[wp.transform],
+    inputs: _PatchContacts,
+    normals: wp.array[wp.vec3],
+    held: wp.array2d[wp.vec3],
+):
+    """Each contact's normal built at ``poses[0]`` (:func:`_held_word`) and held over ``poses[1:]`` in turn
+    (:func:`_held_normal`), its record and word carried from one to the next; the witnesses at their bodies' origins."""
+    c = wp.tid()
+    a, b = contact_bodies(inputs.shape0[c], inputs.shape1[c], inputs.shape_body)
+    record = normals[c]
+    word = _held_word(inputs.normal_surface[c], a, b, poses[0], record)
+    for k in range(1, poses.shape[0]):
+        q = poses[k]
+        if ((word >> 1) & 3) != 0:
+            record, word = _held_normal(q, word, _centre(q, a) - _centre(q, b), a, b, record, inputs.row_turn_cosine)
+        held[k - 1, c] = record
+
+
+def _held(surfaces, shapes, normals, poses, row_turn):
+    """Each contact's ``normals``, built at the poses ``poses[0]``, held over the poses ``poses[1:]`` under the bound
+    ``row_turn`` [rad] (shape i on body i, shape 2 static, shape 3 on body 2)."""
+    inputs = _PatchContacts()
+    inputs.shape0 = wp.array([s[0] for s in shapes], dtype=int)
+    inputs.shape1 = wp.array([s[1] for s in shapes], dtype=int)
+    inputs.shape_body = wp.array([0, 1, -1, 2], dtype=int)
+    inputs.normal_surface = wp.array(surfaces, dtype=wp.int32)
+    inputs.row_turn_cosine = float(np.cos(row_turn))
+    held = wp.zeros((len(poses) - 1, len(surfaces)), dtype=wp.vec3)
+    wp.launch(
+        _held_normals,
+        len(surfaces),
+        inputs=[wp.array(poses, dtype=wp.transform), inputs, wp.array(normals, dtype=wp.vec3), held],
+    )
+    return held.numpy()
+
+
+@wp.kernel
+def _octahedral_round_trip(normals: wp.array[wp.vec3], decoded: wp.array[wp.vec3]):
+    c = wp.tid()
+    decoded[c] = wp.normalize(_from_octahedral(_octahedral(normals[c])))
 
 
 def _roll(model, body, radius, v, steps, inertia_axis, device):
@@ -106,6 +172,70 @@ class TestFeatherPGSRolling(unittest.TestCase):
                 # A standing cylinder's cap face: its rim points keep no radius and the midpoint.
                 self.assertEqual(margin, 0.0)
                 self.assertEqual(share, 0.5)
+
+    def test_held_normal_moves_with_its_surface_cpu(self):
+        # Since the build, body 0 turns 0.2 rad about x, then 0.21; body 1 0.1 rad about y and moves 0.01 m along x;
+        # body 2 turns 0.03 rad about x, then 0.06; shape 2 is static. Under the held rows' bound of 0.05 rad, a
+        # normal holds whole while the body whose surface gives it turns within the bound since the build, and once
+        # past it follows that surface for the rest of the hold; it holds against a static surface and for two flat
+        # sides (no surface alone gives it), and lies along its centres' line for two rounded sides, in either
+        # orientation.
+        with wp.ScopedDevice("cpu"):
+            x, y = wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0)
+            turn_0 = [wp.quat_from_axis_angle(x, 0.2), wp.quat_from_axis_angle(x, 0.21)]
+            turn_1 = wp.quat_from_axis_angle(y, 0.1)
+            turn_2 = [wp.quat_from_axis_angle(x, 0.03), wp.quat_from_axis_angle(x, 0.06)]
+            poses = [
+                [
+                    wp.transform_identity(),
+                    wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+                    wp.transform_identity(),
+                ]
+            ] + [
+                [
+                    wp.transform(wp.vec3(0.0), turn_0[k]),
+                    wp.transform(wp.vec3(0.01, 0.0, 0.1), turn_1),
+                    wp.transform(wp.vec3(0.0), turn_2[k]),
+                ]
+                for k in range(2)
+            ]
+            n = wp.vec3(0.0, 0.0, 1.0)
+            line = wp.vec3(0.01, 0.0, 0.1)
+            cases = [
+                (NORMAL_SURFACE_SHAPE0, (0, 1), n, [wp.quat_rotate(t, n) for t in turn_0]),
+                (NORMAL_SURFACE_SHAPE1, (0, 1), -n, [-wp.quat_rotate(turn_1, n)] * 2),
+                (NORMAL_SURFACE_SHAPE0, (3, 1), n, [n, wp.quat_rotate(turn_2[1], n)]),
+                (NORMAL_SURFACE_SHAPE1, (0, 3), -n, [-n, -wp.quat_rotate(turn_2[1], n)]),
+                (NORMAL_SURFACE_SHAPE0, (2, 1), n, [n, n]),
+                (NORMAL_SURFACE_SHAPE1, (2, 1), n, [wp.quat_rotate(turn_1, n)] * 2),
+                (NORMAL_SURFACE_BOTH_FLAT, (0, 1), n, [n, n]),
+                (NORMAL_SURFACE_BOTH_FLAT, (0, 2), n, [n, n]),
+                (NORMAL_SURFACE_BOTH_ROUNDED, (0, 1), n, [line, line]),
+                (NORMAL_SURFACE_BOTH_ROUNDED, (0, 1), -n, [-line, -line]),
+            ]
+            held = _held([c[0] for c in cases], [c[1] for c in cases], [c[2] for c in cases], poses, 0.05)
+            for k in range(2):
+                for (surface, shapes, _normal, directions), got in zip(cases, held[k], strict=True):
+                    expected = np.array(directions[k]) / np.linalg.norm(directions[k])
+                    # The body-frame normal is stored to 13-bit octahedral coordinates: axes exactly.
+                    np.testing.assert_allclose(
+                        got, expected, atol=1e-6, err_msg=f"surface {surface} shapes {shapes} pose {k + 1}"
+                    )
+
+    def test_octahedral_normal_round_trip_cpu(self):
+        # A held normal's body-frame direction keeps the axes exactly and any unit vector within 1e-3 rad.
+        rng = np.random.default_rng(0)
+        normals = rng.normal(size=(4096, 3))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        axes = np.concatenate((np.eye(3), -np.eye(3)))
+        normals = np.concatenate((axes, normals))
+        with wp.ScopedDevice("cpu"):
+            decoded = wp.zeros(len(normals), dtype=wp.vec3)
+            wp.launch(_octahedral_round_trip, len(normals), inputs=[wp.array(normals, dtype=wp.vec3), decoded])
+            decoded = decoded.numpy()
+        np.testing.assert_array_equal(decoded[: len(axes)], axes)
+        angle = np.arccos(np.clip(np.sum(decoded * normals, axis=1), -1.0, 1.0))
+        self.assertLess(angle.max(), 1.0e-3)
 
     def test_declared_share_and_curved_sides_cpu(self):
         self._declared(wp.get_device("cpu"))

@@ -67,6 +67,7 @@ import numpy as np
 import warp as wp
 
 from ...core.contact_pool import ContactField, ContactPool
+from ...geometry.contact_data import NORMAL_SURFACE_BOTH_ROUNDED, NORMAL_SURFACE_SHAPE0, NORMAL_SURFACE_SHAPE1
 from ...geometry.contact_sort import body_pair_codes, pair_key_stride
 from ...sim.contacts import GENERATION_SENTINEL
 from . import field_group
@@ -202,7 +203,8 @@ def region_normal(patches: FrictionPatches, c: int, normal: wp.vec3, records: wp
     """Contact ``c``'s normal row's direction: its region carrier's record normal (``records``, the contacts'
     ``rigid_contact_normal``) in ``c``'s orientation (:attr:`FrictionPatches.carrier`), or its own ``normal`` where
     its region holds none. A region's members act along one normal on every route: its candidates in the region law
-    (:mod:`.region_laws`) and its rows, so a converged row sweep and the region visit solve one law."""
+    (:mod:`.region_laws`) and its rows, so a converged row sweep and the region visit solve one law; a held carrier's
+    record that follows its surface (:func:`_rebase_contact`) turns its region's rows with it."""
     if patches.carrier.shape[0] == 0:
         return normal
     code = patches.carrier[c]
@@ -275,7 +277,10 @@ class _PatchFrame:
     body_b: wp.array[int]
     shape_a: wp.array[int]
     shape_b: wp.array[int]
-    flipped: wp.array[int]
+    # The normal's word: bit 0 the flip (the pair's order against its collision record's); above it the held normal's
+    # turn (_held_word, _held_normal): bits 1-2 the surface that turns it, bit 3 turned past the held rows' bound since
+    # the build, bits 4-29 a one-side surface's normal in its body's frame at the build.
+    normal_word: wp.array[int]
     owner: wp.array[int]
     anchor_a: wp.array[wp.vec3]
     anchor_b: wp.array[wp.vec3]
@@ -394,6 +399,7 @@ class _PatchContacts:
     point0: wp.array[wp.vec3]
     point1: wp.array[wp.vec3]
     normal: wp.array[wp.vec3]
+    normal_surface: wp.array[wp.int32]
     margin0: wp.array[float]
     margin1: wp.array[float]
     shape_body: wp.array[int]
@@ -408,6 +414,8 @@ class _PatchContacts:
     same_articulation_gap_gate: float
     articulation_pair_gap_gate: float
     friction_gap: float
+    # The cosine of the turn [rad] a held contact's normal holds within (``contact_row_turn``, :func:`_rebase_contact`).
+    row_turn_cosine: float
     key_stride: int
     # Each shape's tracking word (:func:`.contact_laws.contact_tracked`), empty where no shape tracks: a contact on a
     # tracking volume takes no rows, so it neither joins a region's friction nor carries it.
@@ -475,6 +483,10 @@ def _prepare_contact_fields(
     )
     surface_a = _local_surface(inputs.q, a, translation_a, offset_a)
     surface_b = _local_surface(inputs.q, b, translation_b, offset_b)
+    # The held normal's word (_held_word): which surface turns it, and a one-side surface's normal in its body's frame.
+    word = int(0)
+    if kept == 0:
+        word = _held_word(inputs.normal_surface[c], a, b, inputs.q, -n)
     art_a = int(-1)
     art_b = int(-1)
     if a >= 0 and a < inputs.body_to_articulation.shape[0]:
@@ -530,7 +542,7 @@ def _prepare_contact_fields(
         frame.body_b[c] = b
         frame.shape_a[c] = sa
         frame.shape_b[c] = sb
-        frame.flipped[c] = flip
+        frame.normal_word[c] = flip | word
         mu_a = float(0.0)
         mu_b = float(0.0)
         if sa >= 0:
@@ -795,6 +807,85 @@ def _pose_twist(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], b
     return twist
 
 
+_OCTAHEDRAL_STEP = wp.constant(1.0 / 4095.0)
+"""One step of a 13-bit octahedral coordinate (:func:`_octahedral`)."""
+
+
+@wp.func
+def _octahedral(n: wp.vec3):
+    """A unit vector's octahedral code in bits 4-29 (13 bits a coordinate, axes exact, :func:`_from_octahedral`)."""
+    r = 1.0 / (wp.abs(n[0]) + wp.abs(n[1]) + wp.abs(n[2]))
+    x = n[0] * r
+    y = n[1] * r
+    if n[2] < 0.0:
+        ox = x
+        x = (1.0 - wp.abs(y)) * wp.where(ox >= 0.0, 1.0, -1.0)
+        y = (1.0 - wp.abs(ox)) * wp.where(y >= 0.0, 1.0, -1.0)
+    u = int(wp.round((x + 1.0) * 4095.0))
+    v = int(wp.round((y + 1.0) * 4095.0))
+    return (u << 4) | (v << 17)
+
+
+@wp.func
+def _from_octahedral(word: int):
+    """A vector along the unit vector bits 4-29 of ``word`` code (:func:`_octahedral`), of length up to 1."""
+    x = float((word >> 4) & 8191) * _OCTAHEDRAL_STEP - 1.0
+    y = float((word >> 17) & 8191) * _OCTAHEDRAL_STEP - 1.0
+    z = 1.0 - wp.abs(x) - wp.abs(y)
+    t = wp.max(-z, 0.0)
+    x += wp.where(x >= 0.0, -t, t)
+    y += wp.where(y >= 0.0, -t, t)
+    return wp.vec3(x, y, z)
+
+
+@wp.func
+def _held_word(surface: int, a: int, b: int, q: wp.array[wp.transform], normal: wp.vec3):
+    """A new frame's normal word above its flip bit (:attr:`_PatchFrame.normal_word`) for a contact between bodies
+    ``a`` and ``b`` whose normal ``surface`` declares (Contacts.rigid_contact_normal_surface): that declaration in bits
+    1-2 where its surface turns the held normal (two rounded sides', or one side's on a body; else 0, held whole), and
+    one side's ``normal`` (the record's orientation) in that body's frame (:func:`_octahedral`)."""
+    if surface == NORMAL_SURFACE_BOTH_ROUNDED:
+        return surface << 1
+    body = wp.where(surface == NORMAL_SURFACE_SHAPE0, a, b)
+    if (surface == NORMAL_SURFACE_SHAPE0 or surface == NORMAL_SURFACE_SHAPE1) and body >= 0:
+        return (surface << 1) | _octahedral(wp.quat_rotate_inv(wp.transform_get_rotation(q[body]), normal))
+    return 0
+
+
+@wp.func
+def _held_normal(
+    q: wp.array[wp.transform],
+    word: int,
+    line: wp.vec3,
+    a: int,
+    b: int,
+    record: wp.vec3,
+    row_turn_cosine: float,
+):
+    """A held contact's unit record normal at the poses ``q`` and its word (:func:`_held_word`): the record's (the
+    build's until the first turn) while the surface that gives it turns within the held rows' bound
+    (``row_turn_cosine``) since the build; once past it, the surface's for the rest of the hold. One side's surface
+    carries it (its normal in its body's frame, in the word); two rounded sides' lies along ``line``, their centres'
+    (A's less B's), in the record's orientation. ``a`` and ``b`` are its shapes' bodies."""
+    surface = (word >> 1) & 3
+    turned = record
+    if surface == NORMAL_SURFACE_BOTH_ROUNDED:
+        turned = -line
+        if wp.dot(turned, record) < 0.0:
+            turned = line
+    else:
+        body = wp.where(surface == NORMAL_SURFACE_SHAPE0, a, b)
+        turned = wp.quat_rotate(wp.transform_get_rotation(q[body]), _from_octahedral(word))
+    length = wp.length(turned)
+    if (word & 8) == 0:
+        if wp.dot(turned, record) >= row_turn_cosine * length:
+            return record, word
+        word = word | 8
+    if length > 0.0:
+        return turned * (1.0 / length), word
+    return record, word
+
+
 @wp.func
 def _carried_displacement(
     q: wp.array[wp.transform], a: int, displacement: wp.vec3, old_normal: wp.vec3, normal: wp.vec3
@@ -839,9 +930,43 @@ def _rebase_contact(
     sb = inputs.shape1[c]
     body_a, body_b = contact_bodies(sa, sb, inputs.shape_body)
     q = inputs.q
+    # A held contact is one linearization at its pass's build, with one normal, its record: held whole while the
+    # surface that gives that normal turns within the held rows' bound since the build; past it, the normal follows
+    # that surface (:func:`_held_normal`), and all that reads it with it: the rows' gap, point and direction (a
+    # region's rows read their carrier's record) and the frame's normal, the anchor's plane, whose transport turns
+    # from the normal the last store kept.
+    record_normal = inputs.normal[c]
+    word = frame.normal_word[c]
+    margin0 = inputs.margin0[c]
+    margin1 = inputs.margin1[c]
+    stored_normal = frame.normal[c]
     _normal, translation_a, offset_a, _translation_b, _offset_b, separation, _gap = contact_points(
-        inputs.normal[c], inputs.point0[c], inputs.point1[c], inputs.margin0[c], inputs.margin1[c], body_a, body_b, q
+        record_normal, inputs.point0[c], inputs.point1[c], margin0, margin1, body_a, body_b, q
     )
+    if ((word >> 1) & 3) != 0:
+        # The centres' line is the separation less the margins along the record normal.
+        normal, turned_word = _held_normal(
+            q,
+            word,
+            separation - (margin0 + margin1) * record_normal,
+            body_a,
+            body_b,
+            record_normal,
+            inputs.row_turn_cosine,
+        )
+        if turned_word != word:
+            frame.normal_word[c] = turned_word
+        if (turned_word & 8) != 0:
+            # The surface points' margins lie along the record normal: moved with it, not recomputed.
+            delta = normal - record_normal
+            offset_a += margin0 * delta
+            separation += (margin0 + margin1) * delta
+            inputs.normal[c] = normal
+            # The frame's normal in the frame's order.
+            if (word & 1) != 0:
+                frame.normal[c] = normal
+            else:
+                frame.normal[c] = -normal
     centre = contact_point(translation_a, offset_a, separation, 0.5)
     frame.center[c] = centre
     # The last solve's centre of pressure, which its finish recorded: this substep's finish records its own.
@@ -869,9 +994,9 @@ def _rebase_contact(
     carried = int(-1)
     n = frame.normal[c]
     if valid != 0:
-        old_normal = n
+        old_normal = stored_normal
         if a >= 0:
-            old_normal = wp.transform_vector(wp.transform_inverse(previous_q[a]), n)
+            old_normal = wp.transform_vector(wp.transform_inverse(previous_q[a]), stored_normal)
         error = _carried_displacement(q, a, frame.displacement[c], old_normal, n)
         error += _pose_motion(q, previous_q, a, pa) - _pose_motion(q, previous_q, b, pa)
         error -= n * wp.dot(error, n)
@@ -890,7 +1015,7 @@ def _rebase_contact(
     frame.twist[c] = twist
     frame.source[c] = carried
     frame.valid[c] = 1
-    if frame.flipped[c] != 0:
+    if (word & 1) != 0:
         n = -n
         error = -error
     t0, t1 = contact_tangent_basis(n)
@@ -1240,10 +1365,10 @@ def _settle_region(
     frame.anchor_b[c] = anchor_b
     frame.pressure[c] = anchor_a
     frame.valid[c] = 1
-    if frame.flipped[c] != 0:
+    if (frame.normal_word[c] & 1) != 0:
         n = -n
     t0, t1 = contact_tangent_basis(n)
-    if frame.flipped[c] != 0:
+    if (frame.normal_word[c] & 1) != 0:
         error = -error
     record = FrictionRecord()
     record.point = pa
@@ -1710,10 +1835,10 @@ def _propose_region(
     frame.carrier[member_start] = first
     # The region's one normal, its carrier's, on every member in its own orientation (region_normal).
     if patches.carrier.shape[0] > 0 and patches.carrier[first] >= 0:
-        flip = frame.flipped[first]
+        flip = frame.normal_word[first] & 1
         for j in range(member_start, member_stop):
             m = frame.members[j]
-            patches.carrier[m] = 2 * first + int(frame.flipped[m] == flip)
+            patches.carrier[m] = 2 * first + int((frame.normal_word[m] & 1) == flip)
     location, spin_arm = _region_location(
         frame.members[member_start], first, carry_only, member_start, member_stop, frame
     )
@@ -2008,7 +2133,7 @@ _BUILD_FIELDS = frozenset(
         "center",
         "radius",
         "support_gap_limit",
-        "flipped",
+        "normal_word",
         "source",
         "eligible",
         "foot",
@@ -2313,7 +2438,7 @@ class _FrictionPatchState:
                 "body_b",
                 "shape_a",
                 "shape_b",
-                "flipped",
+                "normal_word",
                 "owner",
                 "valid",
                 "source",
@@ -2342,11 +2467,14 @@ class _FrictionPatchState:
         same_articulation_gap_gate=0.0,
         articulation_pair_gap_gate=0.0,
         friction_gap=float("inf"),
+        row_turn=np.pi,
         tracking=None,
         held=False,
     ):
         """Build the current patch frame from ``contacts``, in the collision pipeline's order (see
-        :class:`_FrictionPatchState`); ``tracking`` is each shape's tracking word (``None`` where no shape tracks).
+        :class:`_FrictionPatchState`); ``tracking`` is each shape's tracking word (``None`` where no shape tracks);
+        ``row_turn`` [rad] the turn a held contact's normal holds within (``contact_row_turn``,
+        :func:`_rebase_contact`; by default any: held whole).
         ``held``: a later substep of one collision pass, whose frame the last substep's finish moved to this
         substep's poses (:meth:`finish`): it builds nothing, and opens only the substep's own updater, so the
         substep's bound launches follow it rather than the collision substep's (it follows the moved frame's words:
@@ -2370,6 +2498,7 @@ class _FrictionPatchState:
             "same_articulation_gap_gate": same_articulation_gap_gate,
             "articulation_pair_gap_gate": articulation_pair_gap_gate,
             "friction_gap": friction_gap,
+            "row_turn": row_turn,
             "tracking": tracking,
         }
         # What the finish of a substep before the step's last moves the frame with (:meth:`finish`).
@@ -2482,13 +2611,14 @@ class _FrictionPatchState:
         same_articulation_gap_gate=0.0,
         articulation_pair_gap_gate=0.0,
         friction_gap=float("inf"),
+        row_turn=np.pi,
         tracking=None,
     ):
         """Return the inputs of :func:`_prepare` that ``contacts`` and :meth:`build`'s gates give."""
         inputs = _PatchContacts()
         inputs.shape0, inputs.shape1 = contacts.rigid_contact_shape0, contacts.rigid_contact_shape1
         inputs.point0, inputs.point1 = contacts.rigid_contact_point0, contacts.rigid_contact_point1
-        inputs.normal = contacts.rigid_contact_normal
+        inputs.normal, inputs.normal_surface = contacts.rigid_contact_normal, contacts.rigid_contact_normal_surface
         inputs.margin0, inputs.margin1 = contacts.rigid_contact_margin0, contacts.rigid_contact_margin1
         inputs.shape_body, inputs.shape_mu, inputs.shape_gap = (
             model.shape_body,
@@ -2501,6 +2631,7 @@ class _FrictionPatchState:
         inputs.same_articulation_gap_gate = same_articulation_gap_gate
         inputs.articulation_pair_gap_gate = articulation_pair_gap_gate
         inputs.friction_gap = friction_gap
+        inputs.row_turn_cosine = float(np.cos(row_turn))
         inputs.key_stride = self.key_stride
         inputs.tracking = tracking
         return [
@@ -2792,7 +2923,7 @@ def _surface_slip(surface_velocity: wp.array[wp.vec3], frame: _PatchFrame, c: in
     pipeline's ``u1 - u0`` (side a its shape0's), negated where the frame flips the pair; zero where none moves."""
     if surface_velocity.shape[0] == 0:
         return wp.vec3(0.0)
-    if frame.flipped[c] != 0:
+    if (frame.normal_word[c] & 1) != 0:
         return -surface_velocity[c]
     return surface_velocity[c]
 
@@ -2848,10 +2979,10 @@ def _finish_contact(
         return
     n = frame.normal[c]
     t0, t1 = contact_tangent_basis(n)
-    if frame.flipped[c] != 0:
+    if (frame.normal_word[c] & 1) != 0:
         t0, t1 = contact_tangent_basis(-n)
     tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
-    if frame.flipped[c] != 0:
+    if (frame.normal_word[c] & 1) != 0:
         tangent = -tangent
     a = frame.body_a[c]
     b = frame.body_b[c]

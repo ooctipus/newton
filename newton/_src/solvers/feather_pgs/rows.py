@@ -1093,6 +1093,7 @@ class RowLaws:
                 same_articulation_gap_gate=solver.options.same_articulation_contact_gap_gate,
                 articulation_pair_gap_gate=solver.options.articulation_pair_contact_gap_gate,
                 friction_gap=solver.options.contact_friction_gap_threshold,
+                row_turn=solver.options.contact_row_turn,
                 tracking=self.shape_tracking,
                 held=held,
             )
