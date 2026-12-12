@@ -380,6 +380,7 @@ class Contacts:
                 ContactField("rigid_contact_margin0", wp.float32),
                 ContactField("rigid_contact_margin1", wp.float32),
                 ContactField("rigid_contact_point_share", wp.float32, 0.5),
+                ContactField("rigid_contact_normal_surface", wp.int32),
                 ContactField("rigid_contact_tids", wp.int32, -1),
                 ContactField("rigid_contact_key", wp.int64),
                 ContactField("rigid_contact_force", wp.vec3),
@@ -442,6 +443,13 @@ class Contacts:
             curvature at the contact: a rounded side (a sphere, a capsule, a cylinder's or cone's curved part) touches
             at its own support point against a flat or sharp one, two rounded sides where their spheres meet
             (``radius0 / (radius0 + radius1)`` of the way), any other pair at the midpoint (0.5)."""
+            self.rigid_contact_normal_surface: wp.array[wp.int32]
+            """Whose surface gives a contact's normal, shape (rigid_contact_max,), dtype int: 1 shape 0's, 2 shape 1's
+            (a face against a point or an edge of the other side, a queried distance field, a plane, a heightfield, a
+            flat side under a rounded one), 3 two rounded sides' (the line of their centres), 0 both sides' (two faces,
+            two crossed edges, or a pair whose narrow phase declares none). The narrow phase declares it where it
+            knows the contact's features; a solver that holds a contact between collision passes turns its normal with
+            that surface."""
             self.rigid_contact_tids: wp.array[wp.int32]
             self.rigid_contact_key: wp.array[wp.int64]
             """Each contact's identity in its pass: its shapes and the feature of its pair that made it (the

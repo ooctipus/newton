@@ -277,6 +277,7 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
             reducer.normal,
             reducer.shape_pairs,
             reducer.contact_fingerprints,
+            reducer.contact_surfaces,
             reducer.contact_slots,
             wp.zeros(2, dtype=wp.int32, device=device),
             wp.zeros(2, dtype=wp.vec4, device=device),

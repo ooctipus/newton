@@ -37,6 +37,10 @@ from ..geometry.broad_phase_tree import BroadPhaseTree
 from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
+    NORMAL_SURFACE_BOTH_FLAT,
+    NORMAL_SURFACE_BOTH_ROUNDED,
+    NORMAL_SURFACE_SHAPE0,
+    NORMAL_SURFACE_SHAPE1,
     ContactData,
     contact_passes_speculative_gap_check,
     contact_separation,
@@ -308,6 +312,7 @@ class ContactWriterData:
     out_margin0: wp.array[float]
     out_margin1: wp.array[float]
     out_tids: wp.array[int]
+    out_normal_surface: wp.array[wp.int32]
     # Per-contact shape properties, empty arrays if not enabled.
     # Zero-values indicate that no per-contact shape properties are set for this contact
     out_stiffness: wp.array[float]
@@ -377,6 +382,8 @@ def _write_contact_at_index(
     writer_data.out_margin0[index] = offset_mag_a
     writer_data.out_margin1[index] = offset_mag_b
     writer_data.out_tids[index] = 0
+    if writer_data.out_normal_surface.shape[0] > 0:
+        writer_data.out_normal_surface[index] = contact_data.normal_surface
 
     if writer_data.out_stiffness.shape[0] > 0:
         writer_data.out_stiffness[index] = contact_data.contact_stiffness
@@ -601,12 +608,15 @@ def declare_rounded_sides(
     contact_offset1: wp.array[wp.vec3],
     contact_margin0: wp.array[float],
     contact_margin1: wp.array[float],
+    contact_normal_surface: wp.array[wp.int32],
     # out
     point_share: wp.array[float],
 ):
     """Declare each live contact's rounded sides once a pass: hold a cylinder's or cone's curved side at its axis point
     plus a radius along the normal (:func:`_rounded_side_radius`) and write where the contact touches
-    (:func:`contact_point_share`). A contact with no rounded side keeps its witness records bit for bit."""
+    (:func:`contact_point_share`). A contact with no rounded side keeps its witness records bit for bit. Two rounded
+    sides give their normal by the line of their centres; one rounded side against a side the narrow phase declared
+    nothing for rests on that side's surface (Contacts.rigid_contact_normal_surface)."""
     tid = wp.tid()
     if tid >= contact_count[0]:
         return
@@ -634,6 +644,14 @@ def declare_rounded_sides(
         contact_offset1[tid] = contact_offset1[tid] - inward
         contact_margin1[tid] = contact_margin1[tid] + apply1
     point_share[tid] = contact_point_share(radius0, radius1)
+    surface = contact_normal_surface[tid]
+    if radius0 > 0.0 and radius1 > 0.0:
+        surface = NORMAL_SURFACE_BOTH_ROUNDED
+    elif surface == NORMAL_SURFACE_BOTH_FLAT and radius0 > 0.0:
+        surface = NORMAL_SURFACE_SHAPE1
+    elif surface == NORMAL_SURFACE_BOTH_FLAT and radius1 > 0.0:
+        surface = NORMAL_SURFACE_SHAPE0
+    contact_normal_surface[tid] = surface
 
 
 @wp.kernel(enable_backward=False)
@@ -5534,6 +5552,7 @@ class CollisionPipeline:
         writer_data.out_margin0 = contacts.rigid_contact_margin0
         writer_data.out_margin1 = contacts.rigid_contact_margin1
         writer_data.out_tids = contacts.rigid_contact_tids
+        writer_data.out_normal_surface = contacts.rigid_contact_normal_surface
 
         writer_data.out_stiffness = contacts.rigid_contact_stiffness
         writer_data.out_damping = contacts.rigid_contact_damping
@@ -5768,6 +5787,7 @@ class CollisionPipeline:
             margin0=contacts.rigid_contact_margin0,
             margin1=contacts.rigid_contact_margin1,
             tids=contacts.rigid_contact_tids,
+            normal_surface=contacts.rigid_contact_normal_surface,
             stiffness=contacts.rigid_contact_stiffness,
             damping=contacts.rigid_contact_damping,
             friction=contacts.rigid_contact_friction,
@@ -5800,6 +5820,7 @@ class CollisionPipeline:
                 contacts.rigid_contact_offset1,
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
+                contacts.rigid_contact_normal_surface,
                 contacts.rigid_contact_point_share,
             ],
             extent=contacts.rigid_contact_count,

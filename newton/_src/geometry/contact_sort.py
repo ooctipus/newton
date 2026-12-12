@@ -124,6 +124,7 @@ class _FullContactArrays:
     margin0: wp.array[float]
     margin1: wp.array[float]
     tids: wp.array[wp.int32]
+    normal_surface: wp.array[wp.int32]
     stiffness: wp.array[float]
     damping: wp.array[float]
     friction: wp.array[float]
@@ -139,6 +140,7 @@ class _FullContactArrays:
     margin0_buf: wp.array[float]
     margin1_buf: wp.array[float]
     tids_buf: wp.array[wp.int32]
+    normal_surface_buf: wp.array[wp.int32]
     stiffness_buf: wp.array[float]
     damping_buf: wp.array[float]
     friction_buf: wp.array[float]
@@ -234,6 +236,7 @@ def _backup_full_kernel(
     data.margin0_buf[i] = data.margin0[i]
     data.margin1_buf[i] = data.margin1[i]
     data.tids_buf[i] = data.tids[i]
+    data.normal_surface_buf[i] = data.normal_surface[i]
     if data.has_shape_props != 0:
         data.stiffness_buf[i] = data.stiffness[i]
         data.damping_buf[i] = data.damping[i]
@@ -260,6 +263,7 @@ def _gather_full_kernel(data: _FullContactArrays, perm: wp.array[wp.int32], coun
     data.margin0[i] = data.margin0_buf[p]
     data.margin1[i] = data.margin1_buf[p]
     data.tids[i] = data.tids_buf[p]
+    data.normal_surface[i] = data.normal_surface_buf[p]
     if data.has_shape_props != 0:
         data.stiffness[i] = data.stiffness_buf[p]
         data.damping[i] = data.damping_buf[p]
@@ -347,6 +351,7 @@ class ContactSorter:
                 ContactField("_full_margin0_buf", wp.float32),
                 ContactField("_full_margin1_buf", wp.float32),
                 ContactField("_full_tids_buf", wp.int32),
+                ContactField("_full_normal_surface_buf", wp.int32),
                 ContactField("_full_match_index_buf", wp.int32),
                 # One chunk of slack past the rows: the tied chunk sort loads the keys in whole tiles.
                 ContactField("_full_key_buf", wp.int64, extra=int(SORT_CHUNK)),
@@ -401,6 +406,7 @@ class ContactSorter:
             "margin0": self._full_margin0_buf,
             "margin1": self._full_margin1_buf,
             "tids": self._full_tids_buf,
+            "normal_surface": self._full_normal_surface_buf,
             "stiffness": self._full_stiffness_buf,
             "damping": self._full_damping_buf,
             "friction": self._full_friction_buf,
@@ -481,6 +487,7 @@ class ContactSorter:
         margin0: wp.array,
         margin1: wp.array,
         tids: wp.array,
+        normal_surface: wp.array,
         stiffness: wp.array | None = None,
         damping: wp.array | None = None,
         friction: wp.array | None = None,
@@ -512,6 +519,7 @@ class ContactSorter:
             margin0: float surface thickness for shape 0.
             margin1: float surface thickness for shape 1.
             tids: int tid array.
+            normal_surface: int array of whose surface gives each normal (ContactData.normal_surface).
             stiffness: Optional float per-contact stiffness.
             damping: Optional float per-contact damping.
             friction: Optional float per-contact friction.
@@ -551,6 +559,7 @@ class ContactSorter:
         data.margin0 = margin0
         data.margin1 = margin1
         data.tids = tids
+        data.normal_surface = normal_surface
         data.stiffness = (
             stiffness if has_props and stiffness is not None and stiffness.shape[0] > 0 else self._full_stiffness_buf
         )
@@ -569,6 +578,7 @@ class ContactSorter:
         data.margin0_buf = self._full_margin0_buf
         data.margin1_buf = self._full_margin1_buf
         data.tids_buf = self._full_tids_buf
+        data.normal_surface_buf = self._full_normal_surface_buf
         data.stiffness_buf = self._full_stiffness_buf
         data.damping_buf = self._full_damping_buf
         data.friction_buf = self._full_friction_buf

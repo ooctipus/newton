@@ -19,6 +19,15 @@ CONTACT_SORT_CONVEX_SUB_KEY_BITS = 3
 # Shape-index width when the shape count is unknown at construction.
 CONTACT_SORT_DEFAULT_SHAPE_INDEX_BITS = 20
 
+# Whose surface gives a contact's normal (ContactData.normal_surface, Contacts.rigid_contact_normal_surface): both
+# sides' (two faces, two crossed edges, or a pair whose narrow phase declares none), shape 0's or shape 1's (a face, a
+# queried distance field, a plane against a point or an edge of the other side), or two rounded sides' (the line of
+# their centres).
+NORMAL_SURFACE_BOTH_FLAT = wp.constant(0)
+NORMAL_SURFACE_SHAPE0 = wp.constant(1)
+NORMAL_SURFACE_SHAPE1 = wp.constant(2)
+NORMAL_SURFACE_BOTH_ROUNDED = wp.constant(3)
+
 
 def contact_sort_shape_index_bits(shape_count: int, sub_key_bits: int) -> int:
     """Return the shape-index bit width of a contact sort key for ``shape_count`` shapes.
@@ -60,6 +69,7 @@ class ContactData:
         contact_damping: Contact damping scale. 0.0 means no damping was set.
         contact_friction_scale: Friction scaling factor. 0.0 means no friction was set.
         sort_sub_key: Sub-key for deterministic contact sorting (encodes edge/triangle/vertex index).
+        normal_surface: Whose surface gives the normal (``NORMAL_SURFACE_*``); 0, both sides', unless declared.
     """
 
     contact_point_center: wp.vec3
@@ -76,6 +86,7 @@ class ContactData:
     contact_damping: float
     contact_friction_scale: float
     sort_sub_key: int
+    normal_surface: int
 
 
 @wp.func

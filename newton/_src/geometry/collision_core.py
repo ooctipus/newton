@@ -16,7 +16,7 @@ from .collision_convex import (
     create_solve_convex_single_contact,
     create_write_convex_query_result,
 )
-from .contact_data import ContactData
+from .contact_data import NORMAL_SURFACE_SHAPE0, ContactData
 from .flags import MeshProperties
 from .mesh_cells import (
     MESH_CELLS_LEVEL_SHIFT,
@@ -416,6 +416,7 @@ def create_compute_gjk_mpr_contacts(
                         contact = ContactData()
                         contact.contact_point_center = 0.5 * (point_a + point_b)
                         contact.contact_normal_a_to_b = face_normal
+                        contact.normal_surface = NORMAL_SURFACE_SHAPE0
                         contact.contact_distance = distance
                         contact.margin_a = margin_a
                         contact.margin_b = margin_b

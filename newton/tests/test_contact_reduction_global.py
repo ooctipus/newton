@@ -810,6 +810,7 @@ def test_export_reduced_contacts_kernel(test, device):
                 reducer.normal,
                 reducer.shape_pairs,
                 reducer.contact_fingerprints,
+                reducer.contact_surfaces,
                 reducer.contact_slots,
                 shape_types,
                 shape_data,

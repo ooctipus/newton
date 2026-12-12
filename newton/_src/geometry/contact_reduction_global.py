@@ -89,7 +89,12 @@ from .collision_core import (
     triangle_face_case,
     triangle_facet_case,
 )
-from .contact_data import ContactData, compute_contact_closing_speeds, contact_within_window
+from .contact_data import (
+    NORMAL_SURFACE_BOTH_FLAT,
+    ContactData,
+    compute_contact_closing_speeds,
+    contact_within_window,
+)
 from .contact_reduction import (
     MAX_CONTACTS_PER_PAIR,
     NUM_NORMAL_BINS,
@@ -529,6 +534,8 @@ class GlobalContactReducerData:
     # Fingerprint per contact: its geometric feature (triangle/edge/vertex index), unique among its pair's
     # candidates. It breaks a slot's score ties (the key's low bits), so the winner never depends on thread order.
     contact_fingerprints: wp.array[wp.int32]
+    # Whose surface gives each buffered contact's normal (ContactData.normal_surface), which its export writes.
+    contact_surfaces: wp.array[wp.int32]
     # The entries in which each buffered candidate raised a slot, which the resolve pass reads: its normal bin's and
     # its voxel group's (-1: none). The resolve then writes the candidate's home entry into the first word (-1: it
     # holds no slot): the first entry, in the order normal bin, voxel, in which it holds a slot. The export writes a
@@ -818,6 +825,7 @@ class GlobalContactReducer:
         self.normal = wp.zeros(buffer_size, dtype=wp.vec2, device=device)  # Octahedral-encoded normals
         self.shape_pairs = wp.zeros(buffer_size, dtype=wp.vec2i, device=device)
         self.contact_fingerprints = wp.zeros(buffer_size, dtype=wp.int32, device=device)
+        self.contact_surfaces = wp.zeros(buffer_size, dtype=wp.int32, device=device)
         self.contact_slots = wp.full(
             buffer_size if enable_reduction else 0, wp.vec2i(-1, -1), dtype=wp.vec2i, device=device
         )
@@ -1004,6 +1012,7 @@ class GlobalContactReducer:
         data.reclaimed_contact_count = self.reclaimed_contact_count
         data.capacity = self.capacity
         data.contact_fingerprints = self.contact_fingerprints
+        data.contact_surfaces = self.contact_surfaces
         data.contact_slots = self.contact_slots
         data.contact_area = self.contact_area
         data.contact_pressure = self.contact_pressure
@@ -1075,6 +1084,7 @@ def export_contact_to_buffer(
     depth: float,
     fingerprint: int,
     reducer_data: GlobalContactReducerData,
+    surface: int = NORMAL_SURFACE_BOTH_FLAT,
 ) -> int:
     """Store a contact in the buffer without reduction.
 
@@ -1086,6 +1096,7 @@ def export_contact_to_buffer(
         depth: Penetration depth (negative = penetrating)
         fingerprint: Deterministic contact identifier (e.g. triangle/edge/vertex index)
         reducer_data: GlobalContactReducerData with all arrays
+        surface: Whose surface gives the normal (ContactData.normal_surface)
 
     Returns:
         Contact ID if successfully stored, -1 if buffer full
@@ -1112,6 +1123,7 @@ def export_contact_to_buffer(
     reducer_data.normal[contact_id] = encode_oct(normal)
     reducer_data.shape_pairs[contact_id] = wp.vec2i(shape_a, shape_b)
     reducer_data.contact_fingerprints[contact_id] = fingerprint
+    reducer_data.contact_surfaces[contact_id] = surface
     if reducer_data.contact_slots.shape[0] > 0:
         reducer_data.contact_slots[contact_id] = wp.vec2i(-1, -1)
 
@@ -1472,6 +1484,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
     voxel_res: wp.vec3i,
     reducer_data: GlobalContactReducerData,
     speculative: bool,
+    surface: int = NORMAL_SURFACE_BOTH_FLAT,
 ) -> int:
     """Export contact with touching-first spatial winners.
 
@@ -1572,7 +1585,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         return -1
     if not _two_depth_holds(raised, keys, entry_idx, voxel_entry_idx, voxel_local_slot, values):
         return -1
-    contact_id = export_contact_to_buffer(shape_a, shape_b, position, normal, depth, fingerprint, reducer_data)
+    contact_id = export_contact_to_buffer(shape_a, shape_b, position, normal, depth, fingerprint, reducer_data, surface)
     if contact_id < 0:
         return -1
     voxel_bit = 1 << wp.static(NUM_SPATIAL_DIRECTIONS + 1)
@@ -1854,6 +1867,7 @@ def write_contact_to_reducer(
         depth=depth,
         fingerprint=contact_data.sort_sub_key,
         reducer_data=reducer_data,
+        surface=contact_data.normal_surface,
     )
 
 
@@ -1938,6 +1952,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
         normal: wp.array[wp.vec2],
         shape_pairs: wp.array[wp.vec2i],
         contact_fingerprints: wp.array[wp.int32],
+        contact_surfaces: wp.array[wp.int32],
         contact_slots: wp.array[wp.vec2i],
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
@@ -1969,6 +1984,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
         contact_data.shape_b = shape_b
         contact_data.gap_sum = gap_sum
         contact_data.sort_sub_key = contact_fingerprints[contact_id]
+        contact_data.normal_surface = contact_surfaces[contact_id]
         writer_func(contact_data, writer_data, -1)
 
     if compact:
@@ -1983,6 +1999,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
             normal: wp.array[wp.vec2],
             shape_pairs: wp.array[wp.vec2i],
             contact_fingerprints: wp.array[wp.int32],
+            contact_surfaces: wp.array[wp.int32],
             contact_slots: wp.array[wp.vec2i],
             shape_types: wp.array[int],
             shape_data: wp.array[wp.vec4],
@@ -2026,6 +2043,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
                             normal,
                             shape_pairs,
                             contact_fingerprints,
+                            contact_surfaces,
                             contact_slots,
                             shape_types,
                             shape_data,
@@ -2051,6 +2069,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
         normal: wp.array[wp.vec2],
         shape_pairs: wp.array[wp.vec2i],
         contact_fingerprints: wp.array[wp.int32],
+        contact_surfaces: wp.array[wp.int32],
         contact_slots: wp.array[wp.vec2i],
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
@@ -2103,6 +2122,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
                             normal,
                             shape_pairs,
                             contact_fingerprints,
+                            contact_surfaces,
                             contact_slots,
                             shape_types,
                             shape_data,
@@ -2125,6 +2145,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any, *, clear_after_expor
                         normal,
                         shape_pairs,
                         contact_fingerprints,
+                        contact_surfaces,
                         contact_slots,
                         shape_types,
                         shape_data,

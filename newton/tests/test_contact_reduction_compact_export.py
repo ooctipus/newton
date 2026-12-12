@@ -149,6 +149,7 @@ class TestCompactContactExport(unittest.TestCase):
                 r.normal,
                 r.shape_pairs,
                 r.contact_fingerprints,
+                r.contact_surfaces,
                 r.contact_slots,
                 fixture.shape_types,
                 fixture.shape_data,

@@ -22,7 +22,7 @@ import warp as wp
 from newton._src.geometry.support_function import GeoTypeEx, _has_verified_hull
 from newton._src.math import orthonormal_basis
 
-from .contact_data import ContactData
+from .contact_data import NORMAL_SURFACE_SHAPE0, NORMAL_SURFACE_SHAPE1, ContactData
 from .mpr import create_support_map_function
 from .types import GeoType
 
@@ -1265,6 +1265,14 @@ def create_build_manifold(
         # World-space normal (computed once for all output contacts)
         normal_world = wp.quat_rotate(orientation_a, normal)
 
+        # Whose surface gives the normal: a face (three or more support points) against an edge or a point of the
+        # other side; both sides' otherwise.
+        template = contact_template
+        if a_count >= 3 and b_count < 3:
+            template.normal_surface = NORMAL_SURFACE_SHAPE0
+        elif b_count >= 3 and a_count < 3:
+            template.normal_surface = NORMAL_SURFACE_SHAPE1
+
         # World-space positions/orientations for post_process_contact
         position_a_ws = position_a_world
         position_b_ws = wp.quat_rotate(orientation_a, relative_position_b) + position_a_world
@@ -1300,6 +1308,7 @@ def create_build_manifold(
                     face_tracker = plane_tracker_a
                     face_anchor = p_a
                 if face_tracker.largest_area_sq > 0.0:
+                    template.normal_surface = NORMAL_SURFACE_SHAPE1 if face_on_b else NORMAL_SURFACE_SHAPE0
                     face_projector = BodyProjector()
                     face_projector.normal = face_tracker.normal * (1.0 / wp.sqrt(face_tracker.largest_area_sq))
                     face_projector.plane_d = -wp.dot(face_anchor, face_projector.normal)
@@ -1341,7 +1350,7 @@ def create_build_manifold(
                             position_a_world,
                             normal_world,
                             writer_data,
-                            contact_template,
+                            template,
                             geom_a,
                             geom_b,
                             position_a_ws,
@@ -1393,7 +1402,7 @@ def create_build_manifold(
                     position_a_world,
                     normal_world,
                     writer_data,
-                    contact_template,
+                    template,
                     geom_a,
                     geom_b,
                     position_a_ws,
@@ -1415,11 +1424,11 @@ def create_build_manifold(
 
             deepest_center_world = wp.quat_rotate(orientation_a, deepest_center_local) + position_a_world
 
-            contact_data = contact_template
+            contact_data = template
             contact_data.contact_point_center = deepest_center_world
             contact_data.contact_normal_a_to_b = normal_world
             contact_data.contact_distance = deepest_signed_distance
-            contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | count_out
+            contact_data.sort_sub_key = (template.sort_sub_key << 3) | count_out
 
             contact_data = post_process_contact(
                 contact_data, geom_a, position_a_ws, quaternion_a_ws, geom_b, position_b_ws, quaternion_b_ws

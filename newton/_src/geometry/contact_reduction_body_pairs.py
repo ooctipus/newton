@@ -1597,6 +1597,7 @@ def _gather_kept_contacts_kernel(
     src_margin0: wp.array[wp.float32],
     src_margin1: wp.array[wp.float32],
     src_tids: wp.array[wp.int32],
+    src_normal_surface: wp.array[wp.int32],
     has_material: int,
     src_stiffness: wp.array[wp.float32],
     src_damping: wp.array[wp.float32],
@@ -1615,6 +1616,7 @@ def _gather_kept_contacts_kernel(
     dst_margin0: wp.array[wp.float32],
     dst_margin1: wp.array[wp.float32],
     dst_tids: wp.array[wp.int32],
+    dst_normal_surface: wp.array[wp.int32],
     dst_stiffness: wp.array[wp.float32],
     dst_damping: wp.array[wp.float32],
     dst_friction: wp.array[wp.float32],
@@ -1641,6 +1643,7 @@ def _gather_kept_contacts_kernel(
                 src_margin0,
                 src_margin1,
                 src_tids,
+                src_normal_surface,
                 has_material,
                 src_stiffness,
                 src_damping,
@@ -1656,6 +1659,7 @@ def _gather_kept_contacts_kernel(
                 dst_margin0,
                 dst_margin1,
                 dst_tids,
+                dst_normal_surface,
                 dst_stiffness,
                 dst_damping,
                 dst_friction,
@@ -1678,6 +1682,7 @@ def _copy_contact(
     src_margin0: wp.array[wp.float32],
     src_margin1: wp.array[wp.float32],
     src_tids: wp.array[wp.int32],
+    src_normal_surface: wp.array[wp.int32],
     has_material: int,
     src_stiffness: wp.array[wp.float32],
     src_damping: wp.array[wp.float32],
@@ -1693,6 +1698,7 @@ def _copy_contact(
     dst_margin0: wp.array[wp.float32],
     dst_margin1: wp.array[wp.float32],
     dst_tids: wp.array[wp.int32],
+    dst_normal_surface: wp.array[wp.int32],
     dst_stiffness: wp.array[wp.float32],
     dst_damping: wp.array[wp.float32],
     dst_friction: wp.array[wp.float32],
@@ -1709,6 +1715,7 @@ def _copy_contact(
     dst_margin0[dst] = src_margin0[i]
     dst_margin1[dst] = src_margin1[i]
     dst_tids[dst] = src_tids[i]
+    dst_normal_surface[dst] = src_normal_surface[i]
     if has_material != 0:
         dst_stiffness[dst] = src_stiffness[i]
         dst_damping[dst] = src_damping[i]
@@ -1729,6 +1736,7 @@ def _scatter_back_kernel(
     src_margin0: wp.array[wp.float32],
     src_margin1: wp.array[wp.float32],
     src_tids: wp.array[wp.int32],
+    src_normal_surface: wp.array[wp.int32],
     has_material: int,
     src_stiffness: wp.array[wp.float32],
     src_damping: wp.array[wp.float32],
@@ -1747,6 +1755,7 @@ def _scatter_back_kernel(
     dst_margin0: wp.array[wp.float32],
     dst_margin1: wp.array[wp.float32],
     dst_tids: wp.array[wp.int32],
+    dst_normal_surface: wp.array[wp.int32],
     dst_stiffness: wp.array[wp.float32],
     dst_damping: wp.array[wp.float32],
     dst_friction: wp.array[wp.float32],
@@ -1783,6 +1792,7 @@ def _scatter_back_kernel(
             src_margin0,
             src_margin1,
             src_tids,
+            src_normal_surface,
             has_material,
             src_stiffness,
             src_damping,
@@ -1798,6 +1808,7 @@ def _scatter_back_kernel(
             dst_margin0,
             dst_margin1,
             dst_tids,
+            dst_normal_surface,
             dst_stiffness,
             dst_damping,
             dst_friction,
@@ -1926,6 +1937,7 @@ _GATHER_SCRATCH = {
     "margin0": wp.float32,
     "margin1": wp.float32,
     "tids": wp.int32,
+    "normal_surface": wp.int32,
 }
 _MATERIAL_SCRATCH = ("stiffness", "damping", "friction")
 
@@ -2415,6 +2427,7 @@ class BodyPairContactReducer:
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
                 contacts.rigid_contact_tids,
+                contacts.rigid_contact_normal_surface,
                 has_material,
                 mat_src[0],
                 mat_src[1],
@@ -2434,6 +2447,7 @@ class BodyPairContactReducer:
                 sc["margin0"],
                 sc["margin1"],
                 sc["tids"],
+                sc["normal_surface"],
                 sc["stiffness"],
                 sc["damping"],
                 sc["friction"],
@@ -2465,6 +2479,7 @@ class BodyPairContactReducer:
                 sc["margin0"],
                 sc["margin1"],
                 sc["tids"],
+                sc["normal_surface"],
                 has_material,
                 sc["stiffness"],
                 sc["damping"],
@@ -2484,6 +2499,7 @@ class BodyPairContactReducer:
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
                 contacts.rigid_contact_tids,
+                contacts.rigid_contact_normal_surface,
                 mat_dst[0],
                 mat_dst[1],
                 mat_dst[2],

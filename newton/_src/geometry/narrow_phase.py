@@ -53,6 +53,9 @@ from ..geometry.contact_data import (
     CONTACT_SORT_CONVEX_SUB_KEY_BITS,
     CONTACT_SORT_DEFAULT_SHAPE_INDEX_BITS,
     CONTACT_SORT_SUB_KEY_BITS,
+    NORMAL_SURFACE_BOTH_FLAT,
+    NORMAL_SURFACE_SHAPE0,
+    NORMAL_SURFACE_SHAPE1,
     SHAPE_PAIR_HFIELD_BIT,
     ContactData,
     contact_passes_gap_check,
@@ -921,6 +924,14 @@ def create_narrow_phase_primitive_kernel(
                                         sat_normals[ci, 0], sat_normals[ci, 1], sat_normals[ci, 2]
                                     )
                                     bb_data.sort_sub_key = sat_feat[ci]
+                                    # The SAT axis gives the normal's surface: a face of box A (axes 0-5), of box
+                                    # B (6-11), or an edge of each (12-20).
+                                    axis = sat_feat[ci] >> 6
+                                    bb_data.normal_surface = NORMAL_SURFACE_BOTH_FLAT
+                                    if axis < 6:
+                                        bb_data.normal_surface = NORMAL_SURFACE_SHAPE0
+                                    elif axis < 12:
+                                        bb_data.normal_surface = NORMAL_SURFACE_SHAPE1
                                     writer_func(bb_data, writer_data, bb_base)
                                     bb_base += 1
                     continue
@@ -1114,6 +1125,8 @@ def create_narrow_phase_primitive_kernel(
                 # Prepare contact data (shared fields for both contacts)
                 contact_data = ContactData()
                 contact_data.contact_normal_a_to_b = contact_normal
+                if is_plane_a:
+                    contact_data.normal_surface = NORMAL_SURFACE_SHAPE0
                 contact_data.radius_eff_a = radius_eff_a
                 contact_data.radius_eff_b = radius_eff_b
                 contact_data.margin_a = margin_offset_a
@@ -2458,6 +2471,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
                     contact_data.margin_b = margin_offset_plane
                     contact_data.shape_a = mesh_shape
                     contact_data.shape_b = plane_shape
+                    contact_data.normal_surface = NORMAL_SURFACE_SHAPE1
                     contact_data.gap_sum = gap_sum
                     contact_data.sort_sub_key = vertex_idx
 
@@ -2589,6 +2603,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
                     contact_data.margin_b = margin_offset_plane
                     contact_data.shape_a = mesh_shape
                     contact_data.shape_b = plane_shape
+                    contact_data.normal_surface = NORMAL_SURFACE_SHAPE1
                     contact_data.gap_sum = gap_sum
                     contact_data.sort_sub_key = vertex_idx
 
@@ -5472,6 +5487,7 @@ class NarrowPhase:
                     self.global_contact_reducer.normal,
                     self.global_contact_reducer.shape_pairs,
                     self.global_contact_reducer.contact_fingerprints,
+                    self.global_contact_reducer.contact_surfaces,
                     self.global_contact_reducer.contact_slots,
                     shape_types,
                     shape_data,

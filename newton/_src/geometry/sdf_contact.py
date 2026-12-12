@@ -8,6 +8,8 @@ import warp as wp
 
 from ..core.host_unique import distinct, row_ids
 from ..geometry.contact_data import (
+    NORMAL_SURFACE_SHAPE0,
+    NORMAL_SURFACE_SHAPE1,
     SHAPE_PAIR_HFIELD_BIT,
     SHAPE_PAIR_INDEX_MASK,
     ContactData,
@@ -2013,6 +2015,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     else:
                                         contact_data.gap_sum = gap_sum
                                     contact_data.sort_sub_key = (my_edge_idx << 2) | (mode << 1)
+                                    # The queried distance field's surface gives the normal: B's in pass 0, A's in 1.
+                                    contact_data.normal_surface = (
+                                        NORMAL_SURFACE_SHAPE1 if mode == 0 else NORMAL_SURFACE_SHAPE0
+                                    )
 
                                     writer_func(contact_data, writer_data, -1)
 
@@ -2599,6 +2605,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         voxel_res_tri,
                                         reducer_data,
                                         wp.static(speculative),
+                                        NORMAL_SURFACE_SHAPE1 if mode == 0 else NORMAL_SURFACE_SHAPE0,
                                     )
 
                         # Defensive cooperative reset before the next outer
@@ -2973,6 +2980,7 @@ def create_mesh_sdf_staged_kernels(
             shape_voxel_resolution[tri_shape],
             reducer_data,
             wp.static(speculative),
+            NORMAL_SURFACE_SHAPE1 if mode == 0 else NORMAL_SURFACE_SHAPE0,
         )
 
     @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 4), grid_stride=False, module="unique")

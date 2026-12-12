@@ -176,3 +176,4 @@ test_mesh_features
 test_mesh_surface_velocity
 test_shape_contact_pairs
 test_solver_collision_frequency
+test_contact_normal_surface
