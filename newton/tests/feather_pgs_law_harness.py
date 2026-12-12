@@ -736,7 +736,7 @@ def anchored_patches(contacts: int, device) -> FrictionPatches:
     patches = FrictionPatches()
     patches.record = wp.array(record, dtype=FrictionRecord, device=device)
     patches.next_contact = wp.full(contacts, -1, dtype=int, device=device)
-    patches.normal = wp.zeros(contacts, dtype=wp.vec3, device=device)
+    patches.carrier = wp.full(contacts, -1, dtype=wp.int32, device=device)
     return patches
 
 

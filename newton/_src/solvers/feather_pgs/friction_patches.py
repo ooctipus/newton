@@ -161,11 +161,12 @@ class FrictionPatches:
 
     record: wp.array[FrictionRecord]
     next_contact: wp.array[int]
-    normal: wp.array[wp.vec3]
-    """Each contact's region normal in the contact's own orientation (from body B to body A, as its rows see it):
-    the normal its region's carrier holds this build, along which every member's normal row acts (the region law's
-    one normal: :func:`region_normal`); zero where a side of the pair is articulated, whose rows keep their own
-    normals. Empty where no body of the model is free: no contact then holds one, and none is written or read."""
+    carrier: wp.array[wp.int32]
+    """Each contact's region carrier, whose record normal every member's normal row acts along (the region law's one
+    normal: :func:`region_normal`): ``2 k + s`` names carrier ``k``, ``s`` 1 where the member's orientation (from
+    body B to body A, as its rows see it) is the carrier's negated record (its own pair order), 0 its record; -1
+    where a side of the pair is articulated, whose rows keep their own normals. Empty where no body of the model is
+    free: no contact then holds one, and none is written or read."""
 
 
 PATCH_ROW_LAW = (
@@ -197,16 +198,20 @@ def patch_friction_location(patches: FrictionPatches, c: int):
 
 
 @wp.func
-def region_normal(patches: FrictionPatches, c: int, normal: wp.vec3) -> wp.vec3:
-    """Contact ``c``'s normal row's direction: its region's normal (:attr:`FrictionPatches.normal`), or its own
-    ``normal`` where its region holds none. A region's members act along one normal on every route: its candidates in
-    the region law (:mod:`.region_laws`) and its rows, so a converged row sweep and the region visit solve one law."""
-    if patches.normal.shape[0] == 0:
+def region_normal(patches: FrictionPatches, c: int, normal: wp.vec3, records: wp.array[wp.vec3]) -> wp.vec3:
+    """Contact ``c``'s normal row's direction: its region carrier's record normal (``records``, the contacts'
+    ``rigid_contact_normal``) in ``c``'s orientation (:attr:`FrictionPatches.carrier`), or its own ``normal`` where
+    its region holds none. A region's members act along one normal on every route: its candidates in the region law
+    (:mod:`.region_laws`) and its rows, so a converged row sweep and the region visit solve one law."""
+    if patches.carrier.shape[0] == 0:
         return normal
-    shared = patches.normal[c]
-    if wp.length_sq(shared) > 0.0:
-        return shared
-    return normal
+    code = patches.carrier[c]
+    if code < 0:
+        return normal
+    shared = records[code >> 1]
+    if (code & 1) != 0:
+        return -shared
+    return shared
 
 
 @wp.func
@@ -480,10 +485,10 @@ def _prepare_contact_fields(
     b_non_free = art_b >= 0 and inputs.is_free_rigid[art_b] == 0
     # The region law's domain: a pair of free bodies or immovable sides; its region normal is placed with its carrier
     # (_propose_region), one of its own until then.
-    if patches.normal.shape[0] > 0:
-        patches.normal[c] = wp.vec3(0.0)
+    if patches.carrier.shape[0] > 0:
+        patches.carrier[c] = -1
         if not (a_non_free or b_non_free):
-            patches.normal[c] = n
+            patches.carrier[c] = 2 * c + 1
     normal_gap_limit = contact_normal_gap_limit(
         a_non_free,
         b_non_free,
@@ -1704,14 +1709,11 @@ def _propose_region(
     history = frame.history[member_start]
     frame.carrier[member_start] = first
     # The region's one normal, its carrier's, on every member in its own orientation (region_normal).
-    if patches.normal.shape[0] > 0 and wp.length_sq(patches.normal[first]) > 0.0:
-        shared = frame.normal[first]
+    if patches.carrier.shape[0] > 0 and patches.carrier[first] >= 0:
+        flip = frame.flipped[first]
         for j in range(member_start, member_stop):
             m = frame.members[j]
-            if frame.flipped[m] != 0:
-                patches.normal[m] = -shared
-            else:
-                patches.normal[m] = shared
+            patches.carrier[m] = 2 * first + int(frame.flipped[m] == flip)
     location, spin_arm = _region_location(
         frame.members[member_start], first, carry_only, member_start, member_stop, frame
     )
@@ -2070,9 +2072,9 @@ class _FrictionPatchState:
 
     def __init__(self, model, capacity, *, pool=None, region_normals=True):
         self.view = FrictionPatches()
-        # Without a free body no contact holds a region normal: the view's normals stay empty, so no kernel writes or
+        # Without a free body no contact holds a region normal: the view's carriers stay empty, so no kernel writes or
         # reads one (region_normal).
-        self.view.normal = wp.empty(0, dtype=wp.vec3, device=model.device)
+        self.view.carrier = wp.empty(0, dtype=wp.int32, device=model.device)
         device = model.device
         if pool is None:
             pool = ContactPool(device=device, rows=capacity)
@@ -2101,7 +2103,7 @@ class _FrictionPatchState:
         self._view_rows = pool.rows(
             (
                 ContactField("next_contact", wp.int32, -1),
-                *((ContactField("normal", wp.vec3),) if region_normals else ()),
+                *((ContactField("carrier", wp.int32, -1),) if region_normals else ()),
             ),
             on_rows=self._on_view_rows,
         )

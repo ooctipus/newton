@@ -13,7 +13,13 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs.friction_patches import _FrictionPatchState, _pose_motion, patch_routes
+from newton._src.solvers.feather_pgs.friction_patches import (
+    FrictionPatches,
+    _FrictionPatchState,
+    _pose_motion,
+    patch_routes,
+    region_normal,
+)
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
 from newton.tests.feather_pgs_law_harness import free_rows, line_rows, row_lines, unpacked_rows
 from newton.tests.feather_pgs_patch_reference import store_frame
@@ -107,6 +113,13 @@ def _patch_fixture(
     patches = _FrictionPatchState(model, max(n, 8))
     patches.build(model, state, contacts)
     return model, state, contacts, patches
+
+
+@wp.kernel
+def _region_normals(patches: FrictionPatches, normals: wp.array[wp.vec3], directions: wp.array[wp.vec3]):
+    """Each contact's normal row direction (:func:`region_normal`), its own being its record from B to A."""
+    c = wp.tid()
+    directions[c] = region_normal(patches, c, -normals[c], normals)
 
 
 def _yaw(points, angle):
@@ -442,6 +455,28 @@ class TestFrictionPatchHistory(unittest.TestCase):
         patches.build(model, state, contacts)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
         self.assertAlmostEqual(float(patches.view.record.numpy()["weight"][:2].sum()), 1.0)
+
+    def test_region_members_act_along_their_carriers_record(self):
+        """Act along the region carrier's record normal on every member, each in its own pair orientation."""
+        tilt = 0.05
+        record = [np.sin(tilt), 0.0, np.cos(tilt)]
+        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0], [0.1, 0, 0]], normals=[[0, 0, -1], record])
+        contacts.rigid_contact_shape0.assign([0, 1])
+        contacts.rigid_contact_shape1.assign([1, 0])
+        patches.build(model, state, contacts)
+        self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
+        codes = patches.view.carrier.numpy()[:2]
+        self.assertTrue(np.all(codes >= 0))
+        self.assertEqual(len(np.unique(codes >> 1)), 1)
+        carrier = int(codes[0] >> 1)
+        normals = contacts.rigid_contact_normal
+        directions = wp.empty(2, dtype=wp.vec3, device="cpu")
+        wp.launch(_region_normals, dim=2, inputs=[patches.view, normals], outputs=[directions], device="cpu")
+        # Each member's rows see the pair from body B to body A: the carrier its record negated, the reversed member
+        # the record itself.
+        carried = normals.numpy()[carrier]
+        expected = [-carried, carried] if carrier == 0 else [carried, -carried]
+        np.testing.assert_array_equal(directions.numpy(), expected)
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip, and release it under motion against saturated friction."""

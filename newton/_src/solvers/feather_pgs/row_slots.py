@@ -176,7 +176,7 @@ def _admit_contact(
             # The normal row's own frame (.contact_input.contact_frame): its point, B's share of the separation from
             # A's surface point (contact_point), and its direction, its region's normal where it is a region's member.
             point = contact_point(translation_a, offset_a, separation, data.point_share[c])
-            direction = region_normal(patches, c, normal)
+            direction = region_normal(patches, c, normal, data.normal)
             lever_a = point
             lever_b = point
             if art_a >= 0:

@@ -1697,7 +1697,7 @@ def _ring_case(device, seed, *, contacts=600, worlds=3):
     view = FrictionPatches()
     view.record = wp.array(record, dtype=FrictionRecord, device=device)
     view.next_contact = wp.array(next_contact, dtype=int, device=device)
-    view.normal = wp.zeros(contacts, dtype=wp.vec3, device=device)
+    view.carrier = wp.full(contacts, -1, dtype=wp.int32, device=device)
     maps = [wp.array(values.astype(np.int32), dtype=int, device=device) for values in (world, slot, path, needed)]
     single = (next_contact == np.arange(contacts)) & (slot >= 0)
     singles = {
@@ -1963,7 +1963,7 @@ def _copy_state(target, source):
             array = getattr(getattr(source, frame), name)
             if isinstance(array, wp.array) and array.shape[0] > 0:
                 wp.copy(getattr(getattr(target, frame), name), array)
-    for name in ("record", "next_contact", "normal"):
+    for name in ("record", "next_contact", "carrier"):
         array = getattr(source.view, name)
         if isinstance(array, wp.array) and array.shape[0] > 0:
             wp.copy(getattr(target.view, name), array)

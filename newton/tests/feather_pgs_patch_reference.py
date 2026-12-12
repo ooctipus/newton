@@ -486,7 +486,7 @@ class ReferencePatches:
         device = model.device
         self.view.record = wp.zeros(capacity, dtype=FrictionRecord, device=device)
         self.view.next_contact = wp.full(capacity, -1, dtype=int, device=device)
-        self.view.normal = wp.zeros(capacity, dtype=wp.vec3, device=device)
+        self.view.carrier = wp.full(capacity, -1, dtype=wp.int32, device=device)
         self.body_world = model.body_world
         self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
         self.update_geometry(model)

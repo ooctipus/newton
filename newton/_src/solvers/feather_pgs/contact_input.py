@@ -205,7 +205,7 @@ def contact_frame(data: ContactInput, law: PatchRowLaw, c: int) -> ContactFrame:
         patch_friction_location(law.patches, c),
         data.point_share[c],
     )
-    normal = region_normal(law.patches, c, frame.normal)
+    normal = region_normal(law.patches, c, frame.normal, data.normal)
     # A carrier's region normal is its own: only a member whose normal differs takes the region's frame.
     if normal[0] != frame.normal[0] or normal[1] != frame.normal[1] or normal[2] != frame.normal[2]:
         tangent0, tangent1 = contact_tangent_basis(normal)
