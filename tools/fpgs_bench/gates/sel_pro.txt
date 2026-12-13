@@ -179,3 +179,4 @@ test_solver_collision_frequency
 test_contact_normal_surface
 test_feather_pgs_tree_body_flags
 test_feather_pgs_free_words
+test_feather_pgs_variational

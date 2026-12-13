@@ -90,6 +90,7 @@ from .tree_scan import (
     WALK_LINEAR,
     WalkClass,
 )
+from .variational import VariationalStep
 
 # FeatherPGS takes no gradients: its kernels compile no adjoints.
 wp.set_module_options({"enable_backward": False})
@@ -236,6 +237,8 @@ class TreeFactor:
         # The border's status word (tree_kinetic_state.border_solve): bit 0 a tree past its slip capacity, bit 1 a
         # pivot not positive, bit 2 a decided step on a tree the walk does not hold.
         self.walk_release_status = wp.zeros(1, dtype=wp.int32, device=model.device)
+        # The energy-keeping step of the trees whose explicit step drifts (variational.py).
+        self.variational = VariationalStep(self)
 
     # ---------------------------------------------------------------------------------------------------------------
     # Construction
@@ -1024,6 +1027,15 @@ class TreeFactor:
         """Stage 7: ``qdd`` from the solved velocity, integrate the coordinates and publish the output state (with the
         next step's geometry where the clock refreshes it)."""
         self.held.finish(state_in, self, state_out, dt)
+
+    def drift_test(self, state_in, control, dt: float, v_hat: wp.array, first: bool) -> None:
+        """The energy-keeping step's drift test of every eligible tree (:mod:`.variational`), after the predictor;
+        ``first``: the step call's first substep, where the switch decides afresh."""
+        self.variational.test(state_in, control, dt, v_hat, first)
+
+    def keep_energy(self, state_in, state_out, dt: float, v_hat: wp.array) -> None:
+        """The energy-keeping step of the trees the drift test turned on (:mod:`.variational`), after the finish."""
+        self.variational.step(self, state_in, state_out, dt, v_hat)
 
     # ---------------------------------------------------------------------------------------------------------------
     # The walk on the device (FL3.3): the converted class's factor as the one writer and the leave read it

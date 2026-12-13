@@ -464,7 +464,7 @@ class Read(NamedTuple):
     name: str | None = None
 
 
-STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, ROWS_HELD, QD, SOURCE_IN, SOURCE_OUT = (
+STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, FIRST, HELD, ROWS_HELD, QD, SOURCE_IN, SOURCE_OUT = (
     Read(name)
     for name in (
         None,
@@ -473,6 +473,7 @@ STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, HELD, ROWS_HELD, QD, SOURCE_IN
         "control",
         "contacts",
         "dt",
+        "first",
         "held",
         "rows_held",
         "state_in.joint_qd",
@@ -616,6 +617,19 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     )
     build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement), ROWS_HELD)
 
+    # The energy-keeping step (variational.py): its drift test beside the rows from the prediction on, its step after
+    # the finish, where the model holds a tree it may take.
+    variational = articulated and factor.variational.count > 0
+    beside_test = factor.variational.beside
+    drift_test = (
+        ((STEP, "beside", beside_test, factor, "drift_test", STATE_IN, CONTROL, DT, v_hat, FIRST),)
+        if variational
+        else ()
+    )
+    keep_energy = (
+        ((beside_test, "join"), (factor, "keep_energy", STATE_IN, STATE_OUT, DT, v_hat)) if variational else ()
+    )
+
     # Each row a stage: (group, name, predicate, *calls), a group its NVTX name (or none) and its predicate.
     call, dynamics = (None, True), (None, articulated)
     groups = (
@@ -640,6 +654,10 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s1, "check_call", True, (cached_state_binding, "check_call", device, STATE_IN, STATE_OUT, DT)),
         (s1, "drives_on_stream", forked, (STEP, "beside", overlap, *drive)),
         (s1, "drives", drives and overlap is None, drive),
+        # The energy-keeping step clears its trees' FK/ID cache, so FK/ID publishes them again into its input state,
+        # which the last substep's carry reads beside: where the model holds a tree that step may take, the carry joins
+        # first (variational.py).
+        (s1, "join_carries", several and variational, (carries, "join")),
         (s1, "fk_id", True, (factor, "fk_id", STATE_IN, STATE_OUT, DT)),
         (
             s1,
@@ -655,6 +673,9 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s3, "join_turn_forces", turning, (factor.turn_beside, "join")),
         (s3, "predict", True, (factor, "predict", STATE_IN, CONTROL, DT)),
         (s3, "damp_spin", options.angular_damping != 0.0, (factor, "damp_spin", DT, v_hat)),
+        # The energy-keeping step's drift test reads the input state and v_hat alone: it runs beside the rows and the
+        # sweeps, joined before the step after the finish.
+        (s3, "drift_test", variational, *drift_test),
         (s3, "free_body_bases", regions, (STEP, "beside", bases, sweep.regions, "bases", v_hat, CONTACTS)),
         (dynamics, "snapshots", "snapshots" in diagnostics, *snapshots),
         (dynamics, "wait_for_collision", not particles, (STEP, "wait_for_collision", device)),
@@ -663,7 +684,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # placement's sink after the row pass, each row's rhs by the row law; the free bodies' writer runs in the row
         # pass, after their families' slots, beside the topology part), the patches' link once every contact row's
         # records are written, and the sweep's claims, which read the rows.
-        (s4, "join_carries", several, (carries, "join")),
+        (s4, "join_carries", several and not variational, (carries, "join")),
         (s4, "begin_rows", True, (laws, "begin", solver, STATE_IN, factor, DT)),
         (s4, "write_mimics", laws.mimic_warp_kernels and holds, (laws, "write_mimics", solver, STATE_IN, DT)),
         (s4, "write_links", laws.link_count > 0 and holds, (laws, "write_links", solver, STATE_IN)),
@@ -728,6 +749,8 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (dynamics, "audit_step", "audit" in diagnostics, (solver._audit, "launch")),
         # Stage 7: the finish (qdd, integration, publication), the carry the next step reads, the leave.
         (s7, "finish", True, (factor, "finish", STATE_IN, STATE_OUT, DT)),
+        # The trees the drift test turned on take the energy-keeping step on the published state (variational.py).
+        (s7, "keep_energy", variational, *keep_energy),
         (s7, "publish_prescribed", factor.prescribes, (factor, "publish_prescribed", STATE_OUT)),
         # Each tree's quiet substeps, once a step: from the published velocities and the last substep's contact forces.
         (s7, "rest_test", rest is not None, (rest, "test", STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT)),

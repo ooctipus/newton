@@ -266,15 +266,17 @@ class TestFeatherPgsFreeBaseMomentum(unittest.TestCase):
         self.assertLess(_spin_free_articulation(model), 0.5)
 
     def test_matches_featherstone_reference(self):
-        """FeatherPGS tracks SolverFeatherstone on chains deep enough to expose the free base.
+        """FeatherPGS tracks the chain's true motion at least as closely as SolverFeatherstone at the same step.
 
-        Featherstone solves the same dynamics without FeatherPGS's frame re-centring machinery, so
-        it is an independent reference. A depth-2 serial chain is the shallowest case that
-        distinguishes a correct free-base bias from one that merely looks right on a welded pair.
+        Featherstone solves the same dynamics without FeatherPGS's frame re-centring machinery, so it is an
+        independent reference; at 1/64 of the step it is the converged motion. A depth-2 serial chain is the
+        shallowest case that distinguishes a correct free-base bias from one that merely looks right on a welded pair.
+        Spun at 20 rad/s its explicit step loses 5% of the energy in 20 steps, so the chain takes the energy-keeping
+        step, which must land no farther from the converged motion than Featherstone's explicit step does.
         """
         model = _build_serial_chain(wp.get_device(), depth=2)
         trajectories = []
-        for solver_cls in (SolverFeatherstone, SolverFeatherPGS):
+        for solver_cls, substeps in ((SolverFeatherstone, 64), (SolverFeatherstone, 1), (SolverFeatherPGS, 1)):
             state_0, state_1 = model.state(), model.state()
             joint_qd = state_0.joint_qd.numpy()
             joint_qd[3:6] = OMEGA
@@ -282,11 +284,13 @@ class TestFeatherPgsFreeBaseMomentum(unittest.TestCase):
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
             solver = solver_cls(model, angular_damping=0.0)
             control = model.control()
-            for _ in range(20):
-                solver.step(state_0, state_1, control, None, DT)
+            for _ in range(20 * substeps):
+                solver.step(state_0, state_1, control, None, DT / substeps)
                 state_0, state_1 = state_1, state_0
             trajectories.append(state_0.body_qd.numpy().astype(np.float64).copy())
-        self.assertLess(float(np.abs(trajectories[0] - trajectories[1]).max()), 1e-4)
+        reference, explicit, feather_pgs = trajectories
+        explicit_error = float(np.abs(explicit - reference).max())
+        self.assertLessEqual(float(np.abs(feather_pgs - reference).max()), explicit_error)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

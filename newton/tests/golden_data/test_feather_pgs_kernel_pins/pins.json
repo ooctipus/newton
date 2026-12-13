@@ -376,6 +376,8 @@
   "sweep_units.stage_slots(False)": "808343fc1b38fba6afd51a0fbfbb35fce67886023eab6309cc808cb8b2e259f1",
   "sweep_units.stage_slots(True)": "ee53aa53c043258a6826c3b305b203de24d71ddba51e9c9d8eb4aaefcb85ea74",
   "tree_factor.prepare_augmented_drives": "59dca0467bb94c083afb4bbd2d462e5cdb58cb7cbd1b60c7f2a5c840a49bc379",
+  "variational.drift_test": "da8911d43ebb1beb3be1adda6fe68b9b32e9519da344f364df5318124fba4594",
+  "variational.midpoint_step": "4f08a34c0782773ed1880a32a78b5bde66dc92833c3ac3dc157c1ed6f4b8462b",
   "walk_rows.slot_rows_kernel(True, (((-1, 0, 1, 0, 3, 0), (0, 6, 7, 8, 9, 10, 11)), ((-1,), (0, 6))), device_arch='120')": "c415e93a2e9a2cbc35e2e96eeb0fef1cfa561560f4123ffff14be57dcbcfa605",
   "walk_rows.support_rows_kernel((-1, 0, 1, 0, 3, 0), (0, 6, 7, 8, 9, 10, 11), 'classes', device_arch='120', torsion=False)": "6a2b57eba94fb15806d395eb60e3a35c31227c2fe528b88391886d94ed34ad9e",
   "walk_rows.support_rows_kernel((-1, 0, 1, 0, 3, 0), (0, 6, 7, 8, 9, 10, 11), 'classes', device_arch='120', torsion=True)": "1c6242825f367b070305c682d135452a1a310c60427515cc5d67637e6c2b0aa5",

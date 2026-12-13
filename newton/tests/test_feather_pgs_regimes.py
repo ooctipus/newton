@@ -27,6 +27,7 @@ import warp as wp
 import newton
 from newton._src.solvers.feather_pgs.factor.walk import TreeWalk, local_frames
 from newton._src.solvers.feather_pgs.row_laws import CONTACT_MAX_PUSH_SPEED, CONTACT_PUSH_OUT, CONTACT_SOFT_G
+from newton._src.solvers.feather_pgs.variational import ENERGY_RATE
 from newton.solvers import SolverFeatherPGS
 from newton.tests import feather_pgs_references as refs
 from newton.tests import feather_pgs_scenes as scenes
@@ -595,13 +596,28 @@ class TestQ09Gyroscopic(unittest.TestCase):
         self.assertGreater(drifts[0.1] / drifts[0.01], 6.0, drifts)
         self.assertLess(drifts[0.1] / drifts[0.01], 14.0, drifts)
 
-    def test_trees_are_first_order(self):
-        """A tree's energy error halves with the step: the small-step path works (decision 10-27)."""
-        for kind in ("tree", "d6"):
-            with self.subTest(kind=kind):
-                coarse, fine = self._drift(kind, 0.02), self._drift(kind, 0.01)
-                self.assertGreater(abs(coarse / fine), 1.5)
-                self.assertLess(abs(coarse / fine), 3.0)
+    def test_trees_converge_within_the_budget(self):
+        """A tumbling tree's energy error converges with the step and stays within the energy-keeping step's budget
+        (1% a second) at every step: over spins 1e-6 apart (float32 rounding moves one trajectory by 1e-4), a finer
+        step's mean error is no larger than a coarser one's beyond 2 standard errors. A D6 tumbles as one body with
+        explicit turns: its error halves with the step (first order, decision 10-27)."""
+        seconds, steps, spins = 0.3, (0.02, 0.01, 0.005), 1.0 + np.arange(4) * 1.0e-6
+        errors = {
+            wh: [self._drift("tree", wh, seconds=seconds, spin=(10.0 * s, 5.0 * s, 20.0 * s)) for s in spins]
+            for wh in steps
+        }
+        for wh in steps:
+            with self.subTest(kind="tree", wh=wh):
+                self.assertLess(np.abs(errors[wh]).max(), ENERGY_RATE * seconds, errors)
+        for coarse, fine in itertools.pairwise(steps):
+            with self.subTest(kind="tree", coarse=coarse, fine=fine):
+                mean = {wh: abs(np.mean(errors[wh])) for wh in (coarse, fine)}
+                se = math.hypot(*(np.std(errors[wh], ddof=1) / math.sqrt(spins.size) for wh in (coarse, fine)))
+                self.assertLessEqual(mean[fine], mean[coarse] + 2.0 * se, errors)
+        with self.subTest(kind="d6"):
+            coarse, fine = self._drift("d6", 0.02), self._drift("d6", 0.01)
+            self.assertGreater(abs(coarse / fine), 1.5)
+            self.assertLess(abs(coarse / fine), 3.0)
 
     def test_trees_keep_their_energy(self):
         """A tumbling tree (a free root with a hinged link) keeps its energy at a task's step: the root's turns take
