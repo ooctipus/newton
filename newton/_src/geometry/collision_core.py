@@ -967,6 +967,60 @@ class MeshQueryCache:
     counts: wp.array[int]
     triangles: wp.array2d[int]
     sources: wp.array[wp.handle]
+    height_origin: wp.vec2
+    """Mesh-local ``xy`` of the height grid's first cell corner [m]."""
+    height_inv_cell: float
+    height_cols: int
+    """Height grid columns; zero disables the grid."""
+    height_rows: int
+    height_max: wp.array[float]
+    """Highest vertex of the triangles whose ``xy`` bounds overlap each cell, ``-inf`` when none do [m]."""
+
+
+@wp.func
+def _mesh_height_below(cache: MeshQueryCache, lower: wp.vec3, upper: wp.vec3) -> float:
+    """Upper bound of mesh heights under the ``xy`` extent of a mesh-local box, or ``+inf`` when unknown.
+
+    Boxes reaching outside the grid's extent are unknown: deformation may have moved triangles there.
+    """
+    if cache.height_cols == 0:
+        return float(wp.inf)
+    x0 = int(wp.floor((lower[0] - cache.height_origin[0]) * cache.height_inv_cell))
+    y0 = int(wp.floor((lower[1] - cache.height_origin[1]) * cache.height_inv_cell))
+    x1 = int(wp.floor((upper[0] - cache.height_origin[0]) * cache.height_inv_cell))
+    y1 = int(wp.floor((upper[1] - cache.height_origin[1]) * cache.height_inv_cell))
+    if x0 < 0 or y0 < 0 or x1 >= cache.height_cols or y1 >= cache.height_rows:
+        return float(wp.inf)
+    height = float(-wp.inf)
+    for y in range(y0, y1 + 1):
+        for x in range(x0, x1 + 1):
+            height = wp.max(height, cache.height_max[y * cache.height_cols + x])
+    return height
+
+
+@wp.kernel(enable_backward=False)
+def rebuild_mesh_height_grid_kernel(mesh: wp.handle, cache: MeshQueryCache):
+    """Raise each height cell to the highest vertex of the triangles whose ``xy`` bounds overlap it.
+
+    Launch over the mesh's triangles after filling ``cache.height_max`` with ``-inf``. Triangles reaching outside the
+    grid are clamped onto its border cells, which only raises those cells.
+    """
+    tri = wp.tid()
+    m = wp.mesh_get(mesh)
+    a = m.points[m.indices[3 * tri]]
+    b = m.points[m.indices[3 * tri + 1]]
+    c = m.points[m.indices[3 * tri + 2]]
+    lo = wp.min(a, wp.min(b, c))
+    hi = wp.max(a, wp.max(b, c))
+    # Pad like the binning on the host so float rounding never drops a touching cell.
+    pad = 1.0e-5 * (1.0 + wp.max(wp.max(wp.abs(lo[0]), wp.abs(lo[1])), wp.max(wp.abs(hi[0]), wp.abs(hi[1]))))
+    x0 = wp.clamp(int(wp.floor((lo[0] - pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1)
+    y0 = wp.clamp(int(wp.floor((lo[1] - pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1)
+    x1 = wp.clamp(int(wp.floor((hi[0] + pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1)
+    y1 = wp.clamp(int(wp.floor((hi[1] + pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1)
+    for y in range(y0, y1 + 1):
+        for x in range(x0, x1 + 1):
+            wp.atomic_max(cache.height_max, y * cache.height_cols + x, hi[2])
 
 
 @wp.func
@@ -1135,6 +1189,18 @@ def mesh_vs_convex_midphase(
         )
         lower -= padding
         upper += padding
+        # A padded box above every triangle under its xy extent holds none: cache the empty result for any
+        # box over that extent above that height, without querying the BVH.
+        height = _mesh_height_below(cache, lower, upper)
+        if lower[2] > height:
+            if idx_in_thread_block == 0:
+                cache.counts[cache_slot] = 0
+                # Strictly above the highest vertex, so a reused box never touches a triangle.
+                floor = wp.max(height, -1.0e30)
+                cache.lower[cache_slot] = wp.vec3(lower[0], lower[1], floor + 1.0e-6 * (1.0 + wp.abs(floor)))
+                cache.upper[cache_slot] = wp.vec3(upper[0], upper[1], 1.0e30)
+                cache.sources[cache_slot] = mesh_id
+            return
     query = wp.tile_mesh_query_aabb(mesh_id, lower, upper)
     cached_count = int(0)
     while wp.tile_query_valid(query):

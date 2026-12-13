@@ -17,7 +17,11 @@ from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
 from ..geometry.broad_phase_sap import BroadPhaseSAP
-from ..geometry.collision_core import MeshQueryCache, compute_tight_aabb_from_support
+from ..geometry.collision_core import (
+    MeshQueryCache,
+    compute_tight_aabb_from_support,
+    rebuild_mesh_height_grid_kernel,
+)
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
@@ -1807,6 +1811,41 @@ def _immovable_shape_pair_count(
     return int(np.count_nonzero(both_immovable))
 
 
+def _build_mesh_height_grid(cache: MeshQueryCache, mesh, device, cell_size: float = 0.5) -> None:
+    """Size a coarse mesh-local ``xy`` height grid over the cached mesh and fill it (see :class:`MeshQueryCache`)."""
+    cache.height_cols = cache.height_rows = 0
+    cache.height_inv_cell = 1.0 / cell_size
+    cache.height_origin = wp.vec2(0.0, 0.0)
+    cache.height_max = wp.zeros(1, dtype=float, device=device)
+    warp_mesh = getattr(mesh, "mesh", None)
+    if warp_mesh is None:
+        return
+    points = warp_mesh.points.numpy()
+    if not len(points):
+        return
+    origin = points[:, :2].min(0) - cell_size
+    cols, rows = (int(v) + 2 for v in np.floor((points[:, :2].max(0) - origin) / cell_size))
+    if cols * rows > 1 << 24:
+        return
+    cache.height_origin = wp.vec2(float(origin[0]), float(origin[1]))
+    cache.height_cols, cache.height_rows = cols, rows
+    cache.height_max = wp.empty(cols * rows, dtype=float, device=device)
+    _fill_mesh_height_grid(cache, warp_mesh, device)
+
+
+def _fill_mesh_height_grid(cache: MeshQueryCache, warp_mesh, device) -> None:
+    """Recompute the height grid from the mesh's current points (graph-safe)."""
+    if cache.height_cols == 0:
+        return
+    cache.height_max.fill_(-float("inf"))
+    wp.launch(
+        rebuild_mesh_height_grid_kernel,
+        dim=warp_mesh.indices.shape[0] // 3,
+        inputs=[warp_mesh.id, cache],
+        device=device,
+    )
+
+
 class CollisionPipeline:
     """
     Full-featured collision pipeline with GJK/MPR narrow phase and pluggable broad phase.
@@ -2672,6 +2711,7 @@ class CollisionPipeline:
                 mesh_query_cache.counts = wp.full(len(cached_shapes), -1, dtype=int, device=device)
                 mesh_query_cache.triangles = wp.empty((len(cached_shapes), 128), dtype=int, device=device)
                 mesh_query_cache.sources = wp.zeros(len(cached_shapes), dtype=wp.handle, device=device)
+                _build_mesh_height_grid(mesh_query_cache, model.shape_source[mesh_query_cache.mesh_shape], device)
 
             # Initialize narrow phase with pre-allocated buffers
             # max_triangle_pairs is a conservative estimate for mesh collision triangle pairs
@@ -3341,6 +3381,9 @@ class CollisionPipeline:
         cache = self.narrow_phase.mesh_query_cache
         if cache.mesh_shape >= 0:
             cache.counts.fill_(-1)
+            warp_mesh = getattr(self.model.shape_source[cache.mesh_shape], "mesh", None)
+            if warp_mesh is not None:
+                _fill_mesh_height_grid(cache, warp_mesh, warp_mesh.points.device)
 
     def reset_contact_matching(self, world_mask: wp.array[wp.bool] | None = None) -> None:
         """Clear all or reset-selected previous-frame contact history.

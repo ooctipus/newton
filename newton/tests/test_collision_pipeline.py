@@ -4336,6 +4336,76 @@ add_function_test(
 )
 
 
+def test_pairwise_mesh_contact_reduction_matches_hashtable(test, device):
+    """Per-shape reduction of convex-vs-mesh contacts keeps the hashtable reducer's contacts."""
+    side = 61
+    x, y = np.meshgrid(np.linspace(-3.0, 3.0, side), np.linspace(-3.0, 3.0, side))
+    z = 0.04 * np.sin(2.0 * x) * np.cos(3.0 * y) + np.where(x > 1.0, 0.15, 0.0)
+    vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel())).astype(np.float32)
+    first = (np.arange(side - 1)[:, None] * side + np.arange(side - 1)[None, :]).ravel()
+    indices = np.concatenate(
+        (
+            np.column_stack((first, first + 1, first + side)),
+            np.column_stack((first + 1, first + side + 1, first + side)),
+        )
+    ).astype(np.int32)
+    mesh = newton.Mesh(vertices, indices, compute_inertia=False)
+    rng = np.random.default_rng(3)
+    world = newton.ModelBuilder()
+    for _ in range(6):
+        px, py = rng.uniform(-2.5, 2.5, 2)
+        body = world.add_body(xform=wp.transform(wp.vec3(px, py, 0.2), wp.quat_rpy(*rng.uniform(-1.0, 1.0, 3))))
+        world.add_shape_sphere(body, radius=0.05)
+        body = world.add_body(xform=wp.transform(wp.vec3(px + 0.3, py, 0.2), wp.quat_rpy(*rng.uniform(-1.5, 1.5, 3))))
+        world.add_shape_capsule(body, radius=0.04, half_height=0.12)
+    body = world.add_body(xform=wp.transform(wp.vec3(0.5, 0.5, 0.2), wp.quat_rpy(1.5, 0.0, 0.3)))
+    world.add_shape_cylinder(body, radius=0.08, half_height=0.3)
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=mesh)
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipelines = [
+        newton.CollisionPipeline(
+            model,
+            broad_phase="explicit",
+            reduce_contacts=True,
+            rigid_contact_max=20000,
+            mesh_query_cache_margin=0.05,
+            pairwise_mesh_contact_reduction=pairwise,
+        )
+        for pairwise in (False, True)
+    ]
+    contacts = [pipeline.contacts() for pipeline in pipelines]
+    poses = state.body_q.numpy()
+    for drop in (0.1, 0.15, 0.2, 0.25):
+        moved = poses.copy()
+        moved[:, 2] -= drop
+        state.body_q.assign(moved)
+        sets = []
+        for pipeline, contact in zip(pipelines, contacts, strict=True):
+            pipeline.collide(state, contact)
+            count = int(contact.rigid_contact_count.numpy()[0])
+            values = np.column_stack(
+                [
+                    getattr(contact, name).numpy()[:count].reshape(count, -1)
+                    for name in ("rigid_contact_shape0", "rigid_contact_shape1", "rigid_contact_point1", "rigid_contact_normal")
+                ]
+            )
+            # Equal-scoring contacts from adjacent triangles may win different slots; compare the distinct contacts.
+            sets.append({tuple(row) for row in np.round(values, 4).tolist()})
+        test.assertGreater(len(sets[0]), 0)
+        test.assertLessEqual(len(sets[0] ^ sets[1]), max(2, len(sets[0]) // 100))
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_pairwise_mesh_contact_reduction_matches_hashtable",
+    test_pairwise_mesh_contact_reduction_matches_hashtable,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_rigid_mesh_contacts_export_surface_velocity(test, device):
     """Transform and export a varying mesh velocity field at contacts."""
     vertices = np.array(
