@@ -165,6 +165,31 @@ class TestHeldModels(unittest.TestCase):
                 self.assertEqual([group.layout.dofs for group in solver.factor.held.groups], [0])
                 np.testing.assert_allclose(state.body_q.numpy()[fixed, :3], [0.0, 0.0, 1.0], atol=1e-6)
 
+    def test_substeps_without_contacts_hold_no_rows(self):
+        """Step a seven-link chain without contacts at eight substeps a frame, which hold the contact rows between
+        collisions: with no contacts there is nothing to hold, and the frame equals eight frames of one substep."""
+        for device in _devices():
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder()
+                _chain(builder, 7, 0.0)
+                model = builder.finalize(device=device)
+                held, alone = (SolverFeatherPGS(model, pgs_iterations=4, substeps=n) for n in (8, 1))
+                states = []
+                for solver, frames, dt in ((held, 4, 1.0 / 60.0), (alone, 32, 1.0 / 480.0)):
+                    state, out, control = model.state(), model.state(), model.control()
+                    qd = state.joint_qd.numpy()
+                    qd[:] = 3.0
+                    state.joint_qd.assign(qd)
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    for _ in range(frames):
+                        state.clear_forces()
+                        solver.step(state, out, control, None, dt)
+                        state, out = out, state
+                    states.append(state)
+                self.assertTrue(np.isfinite(states[0].joint_qd.numpy()).all())
+                np.testing.assert_allclose(states[0].joint_q.numpy(), states[1].joint_q.numpy(), atol=1e-4)
+                np.testing.assert_allclose(states[0].joint_qd.numpy(), states[1].joint_qd.numpy(), atol=1e-3)
+
     def test_particles_fall_beside_the_tree(self):
         """Integrate particles beside the held tree, which keeps its own trajectory."""
         for device in _devices():

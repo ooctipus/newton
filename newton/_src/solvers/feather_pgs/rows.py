@@ -901,7 +901,8 @@ class RowLaws:
         elif solver.spec.classes.support == "diagonal":
             self.write_slot_rows(solver, contacts, contact_input, dt)
         else:
-            self.write_general(solver, state_in, contact_input, dt, part, rows_held)
+            # A step without contacts holds no contact rows: its body twists have no contact input to read.
+            self.write_general(solver, state_in, contact_input, dt, part, rows_held and contacts is not None)
 
     def joint_seeds(self, solver, state_in) -> walk_rows.JointSeeds:
         """What the one writer's seeds read besides the contact input (:class:`.walk_rows.JointSeeds`): the mimics' and
