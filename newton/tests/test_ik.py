@@ -378,6 +378,138 @@ def test_solve_projection_uses_declared_intervals(test, device):
         assert_np_equal(joint_q.numpy(), np.zeros_like(joint_q.numpy()), tol=0.0)
 
 
+def _planar_solver(device, targets, **kwargs):
+    model = _build_two_link_planar(device)
+    objective = ik.IKObjectivePosition(1, wp.vec3(0.5, 0.0, 0.0), wp.array(targets, dtype=wp.vec3, device=device))
+    solver = ik.IKSolver(model, len(targets), [objective], jacobian_mode=ik.IKJacobianType.ANALYTIC, **kwargs)
+    return model, solver
+
+
+def test_solve_active_mask_freezes_rows_without_changing_others(test, device):
+    with wp.ScopedDevice(device):
+        targets = [[1.5, 1.0, 0.0], [0.2, 1.4, 0.0], [-1.0, 1.2, 0.0]]
+        model, solver = _planar_solver(device, targets, lambda_initial=1.0e-3)
+        initial = np.full((3, model.joint_coord_count), 0.3, dtype=np.float32)
+        reference = wp.array(initial)
+        solver.solve(reference, reference, max_iterations=12, convergence_tolerance=None)
+        masked = wp.array(initial)
+        active = wp.array([True, False, True], dtype=wp.bool)
+        result = solver.solve(masked, masked, max_iterations=12, convergence_tolerance=None, active=active)
+        test.assertEqual(result.iterations, 12)
+        assert_np_equal(masked.numpy()[1], initial[1], tol=0.0)
+        assert_np_equal(masked.numpy()[[0, 2]], reference.numpy()[[0, 2]], tol=0.0)
+        test.assertFalse(active.numpy()[1])
+
+
+def test_solve_retires_rows_rejected_at_maximum_damping(test, device):
+    with wp.ScopedDevice(device):
+        # An unreachable target leaves a stationary point where every step is rejected.
+        targets = [[5.0, 0.0, 0.0], [1.5, 1.0, 0.0]]
+        model, solver = _planar_solver(device, targets, lambda_initial=1.0e-3, lambda_max=1.0e-2)
+        initial = np.full((2, model.joint_coord_count), 0.3, dtype=np.float32)
+        retired, stepped = wp.array(initial), wp.array(initial)
+        retired_active = wp.full(2, True, dtype=wp.bool)
+        stepped_active = wp.full(2, True, dtype=wp.bool)
+
+        def keep(values: wp.array2d[wp.float32]) -> None:
+            del values
+
+        def resume(values: wp.array2d[wp.float32]) -> None:
+            del values
+            stepped_active.fill_(True)
+
+        early = solver.solve(
+            retired,
+            retired,
+            max_iterations=400,
+            convergence_tolerance=None,
+            projection=keep,
+            projection_interval=5,
+            active=retired_active,
+        )
+        test.assertTrue(early.converged)
+        test.assertLess(early.iterations, 380)
+        test.assertFalse(retired_active.numpy().any())
+        # Resuming every row keeps iterating the retired steps; they must change nothing.
+        late = solver.solve(
+            stepped,
+            stepped,
+            max_iterations=early.iterations + 20,
+            convergence_tolerance=None,
+            projection=resume,
+            projection_interval=5,
+            active=stepped_active,
+        )
+        test.assertEqual(late.iterations, early.iterations + 20)
+        assert_np_equal(retired.numpy(), stepped.numpy(), tol=0.0)
+
+
+def test_solve_projection_can_resume_rows(test, device):
+    with wp.ScopedDevice(device):
+        model, solver = _planar_solver(device, [[1.5, 1.0, 0.0]], lambda_initial=1.0e-3)
+        initial = np.full((1, model.joint_coord_count), 0.3, dtype=np.float32)
+        values = wp.array(initial)
+        active = wp.array([False], dtype=wp.bool)
+
+        def resume(projected: wp.array2d[wp.float32]) -> None:
+            del projected
+            active.fill_(True)
+
+        result = solver.solve(
+            values,
+            values,
+            max_iterations=8,
+            convergence_tolerance=None,
+            projection=resume,
+            projection_interval=4,
+            active=active,
+        )
+        test.assertEqual(result.iterations, 8)
+        test.assertGreater(np.abs(values.numpy() - initial).max(), 0.0)
+        frozen = wp.array([False], dtype=wp.bool)
+        stopped = solver.solve(
+            wp.array(initial), wp.empty_like(values), max_iterations=8, convergence_check_interval=2, active=frozen
+        )
+        test.assertTrue(stopped.converged)
+        test.assertEqual(stopped.iterations, 2)
+        with test.assertRaises(ValueError):
+            solver.solve(values, values, active=wp.full(2, True, dtype=wp.bool))
+
+
+def test_solve_cuda_graph_matches_eager_iterations(test, device):
+    with wp.ScopedDevice(device):
+        targets = [[1.5, 1.0, 0.0], [5.0, 0.0, 0.0], [-1.0, 1.2, 0.0]]
+        model, solver = _planar_solver(device, targets, lambda_initial=1.0e-3, lambda_max=1.0e-2)
+        initial = np.full((3, model.joint_coord_count), 0.3, dtype=np.float32)
+        results = []
+        for use_cuda_graph in (False, True, True):
+            values = wp.array(initial)
+            active = wp.array([True, True, False], dtype=wp.bool)
+            projected = []
+
+            def project(projected_values: wp.array2d[wp.float32], projected=projected) -> None:
+                del projected_values
+                projected.append(len(projected))
+
+            result = solver.solve(
+                values,
+                values,
+                max_iterations=23,
+                convergence_tolerance=1.0e-12,
+                convergence_check_interval=7,
+                projection=project,
+                projection_interval=5,
+                active=active,
+                use_cuda_graph=use_cuda_graph,
+            )
+            results.append((values.numpy(), active.numpy(), result, len(projected)))
+        for values, active, result, projections in results[1:]:
+            assert_np_equal(values, results[0][0], tol=0.0)
+            assert_np_equal(active, results[0][1], tol=0.0)
+            test.assertEqual((result.iterations, result.converged), (results[0][2].iterations, results[0][2].converged))
+            test.assertEqual(projections, results[0][3])
+
+
 def test_solve_rejected_step_relinearizes_at_retained_pose(test, device):
     """Rejecting a trial must not leave its transforms in the next analytic Jacobian."""
     with wp.ScopedDevice(device):
@@ -1151,6 +1283,25 @@ add_function_test(
 )
 
 # Planar REV-REV convergence
+add_function_test(
+    TestIKModes,
+    "test_solve_active_mask_freezes_rows_without_changing_others",
+    test_solve_active_mask_freezes_rows_without_changing_others,
+    devices,
+)
+add_function_test(
+    TestIKModes,
+    "test_solve_retires_rows_rejected_at_maximum_damping",
+    test_solve_retires_rows_rejected_at_maximum_damping,
+    devices,
+)
+add_function_test(TestIKModes, "test_solve_projection_can_resume_rows", test_solve_projection_can_resume_rows, devices)
+add_function_test(
+    TestIKModes,
+    "test_solve_cuda_graph_matches_eager_iterations",
+    test_solve_cuda_graph_matches_eager_iterations,
+    cuda_devices,
+)
 add_function_test(TestIKModes, "test_convergence_autodiff", test_convergence_autodiff, devices)
 add_function_test(TestIKModes, "test_convergence_analytic", test_convergence_analytic, devices)
 add_function_test(TestIKModes, "test_convergence_mixed", test_convergence_mixed, devices)

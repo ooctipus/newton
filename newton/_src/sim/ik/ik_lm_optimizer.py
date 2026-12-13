@@ -95,9 +95,13 @@ def _accept_reject(
     cost_prop: wp.array[wp.float32],
     pred_red: wp.array[wp.float32],
     rho_min: float,
+    active: wp.array[wp.bool],
     accept: wp.array[wp.int32],
 ):
     row = wp.tid()
+    if not active[row]:
+        accept[row] = wp.int32(0)
+        return
     rho = (cost_curr[row] - cost_prop[row]) / (pred_red[row] + 1.0e-8)
     accept[row] = wp.int32(1) if rho >= rho_min else wp.int32(0)
 
@@ -117,8 +121,11 @@ def _update_lm_state(
     residuals_current: wp.array2d[wp.float32],
     costs: wp.array[wp.float32],
     lambda_values: wp.array[wp.float32],
+    active: wp.array[wp.bool],
 ):
     row = wp.tid()
+    if not active[row]:
+        return
 
     if accept_flags[row] == 1:
         for i in range(n_coords):
@@ -128,8 +135,18 @@ def _update_lm_state(
         costs[row] = costs_proposed[row]
         lambda_values[row] = wp.clamp(lambda_values[row] / lambda_factor, lambda_min, lambda_max)
     else:
+        if lambda_values[row] >= lambda_max:
+            # A rejection at maximum damping leaves the row's state unchanged, so
+            # every later step would repeat the same rejected proposal.
+            active[row] = False
         new_lambda = lambda_values[row] * lambda_factor
         lambda_values[row] = wp.clamp(new_lambda, lambda_min, lambda_max)
+
+
+@wp.kernel
+def _count_active(active: wp.array[wp.bool], count: wp.array[wp.int32]):
+    if active[wp.tid()]:
+        wp.atomic_add(count, 0, 1)
 
 
 @wp.kernel
@@ -374,6 +391,14 @@ class IKOptimizerLM:
         self.lambda_values = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
         self.accept_flags = wp.zeros(self.n_batch, dtype=wp.int32, device=device)
         self.pred_reduction = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
+        # Rows iterated by the next step; solve() may substitute a caller-owned mask.
+        self._all_rows_active = wp.full(self.n_batch, True, dtype=wp.bool, device=device)
+        self._row_active = self._all_rows_active
+        self._active_count = wp.zeros(1, dtype=wp.int32, device=device)
+        self._step_graphs: dict[tuple, wp.Graph] = {}
+        self._active_count_host = (
+            wp.zeros(1, dtype=wp.int32, device="cpu", pinned=True) if device.is_cuda else self._active_count
+        )
         if self.USE_SPLIT_SOLVE:
             self._lm_normal_matrix = wp.empty(
                 (self.n_batch, self.SPLIT_COUNT, self.n_dofs, self.n_dofs), dtype=wp.float32, device=device
@@ -618,6 +643,38 @@ class IKOptimizerLM:
             self._cost_sum_value,
         )
 
+    def _advance(self, joint_q: wp.array2d[wp.float32], count: int, step_size: float, use_cuda_graph: bool) -> None:
+        """Run ``count`` LM steps, optionally through a cached captured graph."""
+        if not use_cuda_graph or not self.device.is_cuda:
+            for _ in range(count):
+                self._step(joint_q, step_size=step_size)
+            return
+        key = (count, joint_q.ptr, joint_q.shape[0], step_size, self._row_active.ptr)
+        graph = self._step_graphs.get(key)
+        if graph is None:
+            if len(self._step_graphs) >= 8:
+                self._step_graphs.clear()
+            with wp.ScopedCapture(device=self.device) as capture:
+                for _ in range(count):
+                    self._step(joint_q, step_size=step_size)
+            graph = self._step_graphs[key] = capture.graph
+        wp.capture_launch(graph)
+
+    def _count_active_rows(self, batch: int) -> int:
+        """Return the number of leading rows the next step would iterate."""
+        self._active_count.zero_()
+        wp.launch(
+            _count_active,
+            dim=batch,
+            inputs=[self._row_active[:batch]],
+            outputs=[self._active_count],
+            device=self.device,
+        )
+        if self._active_count.ptr != self._active_count_host.ptr:
+            wp.copy(self._active_count_host, self._active_count)
+            wp.synchronize_stream(self._active_count.device)
+        return int(self._active_count_host.numpy()[0])
+
     def solve(
         self,
         joint_q_in: wp.array2d[wp.float32],
@@ -630,6 +687,8 @@ class IKOptimizerLM:
         convergence_check_interval: int = 1,
         projection: Callable[[wp.array2d[wp.float32]], None] | None = None,
         projection_interval: int = 1,
+        active: wp.array[wp.bool] | None = None,
+        use_cuda_graph: bool = False,
     ) -> IKSolveResult:
         """Run one continuous LM solve with optional convergence and projection.
 
@@ -648,6 +707,20 @@ class IKOptimizerLM:
             projection: Optional in-place projection of ``joint_q_out`` called
                 without resetting damping or sampling state.
             projection_interval: Iterations between projection calls.
+            active: Optional per-row mask, shape [n_batch], updated in place.
+                Rows set to ``False`` are not iterated and keep their
+                coordinates, damping, and cost. The solver clears rows whose
+                step is rejected at maximum damping, since later steps would
+                repeat it; a projection may set or clear rows, for example to
+                resume rows whose objectives it changed. Without a mask, every
+                row resumes after each projection. The solve ends early,
+                reported as converged, once no active row remains at a
+                projection or convergence check.
+            use_cuda_graph: Replay the iterations between projections and
+                checks as captured CUDA graphs, reused while the step count,
+                batch, and buffers match. Every objective must be capture-safe,
+                with device launches only, and keep its device buffers between
+                solves; update their contents in place.
 
         Returns:
             Immutable solve summary.
@@ -667,6 +740,10 @@ class IKOptimizerLM:
             raise ValueError("convergence_check_interval must be positive")
         if projection_interval < 1:
             raise ValueError("projection_interval must be positive")
+        if active is not None and (
+            active.shape != (self.n_batch,) or active.dtype != wp.bool or active.device != self.device
+        ):
+            raise ValueError("active must be a bool mask of shape [n_batch] on the optimizer device")
 
         joint_q_in_active = joint_q_in[:active_batch_count]
         joint_q = joint_q_out[:active_batch_count]
@@ -674,6 +751,9 @@ class IKOptimizerLM:
             wp.copy(joint_q, joint_q_in_active)
 
         self.lambda_values[:active_batch_count].fill_(self.lambda_initial)
+        if active is None:
+            self._all_rows_active.fill_(True)
+        self._row_active = self._all_rows_active if active is None else active
         self.compute_costs(joint_q)
         initial_mean_cost = self._mean_cost(active_batch_count)
         previous_mean_cost = initial_mean_cost
@@ -681,25 +761,41 @@ class IKOptimizerLM:
         converged = False
         iterations = 0
 
-        for iteration in range(max_iterations):
-            self._step(joint_q, step_size=step_size)
-            iterations = iteration + 1
+        try:
+            while iterations < max_iterations:
+                # Projections and checks are the only host decisions between steps.
+                stop = max_iterations
+                if projection is not None:
+                    stop = min(stop, (iterations // projection_interval + 1) * projection_interval)
+                if convergence_tolerance is not None:
+                    stop = min(stop, (iterations // convergence_check_interval + 1) * convergence_check_interval)
+                self._advance(joint_q, stop - iterations, step_size, use_cuda_graph)
+                iterations = stop
 
-            if projection is not None and iterations % projection_interval == 0:
-                projection(joint_q)
-                self.compute_costs(joint_q)
+                projected = projection is not None and iterations % projection_interval == 0
+                if projected:
+                    if active is None:
+                        self._all_rows_active.fill_(True)
+                    projection(joint_q)
+                    self.compute_costs(joint_q)
 
-            check_convergence = convergence_tolerance is not None and (
-                iterations % convergence_check_interval == 0 or iterations == max_iterations
-            )
-            if check_convergence:
-                final_mean_cost = self._mean_cost(active_batch_count)
-                if abs(previous_mean_cost - final_mean_cost) <= convergence_tolerance:
+                check_convergence = convergence_tolerance is not None and (
+                    iterations % convergence_check_interval == 0 or iterations == max_iterations
+                )
+                if (projected or check_convergence) and not self._count_active_rows(active_batch_count):
+                    final_mean_cost = self._mean_cost(active_batch_count)
                     converged = True
                     break
-                previous_mean_cost = final_mean_cost
+                if check_convergence:
+                    final_mean_cost = self._mean_cost(active_batch_count)
+                    if abs(previous_mean_cost - final_mean_cost) <= convergence_tolerance:
+                        converged = True
+                        break
+                    previous_mean_cost = final_mean_cost
+        finally:
+            self._row_active = self._all_rows_active
 
-        if convergence_tolerance is None or iterations % convergence_check_interval != 0:
+        if not converged and (convergence_tolerance is None or iterations % convergence_check_interval != 0):
             final_mean_cost = self._mean_cost(active_batch_count)
 
         return IKSolveResult(
@@ -736,6 +832,8 @@ class IKOptimizerLM:
             wp.copy(joint_q_out, joint_q_in)
 
         self.lambda_values.fill_(self.lambda_initial)
+        self._all_rows_active.fill_(True)
+        self._row_active = self._all_rows_active
         self.compute_costs(joint_q_out)
         for _ in range(iterations):
             self._step(joint_q_out, step_size=step_size)
@@ -839,6 +937,7 @@ class IKOptimizerLM:
             ctx_curr.jacobian_out,
             residuals_3d,
             self.lambda_values[:batch],
+            self._row_active[:batch],
             ctx_curr.dq_dof,
             self.pred_reduction[:batch],
         )
@@ -873,6 +972,7 @@ class IKOptimizerLM:
                 self.costs_proposed[:batch],
                 self.pred_reduction[:batch],
                 self.rho_min,
+                self._row_active[:batch],
             ],
             outputs=[self.accept_flags[:batch]],
             device=self.device,
@@ -892,7 +992,13 @@ class IKOptimizerLM:
                 self.lambda_min,
                 self.lambda_max,
             ],
-            outputs=[joint_q, ctx_curr.residuals, self.costs[:batch], self.lambda_values[:batch]],
+            outputs=[
+                joint_q,
+                ctx_curr.residuals,
+                self.costs[:batch],
+                self.lambda_values[:batch],
+                self._row_active[:batch],
+            ],
             device=self.device,
         )
 
@@ -959,6 +1065,7 @@ class IKOptimizerLM:
         jacobian: wp.array3d[wp.float32],
         residuals: wp.array3d[wp.float32],
         lambda_values: wp.array[wp.float32],
+        active: wp.array[wp.bool],
         dq_dof: wp.array2d[wp.float32],
         pred_reduction: wp.array[wp.float32],
     ) -> None:
@@ -973,11 +1080,14 @@ class IKOptimizerLM:
             jacobians: wp.array3d[wp.float32],  # (n_batch, n_residuals, n_dofs)
             residuals: wp.array3d[wp.float32],  # (n_batch, n_residuals, 1)
             lambda_values: wp.array[wp.float32],  # (n_batch)
+            active: wp.array[wp.bool],  # (n_batch)
             # outputs
             dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs)
             pred_reduction_out: wp.array[wp.float32],  # (n_batch)
         ):
             row = wp.tid()
+            if not active[row]:
+                return
 
             RES = _Specialized.TILE_N_RESIDUALS
             DOF = _Specialized.TILE_N_DOFS
@@ -1019,10 +1129,13 @@ class IKOptimizerLM:
         def _partial_template(
             jacobians: wp.array3d[wp.float32],
             residuals: wp.array3d[wp.float32],
+            active: wp.array[wp.bool],
             normal_matrix: wp.array4d[wp.float32],
             gradient: wp.array3d[wp.float32],
         ):
             row, chunk = wp.tid()
+            if not active[row]:
+                return
             DOF = _Specialized.TILE_N_DOFS
             ROWS = _Specialized.SPLIT_ROWS
             J = wp.tile_load(jacobians[row], shape=(ROWS, DOF), offset=(chunk * ROWS, 0))
@@ -1049,10 +1162,13 @@ class IKOptimizerLM:
             normal_matrix: wp.array4d[wp.float32],
             gradient: wp.array3d[wp.float32],
             lambda_values: wp.array[wp.float32],
+            active: wp.array[wp.bool],
             dq_dof: wp.array2d[wp.float32],
             pred_reduction_out: wp.array[wp.float32],
         ):
             row = wp.tid()
+            if not active[row]:
+                return
             DOF = _Specialized.TILE_N_DOFS
             normal = wp.tile_zeros(shape=(DOF, DOF), dtype=wp.float32)
             g = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
@@ -1094,6 +1210,7 @@ class IKOptimizerLM:
             jacobians: wp.array3d[wp.float32],
             residuals: wp.array3d[wp.float32],
             lambda_values: wp.array[wp.float32],
+            active: wp.array[wp.bool],
             n_residuals: int,
             n_dofs: int,
             normal_matrix: wp.array[wp.float32],
@@ -1101,6 +1218,8 @@ class IKOptimizerLM:
             delta: wp.array2d[wp.float32],
         ):
             row, i, j = wp.tid()
+            if not active[row]:
+                return
             if j <= i:
                 value = float(0.0)
                 for residual in range(n_residuals):
@@ -1121,11 +1240,14 @@ class IKOptimizerLM:
             gradient: wp.array[wp.float32],
             zero_diagonal: wp.array[wp.float32],
             lambda_values: wp.array[wp.float32],
+            active: wp.array[wp.bool],
             n_dofs: int,
             delta: wp.array[wp.float32],
             pred_reduction_out: wp.array[wp.float32],
         ):
             row = wp.tid()
+            if not active[row]:
+                return
             matrix_start = row * n_dofs * n_dofs
             vector_start = row * n_dofs
             dense_cholesky(n_dofs, normal_matrix, zero_diagonal, matrix_start, 0, normal_matrix)
@@ -1361,6 +1483,7 @@ class IKOptimizerLM:
                 jac: wp.array3d[wp.float32],
                 res: wp.array3d[wp.float32],
                 lam: wp.array[wp.float32],
+                active: wp.array[wp.bool],
                 dq: wp.array2d[wp.float32],
                 pred: wp.array[wp.float32],
             ) -> None:
@@ -1368,7 +1491,7 @@ class IKOptimizerLM:
                     wp.launch_tiled(
                         _lm_partial_normal_equations,
                         dim=(jac.shape[0], self.SPLIT_COUNT),
-                        inputs=[jac, res],
+                        inputs=[jac, res, active],
                         outputs=[self._lm_normal_matrix, self._lm_gradient],
                         block_dim=128,
                         device=self.device,
@@ -1376,7 +1499,7 @@ class IKOptimizerLM:
                     wp.launch_tiled(
                         _lm_solve_partial_normal_equations,
                         dim=jac.shape[0],
-                        inputs=[self._lm_normal_matrix, self._lm_gradient, lam],
+                        inputs=[self._lm_normal_matrix, self._lm_gradient, lam, active],
                         outputs=[dq, pred],
                         block_dim=32,
                         device=self.device,
@@ -1386,7 +1509,7 @@ class IKOptimizerLM:
                     wp.launch_tiled(
                         _lm_solve_tiled,
                         dim=[jac.shape[0]],
-                        inputs=[jac, res, lam, dq, pred],
+                        inputs=[jac, res, lam, active, dq, pred],
                         block_dim=self.TILE_THREADS,
                         device=self.device,
                     )
@@ -1398,6 +1521,7 @@ class IKOptimizerLM:
                         jac,
                         res,
                         lam,
+                        active,
                         self.TILE_N_RESIDUALS,
                         self.TILE_N_DOFS,
                         self._lm_normal_matrix,
@@ -1414,6 +1538,7 @@ class IKOptimizerLM:
                         self._lm_gradient,
                         self._lm_zero_diagonal,
                         lam,
+                        active,
                         self.TILE_N_DOFS,
                         dq.flatten(),
                         pred,

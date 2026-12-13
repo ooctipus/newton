@@ -62,7 +62,14 @@ def test_lm_tiled_solve_matches_dense(test, device, n_dofs, n_residuals, zero_bl
         delta = wp.empty((batch, n_dofs), dtype=wp.float32, device=device)
         predicted_reduction = wp.empty(batch, dtype=wp.float32, device=device)
 
-        optimizer._solve_normal_equations(jacobian, residuals, lambda_values, delta, predicted_reduction)
+        optimizer._solve_normal_equations(
+            jacobian,
+            residuals,
+            lambda_values,
+            wp.full(jacobian.shape[0], True, dtype=wp.bool),
+            delta,
+            predicted_reduction,
+        )
 
         expected_delta = np.empty((batch, n_dofs), dtype=np.float32)
         expected_reduction = np.empty(batch, dtype=np.float32)
@@ -79,7 +86,14 @@ def test_lm_tiled_solve_matches_dense(test, device, n_dofs, n_residuals, zero_bl
             # Zero Jacobian rows must not conceal an invalid residual.
             residuals_np[1, 0, 0] = np.nan
             residuals.assign(residuals_np)
-            optimizer._solve_normal_equations(jacobian, residuals, lambda_values, delta, predicted_reduction)
+            optimizer._solve_normal_equations(
+                jacobian,
+                residuals,
+                lambda_values,
+                wp.full(jacobian.shape[0], True, dtype=wp.bool),
+                delta,
+                predicted_reduction,
+            )
             test.assertTrue(np.isnan(delta.numpy()[1]).all())
             test.assertTrue(np.isnan(predicted_reduction.numpy()[1]))
 
@@ -113,7 +127,14 @@ def test_lm_global_solve_matches_tiled(test, device):
                 optimizer._lm_zero_diagonal = wp.zeros(n_dofs, dtype=wp.float32, device=device)
             delta = wp.empty((batch, n_dofs), dtype=wp.float32, device=device)
             predicted_reduction = wp.empty(batch, dtype=wp.float32, device=device)
-            optimizer._solve_normal_equations(jacobian, residuals, lambda_values, delta, predicted_reduction)
+            optimizer._solve_normal_equations(
+                jacobian,
+                residuals,
+                lambda_values,
+                wp.full(jacobian.shape[0], True, dtype=wp.bool),
+                delta,
+                predicted_reduction,
+            )
             outputs.append((delta.numpy(), predicted_reduction.numpy()))
 
         assert_np_equal(outputs[1][0], outputs[0][0], tol=2.0e-4)
@@ -150,7 +171,14 @@ def test_lm_oversized_global_solve_matches_dense_reference(test, device):
         delta = wp.empty((batch, n_dofs), dtype=wp.float32, device=device)
         predicted_reduction = wp.empty(batch, dtype=wp.float32, device=device)
 
-        optimizer._solve_normal_equations(jacobian, residuals, lambda_values, delta, predicted_reduction)
+        optimizer._solve_normal_equations(
+            jacobian,
+            residuals,
+            lambda_values,
+            wp.full(jacobian.shape[0], True, dtype=wp.bool),
+            delta,
+            predicted_reduction,
+        )
 
         gradient = jacobian_np[0].T @ residuals_np[0, :, 0]
         normal = jacobian_np[0].T @ jacobian_np[0] + lambda_np[0] * np.eye(n_dofs)

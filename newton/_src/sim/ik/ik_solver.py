@@ -320,13 +320,14 @@ class IKSolver:
             + n_coords * float_bytes * (2 if uses_autodiff else 1)
             + 6 * int_bytes
             + n_joints * transform_bytes
+            + wp.types.type_size_in_bytes(wp.bool)
         )
         has_analytic = any(objective.supports_analytic() for objective in objectives)
         if jacobian_mode != IKJacobianType.AUTODIFF and has_analytic:
             optimizer_bytes += n_expanded * n_dofs * spatial_bytes
         available_shared_bytes = model.device.max_shared_memory_per_block if model.device.is_cuda else None
         optimizer_bytes += _lm_global_workspace_bytes(n_expanded, n_dofs, n_residuals, available_shared_bytes)
-        optimizer_bytes += float_bytes
+        optimizer_bytes += float_bytes + int_bytes
 
         objective_bytes = 0
         for objective in objectives:
@@ -469,6 +470,8 @@ class IKSolver:
         convergence_check_interval: int = 1,
         projection: Callable[[wp.array2d[wp.float32]], None] | None = None,
         projection_interval: int = 1,
+        active: wp.array[wp.bool] | None = None,
+        use_cuda_graph: bool = False,
     ) -> IKSolveResult:
         """Solve all base problems continuously and select the best seeds.
 
@@ -492,6 +495,11 @@ class IKSolver:
                 sampled coordinates. Residuals and costs are refreshed after
                 each call.
             projection_interval: Iterations between projection calls.
+            active: Optional mask over expanded sampled candidates, shape
+                [n_problems * n_seeds], with the in-place semantics of
+                :meth:`IKOptimizerLM.solve`. Projections see the same rows.
+            use_cuda_graph: Replay optimizer steps between projections and
+                checks as captured CUDA graphs; see :meth:`IKOptimizerLM.solve`.
 
         Returns:
             Immutable solve summary over expanded sampled candidates.
@@ -517,6 +525,8 @@ class IKSolver:
             convergence_check_interval=convergence_check_interval,
             projection=projection,
             projection_interval=projection_interval,
+            active=active,
+            use_cuda_graph=use_cuda_graph,
         )
         self._select(joint_q_out, active_problem_count)
         return result
