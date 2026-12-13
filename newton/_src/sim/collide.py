@@ -1907,6 +1907,7 @@ class CollisionPipeline:
         rigid_contact_max: int | None = None,
         max_triangle_pairs: int | None = None,
         mesh_query_cache_margin: float = 0.0,
+        pairwise_mesh_contact_reduction: bool = False,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
         include_static_kinematic_pairs: bool | None = None,
         soft_contact_max: int | None = None,
@@ -2026,6 +2027,12 @@ class CollisionPipeline:
                 exact overlap and contact calculations still run every step. Call
                 :meth:`reset_mesh_query_cache` after changing that mesh's points or indices.
                 Dense queries that exceed cache capacity use the full BVH query.
+            pairwise_mesh_contact_reduction: Reduce each convex shape's mesh-triangle contacts in one
+                thread after grouping them by shape, instead of through the global hashtable. Applies
+                the same reduction rule; used only when every reduced contact is a convex-vs-mesh
+                triangle contact (no mesh-plane, mesh-mesh, hydroelastic or speculative contacts) and
+                the pipeline is not deterministic. Suits scenes where shapes touch one mesh with few
+                contacts each, such as robots on a terrain.
             shape_pairs_filtered: Precomputed shape pairs for EXPLICIT mode.
                 When broad_phase is "explicit", uses model.shape_contact_pairs if not provided. For
                 "nxn"/"sap" modes, ignored. The pair count and shape-type routing are used to size
@@ -2714,6 +2721,7 @@ class CollisionPipeline:
                 candidate_pair_work_estimate=candidate_pair_work_estimate,
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_query_cache=mesh_query_cache,
+                pairwise_mesh_contact_reduction=pairwise_mesh_contact_reduction,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,

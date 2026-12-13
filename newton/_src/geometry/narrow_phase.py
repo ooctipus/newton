@@ -72,6 +72,12 @@ from ..geometry.contact_reduction_global import (
     stage_contact_in_reducer,
     write_contact_to_reducer,
 )
+from ..geometry.contact_reduction_pairwise import (
+    count_contacts_per_shape_kernel,
+    create_pairwise_reduce_export_kernel,
+    reset_pairwise_reduction_kernel,
+    scatter_contacts_by_shape_kernel,
+)
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import ShapeFlags
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
@@ -2774,6 +2780,7 @@ class NarrowPhase:
         split_gjk_mpr: bool = False,
         candidate_pair_work_estimate: int | None = None,
         mesh_query_cache: MeshQueryCache | None = None,
+        pairwise_mesh_contact_reduction: bool = False,
         mesh_sdf_texture_only: bool = False,
         mesh_sdf_identity_scale_only: bool = False,
         sdf_texture_paired_samples: bool = True,
@@ -3160,6 +3167,20 @@ class NarrowPhase:
         self.hydroelastic_sdf = hydroelastic_sdf
         if self.hydroelastic_sdf is not None:
             self.hydroelastic_sdf._validate_deterministic(self.deterministic)
+        # Shape-segmented reduction replaces the hashtable when every reduced contact is a convex-vs-mesh triangle
+        # contact; mesh-plane, mesh-mesh, hydroelastic and speculative contacts keep the hashtable.
+        self.pairwise_reduce_export_kernel = None
+        if (
+            pairwise_mesh_contact_reduction
+            and self.global_contact_reducer is not None
+            and not deterministic
+            and not speculative
+            and hydroelastic_sdf is None
+            and self.max_mesh_plane_pairs == 0
+            and (self.mesh_mesh_contacts_kernel is None or self.max_mesh_mesh_pairs == 0)
+        ):
+            self.pairwise_reduce_export_kernel = create_pairwise_reduce_export_kernel(writer_func)
+        self._pairwise_buffers = None
 
         # Pre-allocate all intermediate buffers.
         # Counters live in one consolidated array for efficient zeroing.
@@ -3663,6 +3684,82 @@ class NarrowPhase:
             device=device,
         )
 
+    def _ensure_pairwise_buffers(self, shape_count: int, device) -> None:
+        """Allocate the shape-segmented reduction buffers once per shape count."""
+        if self._pairwise_buffers is not None and self._pairwise_buffers[0].shape[0] == shape_count + 1:
+            return
+        capacity = self.global_contact_reducer.capacity + 1
+        self._pairwise_buffers = (
+            wp.zeros(shape_count + 1, dtype=int, device=device),  # contacts per shape, then a zero
+            wp.zeros(shape_count + 1, dtype=int, device=device),  # exclusive offsets
+            wp.zeros(shape_count, dtype=int, device=device),  # scatter cursors
+            wp.zeros(capacity, dtype=int, device=device),  # contact ids grouped by shape
+            wp.zeros(capacity, dtype=int, device=device),  # shape of each grouped contact
+            wp.zeros(capacity, dtype=wp.vec2i, device=device),  # (normal bin, voxel) of each grouped contact
+        )
+
+    def _launch_pairwise_reduction(
+        self,
+        reducer_data,
+        shape_types,
+        shape_data,
+        shape_gap,
+        shape_transform,
+        shape_collision_aabb_lower,
+        shape_collision_aabb_upper,
+        shape_voxel_resolution,
+        writer_data,
+        device,
+    ) -> None:
+        """Group the buffered mesh contacts by convex shape, then reduce and export each shape's contacts."""
+        counts, offsets, fill, order, grouped_shape, keys = self._pairwise_buffers
+        wp.launch(
+            count_contacts_per_shape_kernel,
+            dim=self.total_num_threads,
+            inputs=[reducer_data, counts, self.total_num_threads],
+            device=device,
+            record_tape=False,
+        )
+        wp.utils.array_scan(counts, offsets, inclusive=False)
+        fill.zero_()
+        wp.launch(
+            scatter_contacts_by_shape_kernel,
+            dim=self.total_num_threads,
+            inputs=[
+                reducer_data,
+                offsets,
+                fill,
+                shape_transform,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
+                shape_voxel_resolution,
+                self.total_num_threads,
+            ],
+            outputs=[order, grouped_shape, keys],
+            device=device,
+            record_tape=False,
+        )
+        wp.launch(
+            self.pairwise_reduce_export_kernel,
+            dim=self.total_num_threads,
+            inputs=[
+                reducer_data,
+                offsets,
+                order,
+                grouped_shape,
+                keys,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
+                shape_types,
+                shape_data,
+                shape_gap,
+                writer_data,
+                self.total_num_threads,
+            ],
+            device=device,
+            record_tape=False,
+        )
+
     def _launch_custom_write(
         self,
         *,
@@ -3987,7 +4084,18 @@ class NarrowPhase:
             if self.reduce_contacts:
                 # Unified global reduction for all mesh contact types.
                 assert self.global_contact_reducer is not None
-                self.global_contact_reducer.clear_active()
+                if self.pairwise_reduce_export_kernel is not None:
+                    self._ensure_pairwise_buffers(shape_types.shape[0], device)
+                    shape_counts = self._pairwise_buffers[0]
+                    wp.launch(
+                        reset_pairwise_reduction_kernel,
+                        dim=shape_counts.shape[0],
+                        inputs=[self.global_contact_reducer.get_data_struct(), shape_counts],
+                        device=device,
+                        record_tape=False,
+                    )
+                else:
+                    self.global_contact_reducer.clear_active()
                 reducer_data = self.global_contact_reducer.get_data_struct()
 
                 # Mesh-plane contacts → global reducer (meshes only)
@@ -4084,7 +4192,20 @@ class NarrowPhase:
 
             # Register mesh-plane/mesh-triangle contacts in hashtable BEFORE mesh-mesh.
             # Mesh-mesh does inline hashtable registration in its kernel.
-            if self.reduce_contacts:
+            if self.pairwise_reduce_export_kernel is not None:
+                self._launch_pairwise_reduction(
+                    reducer_data,
+                    shape_types,
+                    shape_data,
+                    shape_gap,
+                    shape_transform,
+                    shape_collision_aabb_lower,
+                    shape_collision_aabb_upper,
+                    shape_voxel_resolution,
+                    writer_data,
+                    device,
+                )
+            elif self.reduce_contacts:
                 if self.speculative:
                     wp.launch(
                         kernel=reduce_buffered_contacts_speculative_kernel,
@@ -4282,7 +4403,7 @@ class NarrowPhase:
                     )
 
             # Export reduced contacts from hashtable
-            if self.reduce_contacts:
+            if self.reduce_contacts and self.pairwise_reduce_export_kernel is None:
                 # Export has only one writer lane per block, so use a wider grid than
                 # the contact-generation kernels. On CPU, tiled kernels expose one lane.
                 effective_block_dim = min(self.block_dim, EXPORT_REDUCED_CONTACTS_BLOCK_DIM)
