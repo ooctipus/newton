@@ -4487,6 +4487,68 @@ add_function_test(
 )
 
 
+def test_mesh_query_grid_matches_bvh(test, device):
+    """Cache misses find the same contacts through the triangle grid as through the mesh BVH."""
+    side = 41
+    x, y = np.meshgrid(np.linspace(-2.0, 2.0, side), np.linspace(-2.0, 2.0, side))
+    z = 0.05 * np.sin(3.0 * x) * np.cos(2.0 * y) + np.where(y > 0.8, 0.1, 0.0)
+    vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel())).astype(np.float32)
+    first = (np.arange(side - 1)[:, None] * side + np.arange(side - 1)[None, :]).ravel()
+    indices = np.concatenate(
+        (
+            np.column_stack((first, first + 1, first + side)),
+            np.column_stack((first + 1, first + side + 1, first + side)),
+        )
+    ).astype(np.int32)
+    rng = np.random.default_rng(5)
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=newton.Mesh(vertices, indices, compute_inertia=False))
+    for _ in range(12):
+        px, py = rng.uniform(-1.6, 1.6, 2)
+        body = builder.add_body(xform=wp.transform(wp.vec3(px, py, 0.05), wp.quat_rpy(*rng.uniform(-1.0, 1.0, 3))))
+        builder.add_shape_sphere(body, radius=0.06)
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(px + 0.2, py, 0.05), wp.quat_rpy(*rng.uniform(-1.5, 1.5, 3)))
+        )
+        builder.add_shape_capsule(body, radius=0.04, half_height=0.12)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model, reduce_contacts=True, mesh_query_cache_margin=0.05, pairwise_mesh_contact_reduction=True
+    )
+    cache = pipeline.narrow_phase.mesh_query_cache
+    test.assertGreater(cache.grid_cols, 0)
+    contacts = pipeline.contacts()
+    state = model.state()
+    sets = []
+    for enabled in (1, 0):
+        cache.counts.fill_(-1)
+        cache.grid_enabled.fill_(enabled)
+        pipeline.collide(state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        values = np.column_stack(
+            [
+                getattr(contacts, name).numpy()[:count].reshape(count, -1)
+                for name in (
+                    "rigid_contact_shape0",
+                    "rigid_contact_shape1",
+                    "rigid_contact_point1",
+                    "rigid_contact_normal",
+                )
+            ]
+        )
+        sets.append({tuple(row) for row in np.round(values, 4).tolist()})
+    test.assertGreater(len(sets[0]), 0)
+    test.assertEqual(sets[0], sets[1])
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_mesh_query_grid_matches_bvh",
+    test_mesh_query_grid_matches_bvh,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_rigid_mesh_contacts_export_surface_velocity(test, device):
     """Transform and export a varying mesh velocity field at contacts."""
     vertices = np.array(

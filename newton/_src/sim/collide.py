@@ -1833,6 +1833,53 @@ def _build_mesh_height_grid(cache: MeshQueryCache, mesh, device, cell_size: floa
     _fill_mesh_height_grid(cache, warp_mesh, device)
 
 
+def _build_mesh_triangle_grid(cache: MeshQueryCache, mesh, device, cell_size: float = 0.25) -> None:
+    """List each triangle of the cached mesh in the mesh-local ``xy`` cells its padded bounds overlap.
+
+    Cache misses query this grid instead of the BVH. Bounds are padded so float32 query cells never miss a triangle.
+    """
+    cache.grid_cols = cache.grid_rows = 0
+    cache.grid_inv_cell = 1.0 / cell_size
+    cache.grid_origin = wp.vec2(0.0, 0.0)
+    cache.grid_enabled = wp.zeros(1, dtype=int, device=device)
+    cache.grid_cell_start = wp.zeros(1, dtype=int, device=device)
+    cache.grid_cell_triangles = wp.zeros(1, dtype=int, device=device)
+    cache.grid_first_cell = wp.zeros(1, dtype=wp.vec2i, device=device)
+    warp_mesh = getattr(mesh, "mesh", None)
+    if warp_mesh is None:
+        return
+    points = warp_mesh.points.numpy().astype(np.float64)
+    triangles = warp_mesh.indices.numpy().reshape(-1, 3)
+    if not len(triangles):
+        return
+    vertices = points[triangles]
+    pad = 1.0e-4 * (1.0 + np.abs(points[:, :2]).max())
+    origin = points[:, :2].min(0) - 2.0 * pad
+    cols, rows = (int(v) + 2 for v in np.floor((points[:, :2].max(0) + 2.0 * pad - origin) / cell_size))
+    first = np.clip(
+        np.floor((vertices.min(1)[:, :2] - pad - origin) / cell_size).astype(np.int64), 0, [cols - 1, rows - 1]
+    )
+    last = np.clip(
+        np.floor((vertices.max(1)[:, :2] + pad - origin) / cell_size).astype(np.int64), 0, [cols - 1, rows - 1]
+    )
+    span = last - first + 1
+    counts = span.prod(1)
+    if cols * rows > 1 << 24 or counts.sum() > 1 << 27:
+        return
+    owner = np.repeat(np.arange(len(triangles)), counts)
+    offset = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+    cell = (first[owner, 1] + offset // span[owner, 0]) * cols + first[owner, 0] + offset % span[owner, 0]
+    order = np.argsort(cell, kind="stable")
+    cell_start = np.zeros(cols * rows + 1, dtype=np.int64)
+    np.add.at(cell_start, cell[order] + 1, 1)
+    cache.grid_origin = wp.vec2(float(origin[0]), float(origin[1]))
+    cache.grid_cols, cache.grid_rows = cols, rows
+    cache.grid_enabled = wp.ones(1, dtype=int, device=device)
+    cache.grid_cell_start = wp.array(np.cumsum(cell_start).astype(np.int32), dtype=int, device=device)
+    cache.grid_cell_triangles = wp.array(owner[order].astype(np.int32), dtype=int, device=device)
+    cache.grid_first_cell = wp.array(first.astype(np.int32), dtype=wp.vec2i, device=device)
+
+
 def _fill_mesh_height_grid(cache: MeshQueryCache, warp_mesh, device) -> None:
     """Recompute the height grid from the mesh's current points (graph-safe)."""
     if cache.height_cols == 0:
@@ -2712,6 +2759,7 @@ class CollisionPipeline:
                 mesh_query_cache.triangles = wp.empty((len(cached_shapes), 128), dtype=int, device=device)
                 mesh_query_cache.sources = wp.zeros(len(cached_shapes), dtype=wp.handle, device=device)
                 _build_mesh_height_grid(mesh_query_cache, model.shape_source[mesh_query_cache.mesh_shape], device)
+                _build_mesh_triangle_grid(mesh_query_cache, model.shape_source[mesh_query_cache.mesh_shape], device)
 
             # Initialize narrow phase with pre-allocated buffers
             # max_triangle_pairs is a conservative estimate for mesh collision triangle pairs
@@ -3381,6 +3429,8 @@ class CollisionPipeline:
         cache = self.narrow_phase.mesh_query_cache
         if cache.mesh_shape >= 0:
             cache.counts.fill_(-1)
+            # The triangle grid lists the original geometry; misses query the BVH from now on.
+            cache.grid_enabled.zero_()
             warp_mesh = getattr(self.model.shape_source[cache.mesh_shape], "mesh", None)
             if warp_mesh is not None:
                 _fill_mesh_height_grid(cache, warp_mesh, warp_mesh.points.device)

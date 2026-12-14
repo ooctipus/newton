@@ -975,6 +975,20 @@ class MeshQueryCache:
     height_rows: int
     height_max: wp.array[float]
     """Highest vertex of the triangles whose ``xy`` bounds overlap each cell, ``-inf`` when none do [m]."""
+    grid_origin: wp.vec2
+    """Mesh-local ``xy`` of the triangle grid's first cell corner [m]."""
+    grid_inv_cell: float
+    grid_cols: int
+    """Triangle grid columns; zero disables the grid."""
+    grid_rows: int
+    grid_enabled: wp.array[int]
+    """Nonzero while the triangle grid matches the mesh; :meth:`CollisionPipeline.reset_mesh_query_cache` clears it."""
+    grid_cell_start: wp.array[int]
+    """Offsets into ``grid_cell_triangles`` per cell, with one trailing entry."""
+    grid_cell_triangles: wp.array[int]
+    """Triangles whose padded ``xy`` bounds overlap each cell."""
+    grid_first_cell: wp.array[wp.vec2i]
+    """First (column, row) cell each triangle is listed in."""
 
 
 @wp.func
@@ -1014,10 +1028,18 @@ def rebuild_mesh_height_grid_kernel(mesh: wp.handle, cache: MeshQueryCache):
     hi = wp.max(a, wp.max(b, c))
     # Pad like the binning on the host so float rounding never drops a touching cell.
     pad = 1.0e-5 * (1.0 + wp.max(wp.max(wp.abs(lo[0]), wp.abs(lo[1])), wp.max(wp.abs(hi[0]), wp.abs(hi[1]))))
-    x0 = wp.clamp(int(wp.floor((lo[0] - pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1)
-    y0 = wp.clamp(int(wp.floor((lo[1] - pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1)
-    x1 = wp.clamp(int(wp.floor((hi[0] + pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1)
-    y1 = wp.clamp(int(wp.floor((hi[1] + pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1)
+    x0 = wp.clamp(
+        int(wp.floor((lo[0] - pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1
+    )
+    y0 = wp.clamp(
+        int(wp.floor((lo[1] - pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1
+    )
+    x1 = wp.clamp(
+        int(wp.floor((hi[0] + pad - cache.height_origin[0]) * cache.height_inv_cell)), 0, cache.height_cols - 1
+    )
+    y1 = wp.clamp(
+        int(wp.floor((hi[1] + pad - cache.height_origin[1]) * cache.height_inv_cell)), 0, cache.height_rows - 1
+    )
     for y in range(y0, y1 + 1):
         for x in range(x0, x1 + 1):
             wp.atomic_max(cache.height_max, y * cache.height_cols + x, hi[2])
@@ -1201,8 +1223,58 @@ def mesh_vs_convex_midphase(
                 cache.upper[cache_slot] = wp.vec3(upper[0], upper[1], 1.0e30)
                 cache.sources[cache_slot] = mesh_id
             return
-    query = wp.tile_mesh_query_aabb(mesh_id, lower, upper)
     cached_count = int(0)
+    use_grid = cache_slot >= 0 and cache.grid_cols > 0
+    if use_grid:
+        use_grid = cache.grid_enabled[0] != 0
+    if use_grid:
+        # Uniform-grid candidates instead of a BVH traversal: a triangle is visited in the first query cell it is
+        # listed in, and kept, like a BVH leaf, when its bounds overlap the padded box.
+        mesh = wp.mesh_get(mesh_id)
+        x0 = wp.clamp(int(wp.floor((lower[0] - cache.grid_origin[0]) * cache.grid_inv_cell)), 0, cache.grid_cols - 1)
+        y0 = wp.clamp(int(wp.floor((lower[1] - cache.grid_origin[1]) * cache.grid_inv_cell)), 0, cache.grid_rows - 1)
+        x1 = wp.clamp(int(wp.floor((upper[0] - cache.grid_origin[0]) * cache.grid_inv_cell)), 0, cache.grid_cols - 1)
+        y1 = wp.clamp(int(wp.floor((upper[1] - cache.grid_origin[1]) * cache.grid_inv_cell)), 0, cache.grid_rows - 1)
+        for cell_y in range(y0, y1 + 1):
+            for cell_x in range(x0, x1 + 1):
+                cell = cell_y * cache.grid_cols + cell_x
+                start = cache.grid_cell_start[cell]
+                end = cache.grid_cell_start[cell + 1]
+                for chunk in range(start, end, wp.block_dim()):
+                    entry = chunk + idx_in_thread_block
+                    tri_index = int(-1)
+                    if entry < end:
+                        candidate = cache.grid_cell_triangles[entry]
+                        first = cache.grid_first_cell[candidate]
+                        if wp.max(first[0], x0) == cell_x and wp.max(first[1], y0) == cell_y:
+                            v0 = mesh.points[mesh.indices[3 * candidate]]
+                            v1 = mesh.points[mesh.indices[3 * candidate + 1]]
+                            v2 = mesh.points[mesh.indices[3 * candidate + 2]]
+                            touches = True
+                            for axis in range(3):
+                                touches = touches and wp.min(v0[axis], wp.min(v1[axis], v2[axis])) <= upper[axis]
+                                touches = touches and wp.max(v0[axis], wp.max(v1[axis], v2[axis])) >= lower[axis]
+                            if touches:
+                                tri_index = candidate
+                    scan = wp.tile_scan_inclusive(wp.tile(wp.where(tri_index >= 0, 1, 0)))
+                    if tri_index >= 0:
+                        index = cached_count + scan[idx_in_thread_block] - 1
+                        if index < cache.triangles.shape[1]:
+                            cache.triangles[cache_slot, index] = tri_index
+                    cached_count += scan[wp.block_dim() - 1]
+                    if tri_index >= 0 and _mesh_triangle_overlaps_query(
+                        mesh_id, center_in_bvh, tri_index, aabb_lower, aabb_upper
+                    ):
+                        out_idx = wp.atomic_add(triangle_pairs_count, 0, 1)
+                        if out_idx < triangle_pairs.shape[0]:
+                            triangle_pairs[out_idx] = wp.vec3i(mesh_shape, non_mesh_shape, tri_index)
+        if idx_in_thread_block == 0:
+            cache.counts[cache_slot] = cached_count
+            cache.lower[cache_slot] = lower
+            cache.upper[cache_slot] = upper
+            cache.sources[cache_slot] = mesh_id
+        return
+    query = wp.tile_mesh_query_aabb(mesh_id, lower, upper)
     while wp.tile_query_valid(query):
         tri_index = wp.untile(wp.tile_mesh_query_aabb_next(query))
         if cache_slot >= 0:
