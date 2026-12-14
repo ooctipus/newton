@@ -2751,13 +2751,15 @@ class CollisionPipeline:
                 mesh_query_cache = MeshQueryCache()
                 mesh_query_cache.mesh_shape = int(mesh_rows[0])
                 mesh_query_cache.margin = mesh_query_cache_margin
-                cached_mask = (
+                # Entries bound mesh triangles by query box, so variant rows that are never meshes can reuse them:
+                # each query recomputes its box from the row's current geometry.
+                cached_shapes = np.flatnonzero(
                     route_mask & ~mesh_mask[:shape_count_routed] & ~heightfield_mask[:shape_count_routed]
                 )
                 if variant_options is not None:
-                    # Variant rows change geometry at runtime; they keep querying the mesh BVH.
-                    cached_mask &= ~variant_options.row_mask
-                cached_shapes = np.flatnonzero(cached_mask)
+                    cached_shapes = cached_shapes[
+                        ~variant_options.may_be(shape_types, (int(GeoType.MESH), int(GeoType.HFIELD)))[cached_shapes]
+                    ]
                 # Pairs may name appended variant rows; those stay uncached.
                 slots = np.full(max(shape_count, len(mesh_mask)), -1, dtype=np.int32)
                 slots[cached_shapes] = np.arange(len(cached_shapes))
