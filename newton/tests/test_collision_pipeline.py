@@ -4389,7 +4389,12 @@ def test_pairwise_mesh_contact_reduction_matches_hashtable(test, device):
             values = np.column_stack(
                 [
                     getattr(contact, name).numpy()[:count].reshape(count, -1)
-                    for name in ("rigid_contact_shape0", "rigid_contact_shape1", "rigid_contact_point1", "rigid_contact_normal")
+                    for name in (
+                        "rigid_contact_shape0",
+                        "rigid_contact_shape1",
+                        "rigid_contact_point1",
+                        "rigid_contact_normal",
+                    )
                 ]
             )
             # Equal-scoring contacts from adjacent triangles may win different slots; compare the distinct contacts.
@@ -4402,6 +4407,49 @@ add_function_test(
     TestCollisionPipeline,
     "test_pairwise_mesh_contact_reduction_matches_hashtable",
     test_pairwise_mesh_contact_reduction_matches_hashtable,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_box_mesh_contacts_use_box_corners(test, device):
+    """Boxes and box-shaped hulls resting on a mesh contact it at their bottom corners with the face normal."""
+    vertices = np.array([[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]], dtype=np.float32)
+    floor = newton.Mesh(vertices, np.array([0, 1, 2, 0, 2, 3], dtype=np.int32), compute_inertia=False)
+    half = 0.1
+    corners = np.array([[x, y, z] for x in (-half, half) for y in (-half, half) for z in (-half, half)], np.float32)
+    hull = newton.Mesh(corners, np.array([0, 1, 2], dtype=np.int32), compute_inertia=False, is_solid=True)
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=floor)
+    sink = 0.002
+    for x, as_hull in ((-1.0, False), (1.0, True)):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, half - sink), wp.quat_identity()))
+        if as_hull:
+            builder.add_shape_convex_hull(body, mesh=hull)
+        else:
+            builder.add_shape_box(body, hx=half, hy=half, hz=half)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model, reduce_contacts=True, mesh_query_cache_margin=0.05, pairwise_mesh_contact_reduction=True
+    )
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    normals = contacts.rigid_contact_normal.numpy()[:count]
+    points = contacts.rigid_contact_point1.numpy()[:count]
+    for shape in (1, 2):
+        mine = shape1 == shape
+        # Each bottom corner, possibly from both floor triangles.
+        corners_hit = {tuple(np.round(np.sign(p[:2]), 0)) for p in points[mine]}
+        test.assertEqual(corners_hit, {(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)})
+        np.testing.assert_allclose(normals[mine], np.tile([0.0, 0.0, 1.0], (int(mine.sum()), 1)), atol=1.0e-5)
+        np.testing.assert_allclose(points[mine][:, 2], -half, atol=1.0e-5)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_box_mesh_contacts_use_box_corners",
+    test_box_mesh_contacts_use_box_corners,
     devices=get_cuda_test_devices(),
 )
 
