@@ -10905,6 +10905,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Allocate reusable scratch for graph-capturable model updates."""
         # Constant refreshes must use published properties, not pending model edits.
         self._notify_body_flags = wp.clone(self.model.body_flags)
+        # Inertia tensors of the last MuJoCo inertia update; NaN until the first one.
+        self._notify_body_inertia = wp.full(
+            self.model.body_count, wp.mat33f(*([float("nan")] * 9)), dtype=wp.mat33f, device=self.model.device
+        )
         self._notify_joint_armature = wp.clone(self.model.joint_armature)
         self._notify_joint_rest_q = wp.clone(self.model.joint_rest_q)
         if self._kinematic_weld_eq is not None:
@@ -11063,10 +11067,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 self.mjc_body_to_newton,
                 self.model.body_inertia,
+                self._notify_body_inertia,
             ],
             outputs=[self.mjw_model.body_inertia, self.mjw_model.body_iquat],
             device=self.model.device,
         )
+        # Eigendecompositions run only for tensors that changed, e.g. reset-time mesh variants.
+        wp.copy(self._notify_body_inertia, self.model.body_inertia)
 
     def _native_const_data(self):
         """Return scratch Data for ``mj_setConst``, which clears contacts and moves ``qpos`` to the reference pose."""
