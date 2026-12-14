@@ -1501,7 +1501,7 @@ class Placement:
         self.arena_cursor = wp.zeros(2, dtype=wp.int32, device=model.device)
         self._run_fields = None
 
-    def take_runs(self, rows_held: bool) -> None:
+    def take_runs(self, rows_held: int) -> None:
         """After the reservation, take each world whose rows run in the arena to its run (:func:`_take_runs`), its
         held rows' diagonals kept on a substep that holds them (``rows_held``): none without an arena."""
         if not self.arena_lines or not self.forest.world_count:
@@ -1596,7 +1596,7 @@ class Placement:
         """The one writer's unit sources (:mod:`.walk_rows`): an int per row, by world line and row."""
         self.unit_source = self.line_array("unit_source", wp.int32, rows=self.dense_max_constraints, fill=0)
 
-    def bound_topology(self, frame, rows_held: bool) -> None:
+    def bound_topology(self, frame, rows_held: int) -> None:
         """Snapshot where each world's topology rows end (:meth:`.rows.RowLaws.bound_topology`) and, where the packed
         rows hold the response (:attr:`clears_diagonals`) on a substep that forms its rows, zero the dense rows'
         diagonals for the one writer's ``|Z|^2 + cfm``, in one launch (:func:`_bound_topology`). A substep that holds

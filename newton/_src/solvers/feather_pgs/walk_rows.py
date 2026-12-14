@@ -440,13 +440,15 @@ def held_row_writer(split: bool = False) -> wp.Function:
         hold: int,
         row_turn: float,
     ):
-        """Whether row ``slot`` (``unit``) holds on a substep of a hold of ``hold`` substeps: a contact row whose
-        bodies' predicted spin (:func:`.row_build.body_twist`) turns them at most ``row_turn`` over the hold. A row the
-        writer formed is exact only at the configuration that formed it (its whole walked response, the tree's
-        coordinates), so a turned one is formed again. A row that holds keeps its entries, diagonal and friction
-        record and re-forms its rhs alone: its law's words at the current poses (the unit reader's), its incident
-        velocity at its point from its bodies' twists (:func:`.row_build.twist_incident`) and its record's moving
-        words (:func:`.response_builds_rows.record_writers`' ``write_held_record``)."""
+        """Whether row ``slot`` (``unit``) holds on a substep ``hold`` substeps into its hold (the substeps since its
+        pass formed it, through this one, :func:`.step_plan.row_life`): a contact row whose bodies' predicted spin
+        (:func:`.row_build.body_twist`) turns them at most ``row_turn`` over them. A row the writer formed is exact only
+        at the configuration that formed it (its whole walked response, the tree's coordinates), so a turned one is
+        formed again. The turn is counted from the pass's first substep, a row formed again since alike, so a body past
+        the bound forms its rows again on every later substep of its pass while its spin holds. A row that holds keeps
+        its entries, diagonal and friction record and re-forms its rhs alone: its law's words at the current poses (the
+        unit reader's), its incident velocity at its point from its bodies' twists (:func:`.row_build.twist_incident`)
+        and its record's moving words (:func:`.response_builds_rows.record_writers`' ``write_held_record``)."""
         if unit.dof0 >= 0:
             return False
         twist_a = body_twist(data, unit.body_a, unit.art_a)
@@ -508,8 +510,8 @@ def walked_rows_kernel(
     :meth:`.rows.RowLaws.bound_topology`) are known before the contacts, so a launch writes them alone, beside the
     contact pass, a second the rest and the closure (``emit``: only a few, :data:`TOPOLOGY_BESIDE`; its tier the rest).
 
-    ``hold``: on a substep that holds its rows (:func:`.step_plan.row_life`), the substeps of the hold
-    (the row life less one; 0 on a substep that forms them). Where its world keeps its contacts' slots
+    ``hold``: on a substep that holds its rows (:func:`.step_plan.row_life`), the substeps since the pass formed
+    them, through this one (0 on a substep that forms them). Where its world keeps its contacts' slots
     (``world_held``, :data:`.placement.CONTACT_PASS`) and has no closure, the rest part holds each contact row whose
     bodies' predicted turn over the hold is within ``row_turn`` (``contact_row_turn``, :func:`held_row`): it keeps its
     entries, diagonal and friction record and re-forms its rhs alone, as the free bodies' writer does
@@ -2278,7 +2280,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     spin row a torque), with its diagonal ``|z|^2 + cfm``, its incident velocity and its rhs by the row law
     (:func:`.row_kernels.row_bias`), as every writer's, then its streamed record.
 
-    A substep that holds the rows (``hold``, :func:`.step_plan.row_life`) of a world that keeps its contacts' slots
+    A substep that holds the rows (``hold``, :func:`.step_plan.free_row_life`) of a world that keeps its contacts' slots
     (``world_held``, :data:`.placement.CONTACT_PASS`) re-forms each row's rhs alone: its law's words at the current
     poses (:data:`.row_build.member_row_law`), its incident velocity from the bodies' words at the row's point
     (:func:`free_body_incident`, stored as the walk's), its rhs by the row law

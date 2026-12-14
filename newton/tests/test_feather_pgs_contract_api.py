@@ -411,9 +411,11 @@ class TestFeatherPGSSubsteps(unittest.TestCase):
             SolverFeatherPGS(_scene("cpu"), substeps=0)
 
     def test_contact_rows_live_by_the_schedule(self):
-        """A contact row lives 3 substeps where a step's collision pass has 8 or more substeps, else 1."""
-        for substeps, life in ((1, 1), (7, 1), (8, 3), (16, 3)):
-            self.assertEqual(SolverFeatherPGS(_scene("cpu"), substeps=substeps).spec.row_life, life)
+        """A tree's contact row may live the whole collision pass where it has 8 or more substeps, a free body's 3
+        substeps; else both 1."""
+        for substeps, life, free_life in ((1, 1, 1), (7, 1, 1), (8, 8, 3), (16, 16, 3)):
+            spec = SolverFeatherPGS(_scene("cpu"), substeps=substeps).spec
+            self.assertEqual((spec.row_life, spec.free_row_life), (life, free_life))
 
 
 add_function_test(

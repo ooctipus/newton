@@ -284,18 +284,19 @@ class SolverFeatherPGS(SolverBase):
                 (``state_in.body_f``). A step that collides each time takes 1. The free-body contact rows' spring is at
                 most twice the pass's rate, ``min(pi, 4 pi / substeps)`` times the substep, and at most what
                 ``pgs_iterations`` sweeps keep stable (:func:`.row_laws.contact_omega_dt`). The step's substeps decide
-                how long a contact row lives (:func:`.step_plan.row_life`). Must be positive. Defaults to 1.
-            contact_row_turn (float, optional): The turn [rad] a held tree contact row's bodies may make over the
-                hold. A tree's row holds its whole walked response (its tree's coordinates), exact only at the
-                configuration that formed it: on a substep that holds the rows, a row whose bodies' predicted angular
-                speed times the hold (the row's life less one substep, :func:`.step_plan.row_life`) exceeds this bound
-                is formed again, the others hold. Measured on the 32,000-ragdoll pile at a row life of 3 (2.08 ms
-                substeps): with
-                every tree row held, one limb's contact pumped its spin from about 100 to 1,345 rad/s and went
-                non-finite; at 0.05 rad (12 rad/s) every perturbed run stays finite, the fall's fast-spinning bodies
-                are as few as with rows formed every substep, and the resting piles keep the held rows' shallower
-                depth; 0.02 rad reads the same physics at a higher cost. Must be finite and non-negative. Defaults
-                to 0.05.
+                how long a contact row lives (:func:`.step_plan.row_life`, :func:`.step_plan.free_row_life`). Must
+                be positive. Defaults to 1.
+            contact_row_turn (float, optional): The turn [rad] a held tree contact row's bodies may make since the
+                pass formed it, through the substep that uses it. A tree's row holds its whole walked response (its
+                tree's coordinates), exact only at the configuration that formed it: on substep ``k`` of a pass that
+                holds its rows (:func:`.step_plan.row_life`), a row whose bodies' predicted angular speed times ``k +
+                1`` substeps exceeds this bound is formed again, the others hold, so a body past it forms its rows on
+                every later substep of the pass. Measured on the 32,000-ragdoll pile (2.08 ms substeps, 8 a pass):
+                with every tree row held, one limb's contact pumped its spin from about 100 to 1,345 rad/s and went
+                non-finite; at 0.05 rad, at 2 sweeps, 16 perturbed runs stay finite and every pile measure lies
+                between that of rows formed every third substep and the converged solver's (16 sweeps), or within 2
+                standard errors of the former, 3% faster; 0.02 rad costs more than forming every third substep.
+                Must be finite and non-negative. Defaults to 0.05.
             contact_torsion: Resist spin about each contact's normal: a friction contact takes a spin row beside its
                 friction pair, and the pair and the spin row share the elliptic cone
                 ``|(t1 / mu, t2 / mu, s / mu_t)| <= lambda_n`` (the soft-finger contact). ``mu_t`` [m] is the
@@ -1109,7 +1110,7 @@ class SolverFeatherPGS(SolverBase):
         # The outputs past the first substep's: the second state between substeps (where one is) and the step's.
         ahead = (*self._substates[1 : substeps - 1], state_out) if substeps > 1 else ()
         held = False
-        life = self.spec.row_life
+        life, free_life = self.spec.row_life, self.spec.free_row_life
         for k in range(substeps):
             while True:
                 try:
@@ -1127,7 +1128,8 @@ class SolverFeatherPGS(SolverBase):
                             last=k == substeps - 1,
                             ahead=ahead,
                             step_in=state_in,
-                            rows_held=held and k % life != 0,
+                            rows_held=k % life + 1 if held and k % life != 0 else 0,
+                            free_rows_held=held and k % free_life != 0,
                         )
                     )
                     break

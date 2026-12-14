@@ -37,6 +37,7 @@ from newton._src.solvers.feather_pgs.device_preludes import SHARED_STORAGE, cuda
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION
 from newton._src.solvers.feather_pgs.row_metadata import HEADER_WORDS, RECORD_WORDS, record_layout, record_views
 from newton._src.solvers.feather_pgs.row_records import line_size
+from newton._src.solvers.feather_pgs.rows import RowLaws
 from newton.solvers import SolverFeatherPGS
 from newton.tests import feather_pgs_scenes as scenes
 from newton.tests import test_feather_pgs_conformance as conf
@@ -791,6 +792,83 @@ class TestColoredSweep(unittest.TestCase):
             settled.append(states[0].body_q.numpy())
         self.assertTrue(np.isfinite(settled[1]).all())
         np.testing.assert_allclose(settled[1][:, :3], settled[0][:, :3], rtol=0.0, atol=2.0e-4)
+
+    def test_free_rows_form_every_third_substep_of_a_pass_of_eight(self):
+        """The tray's free bodies' contact rows, colored, in steps of eight substeps: they keep their own schedule
+        (:func:`.step_plan.free_row_life`), formed every third substep and held between, while a tree's rows would live
+        the pass. The published motion is a row life of 3 pinned for every row's, bit for bit."""
+        model = tray().build(self.device)
+        runs = []
+        for pins in (SolverFeatherPGS.Pins(), SolverFeatherPGS.Pins(row_life=3)):
+            with colored(1):
+                solver = SolverFeatherPGS(model, substeps=8, pgs_iterations=8, pins=pins)
+            self.assertEqual(solver.spec.free_row_life, 3)
+            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            control = model.control()
+            for frame in range(20):
+                src, dst = states[frame % 2], states[(frame + 1) % 2]
+                pipeline.collide(src, contacts)
+                src.clear_forces()
+                solver.step(src, dst, control, contacts, 8.0 / 240.0)
+            self.assertTrue(solver.sweep.colored_units.stats()[0]["colored"])
+            runs.append((states[0].body_q.numpy(), states[0].body_qd.numpy()))
+        self.assertEqual(SolverFeatherPGS(model, substeps=8).spec.row_life, 8)
+        for name, scheduled, pinned in zip(("body_q", "body_qd"), *runs, strict=True):
+            np.testing.assert_array_equal(scheduled, pinned, err_msg=name)
+        self.assertTrue(np.isfinite(runs[0][0]).all())
+
+    def test_a_mixed_world_keeps_each_family_s_row_life(self):
+        """A colored world of hinged pairs on the ground among free boxes, a free box on each pair (a unit of a body
+        that also holds the tree's dense rows), in steps of eight substeps: on each substep the free bodies' writer, the
+        colored slots and the sweep hold the free bodies' rows on the substeps between every third
+        (:func:`.step_plan.free_row_life`), and the one writer holds the trees' rows from the second substep on,
+        counting the substeps since the pass formed them (:func:`.step_plan.row_life`). The capacities hold every
+        row and the first steps run unwatched, so no substep repeats for a capacity's growth."""
+        model = _hinged_pairs(self.device, pairs=12, stacked=True)
+        with colored(1):
+            solver = SolverFeatherPGS(model, substeps=8, mf_max_constraints=16_384, dense_max_constraints=4_096)
+        pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+        contacts = pipeline.contacts()
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        control = model.control()
+
+        def run(steps):
+            for _ in range(steps):
+                pipeline.collide(states[0], contacts)
+                states[0].clear_forces()
+                solver.step(states[0], states[1], control, contacts, 8.0 / 240.0)
+                states.reverse()
+
+        run(2)
+        seen = {"write_free_bodies": [], "write_walked": [], "build": [], "solve": []}
+        # Each owner's class: the step plans anew where the contacts carry identity.
+        owners = {"write_free_bodies": RowLaws, "write_walked": RowLaws, "build": sweep_units.ColoredUnits}
+        owners["solve"] = type(solver.sweep)
+
+        def spy(name):
+            method = getattr(owners[name], name)
+
+            def call(owner, *args):
+                # The one writer's rest's hold (a write of the topology's rows alone holds none); the others' flag.
+                if name != "write_walked" or len(args) > 5:
+                    seen[name].append(args[-1])
+                return method(owner, *args)
+
+            return call
+
+        with contextlib.ExitStack() as stack:
+            for name, owner in owners.items():
+                stack.enter_context(mock.patch.object(owner, name, spy(name)))
+            run(4)
+        self.assertTrue(solver.sweep.colored_units.stats()[0]["colored"])
+        free = [False, True, True, False, True, True, False, True] * 4
+        for name in ("write_free_bodies", "build", "solve"):
+            self.assertEqual([bool(held) for held in seen[name]], free, name)
+        self.assertEqual(seen["write_walked"], [0, 2, 3, 4, 5, 6, 7, 8] * 4)
+        self.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
 
     def test_wide_dense_runs_take_the_colored_form_without_units(self):
         """A world whose free bodies touch nothing (the boxes aloft, as asleep ones) has no units, but its trees' dense

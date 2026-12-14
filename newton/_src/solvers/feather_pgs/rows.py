@@ -681,7 +681,7 @@ class RowLaws:
         for size in sizes:
             self._launch_prefix_warp(solver, self.joint_limit_warp_kernels[size], size, law, support)
 
-    def bound_topology(self, solver, contacts: Contacts | None, rows_held: bool) -> None:
+    def bound_topology(self, solver, contacts: Contacts | None, rows_held: int) -> None:
         """Snapshot where each world's topology rows (mimics, links, limits) end and its contacts start
         (``topology_rows``), where the row pass holds the dense rows' order, and decide which worlds keep their
         contacts' rows (the contact set is a collision pass's); on a substep that forms its rows (not ``rows_held``)
@@ -695,7 +695,7 @@ class RowLaws:
         )
 
     def write_contacts(
-        self, solver, state_in: State, state_aug: State, contacts: Contacts, dt: float, producer: str, rows_held: bool
+        self, solver, state_in: State, state_aug: State, contacts: Contacts, dt: float, producer: str, rows_held: int
     ) -> None:
         """The contact rows' slots, after the joint families: the dense rows' unit sources (the one writer's seeds) and
         the free bodies' slots (their writer's, :meth:`write_free_bodies`).
@@ -707,8 +707,9 @@ class RowLaws:
             contacts: The step's contacts, or ``None``.
             dt: The step size.
             producer: The route's producer of the contact rows (:attr:`.route_table.RouteRow.producer`), from the plan.
-            rows_held: Whether the substep holds the rows (:func:`.step_plan.row_life`): a world that keeps its
-                contacts' slots keeps its held rows' diagonals in its run (:meth:`.placement.Placement.take_runs`).
+            rows_held: The substeps the tree rows are held through, on a substep that holds them
+                (:func:`.step_plan.row_life`; 0: it forms them): a world that keeps its contacts' slots keeps its held
+                rows' diagonals in its run (:meth:`.placement.Placement.take_runs`).
         """
         model = solver.model
         max_constraints = solver.placement.dense_max_constraints
@@ -836,7 +837,7 @@ class RowLaws:
         contacts are not regions, whose fill writes them): one writer over their contacts' rows
         (:func:`.walk_rows.write_free_body_rows`), on its threads at its own line (:data:`.walk_rows.WRITERS`); the
         pass's close finalizes their counts (:meth:`.placement.Placement.close_rows`). A substep that holds the rows
-        (``rows_held``, :func:`.step_plan.row_life`) re-forms each row's rhs alone where its world keeps its
+        (``rows_held``, :func:`.step_plan.free_row_life`) re-forms each row's rhs alone where its world keeps its
         contacts' slots."""
         placement, model = solver.placement, solver.model
         if not _holds_contact_rows(contacts):
@@ -877,14 +878,15 @@ class RowLaws:
         contacts: Contacts | None,
         dt: float,
         part: int = walk_rows.WRITE_ROWS,
-        rows_held: bool = False,
+        rows_held: int = 0,
     ) -> None:
         """The one writer, after the row pass: every dense row's seed walked into its placement's sink, its diagonal,
         incident velocity and rhs, once the predictor's ``v_hat`` and its decided set are known. The general
         placement's (:func:`.walk_rows.walked_rows_kernel`): a world's lanes release its trees' slips, write and close
         its bilateral blocks, then walk every other row into the packed rows, corrected on the blocks it touches;
-        ``part`` its rows (every row, the topology's, or the rest); a substep that holds the rows (``rows_held``,
-        :func:`.step_plan.row_life`) re-forms each one's rhs alone where its bodies turn within ``contact_row_turn``.
+        ``part`` its rows (every row, the topology's, or the rest); a substep that holds the rows (``rows_held``, the
+        substeps since the pass formed them through this one, :func:`.step_plan.row_life`) re-forms each one's rhs
+        alone where its bodies turn within ``contact_row_turn`` over them.
         The support placement's (case K1, :meth:`write_support`); the sparse diagonal's (case K2,
         :meth:`write_slot_rows`)."""
         contact_input = (
@@ -902,7 +904,7 @@ class RowLaws:
             self.write_slot_rows(solver, contacts, contact_input, dt)
         else:
             # A step without contacts holds no contact rows: its body twists have no contact input to read.
-            self.write_general(solver, state_in, contact_input, dt, part, rows_held and contacts is not None)
+            self.write_general(solver, state_in, contact_input, dt, part, rows_held if contacts is not None else 0)
 
     def joint_seeds(self, solver, state_in) -> walk_rows.JointSeeds:
         """What the one writer's seeds read besides the contact input (:class:`.walk_rows.JointSeeds`): the mimics' and
@@ -923,10 +925,10 @@ class RowLaws:
         return seeds
 
     def write_general(
-        self, solver, state_in, contact_input: ContactInput, dt: float, part: int, rows_held: bool
+        self, solver, state_in, contact_input: ContactInput, dt: float, part: int, rows_held: int
     ) -> None:
         """The general placement's one writer (:func:`.walk_rows.walked_rows_kernel`), the rows of ``part``, held
-        where ``rows_held`` while their bodies turn within ``contact_row_turn``."""
+        over ``rows_held`` substeps (0: formed) while their bodies turn within ``contact_row_turn`` over them."""
         placement, factor, model = solver.placement, solver.factor, solver.model
         dummy_int = placement.dummy_is_free_rigid
         blocks = factor.block_capacity if factor.eliminates else 0
@@ -959,7 +961,7 @@ class RowLaws:
             placement.topology_rows,
             int(part),
             # The hold's substeps where the substep holds its rows, and the turn a held row's bodies may make over it.
-            solver.spec.row_life - 1 if rows_held else 0,
+            rows_held,
             solver.options.contact_row_turn,
             placement.world_held,
             self.row_seeds(solver, dt, *law),

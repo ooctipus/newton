@@ -329,65 +329,142 @@ class TestHeldDenseRows(unittest.TestCase):
         self.assertTrue(np.isfinite(settled[1]).all())
         np.testing.assert_allclose(settled[1][:, :3], settled[0][:, :3], rtol=0.0, atol=2.0e-4)
 
+    @staticmethod
+    def _spun_pairs(device, spins: tuple[float, ...], substeps: int, life: int | None = None) -> dict:
+        """Hinged pairs on the ground in one world (their free boxes aloft), pair ``k`` spun about the vertical at
+        ``spins[k]`` rad/s, one step of ``substeps`` substeps of 1/480 s whose rows live ``life`` substeps (``None``:
+        the schedule's), every row's record streamed. Return the solver, each row's pair, the hold the one writer
+        took on each substep and, after each substep, the rows' entries and record words (their diagonal, their rhs)."""
+        import newton  # noqa: PLC0415
+        from newton._src.solvers.feather_pgs.row_records import UNIT_CONTACT, UNIT_SHIFT  # noqa: PLC0415
+        from newton._src.solvers.feather_pgs.rows import RowLaws  # noqa: PLC0415
+        from newton._src.solvers.feather_pgs.step_plan import StepPlan  # noqa: PLC0415
+        from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair  # noqa: PLC0415
+
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        for k in range(len(spins)):
+            add_hinged_pair(builder, float(k), lift=5.0)
+        model = builder.finalize(device=device)
+        pins = {"mf_storage": "line"} if life is None else {"mf_storage": "line", "row_life": life}
+        solver = newton.solvers.SolverFeatherPGS(
+            model, substeps=substeps, pgs_iterations=8, pins=newton.solvers.SolverFeatherPGS.Pins(**pins)
+        )
+        pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
+        state, out = model.state(), model.state()
+        # Pair k's root: its free joint, after the k pairs before it (their root, hinge and free box's joints).
+        qd, starts = state.joint_qd.numpy(), model.joint_qd_start.numpy()
+        for k, spin in enumerate(spins):
+            qd[int(starts[3 * k]) + 5] = spin
+        state.joint_qd.assign(qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        found = {"holds": [], "entries": [], "words": []}
+
+        def rows():
+            wp.synchronize_device(device)
+            p = solver.placement
+            count, line = int(p.constraint_count.numpy()[0]), int(p.dense_first.numpy()[0])
+            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:count]
+            return count, line, p.packed_Z.numpy()[line, :count].copy(), record[:, 1:3].view(np.float32).copy()
+
+        # Each substep's plan (the step plans anew where the contacts carry identity) and the one writer's calls.
+        run, write_walked = StepPlan.run, RowLaws.write_walked
+
+        def snapped(plan, step):
+            run(plan, step)
+            _, _, entries, words = rows()
+            found["entries"].append(entries)
+            found["words"].append(words)
+
+        def walked(laws, *args):
+            # The rest's hold: a write of the topology's rows (their part alone) holds none.
+            if len(args) > 5:
+                found["holds"].append(args[5])
+            write_walked(laws, *args)
+
+        with mock.patch.object(StepPlan, "run", snapped), mock.patch.object(RowLaws, "write_walked", walked):
+            solver.step(state, out, model.control(), contacts, substeps / 480.0)
+        count, line, _, _ = rows()
+        source = solver.placement.unit_source.numpy()[line, :count]
+        assert ((source >> UNIT_SHIFT) == UNIT_CONTACT).all(), "every row a contact's"
+        contact = (source & ((1 << UNIT_SHIFT) - 1)) // 4
+        shape_body = model.shape_body.numpy()
+        bodies = np.maximum(
+            shape_body[contacts.rigid_contact_shape0.numpy()[contact]],
+            shape_body[contacts.rigid_contact_shape1.numpy()[contact]],
+        )
+        # Each pair's root, child and free box: three bodies a pair.
+        found.update(solver=solver, pair=bodies // 3)
+        return found
+
     def test_turned_row_is_formed_again_and_a_resting_row_holds(self):
         """Two hinged pairs on the ground in one world, the second spun about the vertical at 40 rad/s, one step of two
         substeps of 1/480 s. Held on the second substep (a row life of 2), the spinning pair's rows would turn
-        0.083 rad over the hold, past ``contact_row_turn`` (0.05 rad): they are formed again, their entries, diagonal
-        and rhs those of rows formed every substep (a row life of 1) bit for bit. The resting pair's rows hold:
-        their diagonals are the first substep's (a step of that one substep alone), not the fresh ones."""
-        import newton  # noqa: PLC0415
-        from newton._src.solvers.feather_pgs.row_records import UNIT_CONTACT, UNIT_SHIFT  # noqa: PLC0415
-        from newton.tests.test_feather_pgs_sweep_colored import add_hinged_pair  # noqa: PLC0415
+        0.167 rad by its end since they formed, past ``contact_row_turn`` (0.05 rad): they are formed again, their
+        entries, diagonal and rhs those of rows formed every substep (a row life of 1) bit for bit. The resting pair's
+        rows hold: their diagonals are the first substep's (a step of that one substep alone), not the fresh ones."""
+        found = {
+            name: self._spun_pairs(DEVICE, (0.0, 40.0), substeps, life)
+            for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2))
+        }
+        self.assertEqual(found["held"]["holds"], [0, 2])
+        self._check_spun(found, spun=1)
 
-        spin = 40.0
-        found = {}
-        for name, life, substeps in (("first", 1, 1), ("fresh", 1, 2), ("held", 2, 2)):
-            builder = newton.ModelBuilder()
-            builder.add_ground_plane()
-            add_hinged_pair(builder, 0.0, lift=5.0)
-            add_hinged_pair(builder, 1.0, lift=5.0)
-            model = builder.finalize(device=DEVICE)
-            solver = newton.solvers.SolverFeatherPGS(
-                model,
-                substeps=substeps,
-                pgs_iterations=8,
-                pins=newton.solvers.SolverFeatherPGS.Pins(mf_storage="line", row_life=life),
-            )
-            pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
-            state, out = model.state(), model.state()
-            # The second pair's root (its free joint, after the first pair's two joints and its free box's): spun
-            # about the vertical, its child with it.
-            qd = state.joint_qd.numpy()
-            qd[int(model.joint_qd_start.numpy()[3]) + 5] = spin
-            state.joint_qd.assign(qd)
-            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-            self.assertAlmostEqual(float(state.body_qd.numpy()[3][5]), spin, places=3)
-            contacts = pipeline.contacts()
-            pipeline.collide(state, contacts)
-            solver.step(state, out, model.control(), contacts, substeps / 480.0)
-            p = solver.placement
-            rows = int(p.constraint_count.numpy()[0])
-            line = int(p.dense_first.numpy()[0])
-            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:rows]
-            source = p.unit_source.numpy()[line, :rows]
-            self.assertTrue(((source >> UNIT_SHIFT) == UNIT_CONTACT).all(), "every row a contact's")
-            contact = (source & ((1 << UNIT_SHIFT) - 1)) // 4
-            bodies = model.shape_body.numpy()[contacts.rigid_contact_shape0.numpy()[contact]]
-            bodies = np.maximum(bodies, model.shape_body.numpy()[contacts.rigid_contact_shape1.numpy()[contact]])
-            found[name] = {
-                "spinning": bodies >= 3,
-                "entries": p.packed_Z.numpy()[line, :rows].copy(),
-                "words": record[:, 1:3].view(np.float32).copy(),
-            }
+    def _check_spun(self, found: dict, spun: int):
+        """The spun pair's rows, formed on every substep that uses them, are the fresh rows bit for bit; the resting
+        pair's rows hold their first substep's diagonals."""
         held, fresh, first = found["held"], found["fresh"], found["first"]
-        spinning = held["spinning"]
-        np.testing.assert_array_equal(spinning, fresh["spinning"])
-        np.testing.assert_array_equal(spinning, first["spinning"])
+        spinning = held["pair"] == spun
+        np.testing.assert_array_equal(held["pair"], fresh["pair"])
+        np.testing.assert_array_equal(held["pair"], first["pair"])
         self.assertTrue(spinning.any() and not spinning.all(), "both pairs must touch the ground")
-        np.testing.assert_array_equal(held["entries"][spinning], fresh["entries"][spinning])
-        np.testing.assert_array_equal(held["words"][spinning], fresh["words"][spinning])
-        np.testing.assert_array_equal(held["words"][~spinning, 0], first["words"][~spinning, 0])
-        self.assertFalse(np.array_equal(held["words"][~spinning, 0], fresh["words"][~spinning, 0]))
+        np.testing.assert_array_equal(held["entries"][-1][spinning], fresh["entries"][-1][spinning])
+        np.testing.assert_array_equal(held["words"][-1][spinning], fresh["words"][-1][spinning])
+        np.testing.assert_array_equal(held["words"][-1][~spinning, 0], first["words"][-1][~spinning, 0])
+        self.assertFalse(np.array_equal(held["words"][-1][~spinning, 0], fresh["words"][-1][~spinning, 0]))
+
+    def test_a_pass_of_eight_forms_resting_rows_once(self):
+        """Two hinged pairs on the ground in one world, the second spun about the vertical at 40 rad/s, one step of
+        eight substeps of 1/480 s, its rows living the pass (:func:`.step_plan.row_life`): the one writer holds them
+        from the second substep on, counting the substeps since the pass formed them. The resting pair's rows form
+        once: their entries and records' diagonals stay the first substep's through the pass (a step of that one
+        substep alone). The spinning pair turns past ``contact_row_turn`` by the second substep (0.167 rad) and forms
+        its rows on it and every later one: they are rows formed every substep (a row life of 1) bit for bit."""
+        devices = ["cpu"] + (["cuda:0"] if wp.get_cuda_device_count() > 0 else [])
+        for device in devices:
+            with self.subTest(device=device):
+                found = {
+                    name: self._spun_pairs(device, (0.0, 40.0), substeps, life)
+                    for name, life, substeps in (("first", 1, 1), ("fresh", 1, 8), ("held", None, 8))
+                }
+                held = found["held"]
+                self.assertEqual(held["solver"].spec.row_life, 8)
+                self.assertEqual(held["holds"], [0, 2, 3, 4, 5, 6, 7, 8])
+                self.assertEqual(found["fresh"]["holds"], [0] * 8)
+                self._check_spun(found, spun=1)
+                resting = held["pair"] == 0
+                for entries in held["entries"][1:]:
+                    np.testing.assert_array_equal(entries[resting], held["entries"][0][resting])
+
+    def test_turned_row_forms_again_from_the_substep_its_turn_passes_the_bound(self):
+        """Two hinged pairs on the ground in one world, the second spun about the vertical at 9.6 rad/s, one step of
+        eight substeps of 1/480 s, its rows living the pass. By the end of the second substep the spinning pair has
+        turned 0.04 rad since the pass formed its rows, within ``contact_row_turn`` (0.05 rad): its rows hold (their
+        entries the first substep's); by the end of the third 0.06 rad: its rows form again there and on every later
+        substep of the pass (their entries move each substep). The resting pair's rows form once."""
+        devices = ["cpu"] + (["cuda:0"] if wp.get_cuda_device_count() > 0 else [])
+        for device in devices:
+            with self.subTest(device=device):
+                held = self._spun_pairs(device, (0.0, 9.6), 8)
+                spinning, entries = held["pair"] == 1, held["entries"]
+                self.assertTrue(spinning.any() and not spinning.all(), "both pairs must touch the ground")
+                np.testing.assert_array_equal(entries[1][spinning], entries[0][spinning])
+                for k in range(2, 8):
+                    self.assertFalse(np.array_equal(entries[k][spinning], entries[k - 1][spinning]), f"substep {k}")
+                for k in range(1, 8):
+                    np.testing.assert_array_equal(entries[k][~spinning], entries[0][~spinning])
 
     def test_held_box_lands_on_a_line_without_records(self):
         """A free 1 kg box dropped from 0.5 m (2.9 m/s at the ground), one collision pass a 1/60 s step of four

@@ -136,14 +136,24 @@ DIAGNOSTICS = ("nvtx", "snapshots", "audit", "row_watermark", "readout", "sync_t
 
 
 def row_life(substeps: int) -> int:
-    """The substeps a contact row lives in a step of ``substeps`` substeps, its collision pass: 3 where the pass has 8
-    or more substeps, else 1 (PhoenX's prepare stride, ``execution_policy``). A held row keeps its entries, diagonal,
-    record and friction record from the substep that formed it and re-forms its right-hand side alone at the bodies'
-    current poses and predicted velocities: its Jacobian at the row's held normal, tangents and point is current, its
-    effective mass lags by up to ``row_life - 1`` substeps. A free body's row and a tree's alike; a tree's row only
-    while its bodies turn within ``contact_row_turn``. A world that reserves its contacts' rows anew forms them, a world
-    with bilateral blocks (whose closure reads every row) writes its rows every substep, and the free bodies' friction
-    regions (a plan without contact identity) form their rows every substep. A step without contacts holds no row."""
+    """The substeps a tree's contact row may live in a step of ``substeps`` substeps, its collision pass: the whole pass
+    where it has 8 or more substeps, else 1. The pass's first substep forms the rows; on substep ``k`` a row holds while
+    its bodies' predicted turn since then, through the substep that uses it (``k + 1`` substeps), stays within
+    ``contact_row_turn``, else it forms again: the turn is counted from the pass's first substep, so a body past the
+    bound forms its rows again on every later substep of its pass while its spin holds. A held row keeps its entries,
+    diagonal, record and friction record from the substep that formed it and re-forms its right-hand side alone at the
+    bodies' current poses and predicted velocities: its Jacobian at the row's held normal, tangents and point is
+    current, its effective mass lags by the turn the bound allows. A world that reserves its contacts' rows anew forms
+    them, a world with bilateral blocks (whose closure reads every row) writes its rows every substep. A step without
+    contacts holds no row."""
+    return substeps if substeps >= 8 else 1
+
+
+def free_row_life(substeps: int) -> int:
+    """The substeps a free body's contact row lives in a step of ``substeps`` substeps: 3 where the pass has 8 or more
+    substeps, else 1 (PhoenX's prepare stride, ``execution_policy``), held between with no turn test, until a free
+    row's own bound is known (the bodies' turn does not bound interlocked links' held rows). The free bodies' friction
+    regions (a plan without contact identity) form their rows every substep."""
     return 3 if substeps >= 8 else 1
 
 
@@ -180,8 +190,13 @@ class StepSpec:
     """The diagnostics in force, each an optional stage or readout (:data:`DIAGNOSTICS`): ``nvtx``, ``snapshots``,
     ``audit``, ``row_watermark``, ``readout`` (the sweeps' counters), ``sync_timings``."""
     row_life: int
-    """The substeps a contact row lives (:func:`row_life`): substep ``k`` of a step with ``k % row_life == 0`` forms
-    the contact rows, the substeps between hold them (:attr:`Step.rows_held`)."""
+    """The substeps a tree's contact row may live (:func:`row_life`): substep ``k`` of a step with ``k % row_life ==
+    0`` forms the tree contact rows, the substeps between hold those whose bodies turn within the bound
+    (:attr:`Step.rows_held`)."""
+    free_row_life: int
+    """The substeps a free body's contact row lives (:func:`free_row_life`): substep ``k`` of a step with ``k %
+    free_row_life == 0`` forms the free bodies' contact rows, the substeps between hold them
+    (:attr:`Step.free_rows_held`)."""
 
     @classmethod
     def build(
@@ -219,6 +234,7 @@ class StepSpec:
             pure_forest=bool(cut.pure),
             diagnostics=tuple(name for name in DIAGNOSTICS if requested[name]),
             row_life=row_life(options.substeps) if pins.row_life is None else int(pins.row_life),
+            free_row_life=free_row_life(options.substeps) if pins.row_life is None else int(pins.row_life),
         )
 
     def record(self) -> dict:
@@ -350,6 +366,7 @@ class Step:
         "early",
         "event",
         "first",
+        "free_rows_held",
         "held",
         "index",
         "last",
@@ -377,7 +394,8 @@ class Step:
         ahead: tuple = (),
         *,
         step_in,
-        rows_held: bool = False,
+        rows_held: int = 0,
+        free_rows_held: bool = False,
     ):
         # The caller's states, which the leave publishes: the step's input (``step_in``, the first substep's) and this
         # substep's output; the forest's states and control (body_cut), the caller's on a pure forest, from the enter
@@ -389,10 +407,14 @@ class Step:
         self.event = event
         # A later substep of the step's collision pass: what the pass decided once (the friction regions) holds.
         self.held = held
-        # A substep that holds its collision pass's contact rows (StepSpec.row_life): it re-forms each row's
-        # rhs alone (.walk_rows.free_body_contact_rows, .walk_rows.walked_rows_kernel), the colored slots take only the
-        # rhs, and the colored friction records ahead of the sweep stay the forming substep's.
+        # The substeps since the pass formed its tree contact rows through this one, on a substep that holds them
+        # (StepSpec.row_life; 0 on one that forms them): the one writer re-forms the rhs alone of each row whose bodies
+        # turn within contact_row_turn over them (.walk_rows.walked_rows_kernel).
         self.rows_held = rows_held
+        # A substep that holds the free bodies' contact rows (StepSpec.free_row_life): their writer re-forms each
+        # row's rhs alone (.walk_rows.free_body_contact_rows), the colored slots take only the rhs, and the colored
+        # friction records ahead of the sweep stay the forming substep's.
+        self.free_rows_held = free_rows_held
         # The substep's place in the step (the stages only some substeps run, :data:`WHEN`); on the first, the other
         # caller's states the step's later substeps write, which the enter passes the bodies no tree holds into.
         self.first, self.later, self.early, self.last = first, not first, not last, last
@@ -464,7 +486,7 @@ class Read(NamedTuple):
     name: str | None = None
 
 
-STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, FIRST, HELD, ROWS_HELD, QD, SOURCE_IN, SOURCE_OUT = (
+STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, FIRST, HELD, ROWS_HELD, FREE_ROWS_HELD, QD, SOURCE_IN, SOURCE_OUT = (
     Read(name)
     for name in (
         None,
@@ -476,6 +498,7 @@ STEP, STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT, FIRST, HELD, ROWS_HELD, QD, SO
         "first",
         "held",
         "rows_held",
+        "free_rows_held",
         "state_in.joint_qd",
         "source_in",
         "source_out",
@@ -615,7 +638,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         "mf_constraint_count dense_first mf_contact_rows_end row_record dense_record_words packed_Z row_mu row_w body_base "
         "world_acts pass_words constraint_count row_sides world_held"
     )
-    build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement), ROWS_HELD)
+    build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement), FREE_ROWS_HELD)
 
     # The energy-keeping step (variational.py) after the finish, where the model holds a tree it may take.
     variational = articulated and factor.variational.count > 0
@@ -692,7 +715,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
             s4,
             "write_free_bodies",
             run and not regions,
-            (laws, "write_free_bodies", solver, STATE_IN, CONTACTS, DT, ROWS_HELD),
+            (laws, "write_free_bodies", solver, STATE_IN, CONTACTS, DT, FREE_ROWS_HELD),
         ),
         # Outside capture, a world that asked past a capacity ends the step before the close latches a status or the
         # step writes anything it keeps: the solver grows the capacity and repeats it (SolverFeatherPGS.step).
@@ -730,7 +753,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s5j, "seed_blocks", preelimination, seeds),
         (s5j, "start_velocity", True, (wp, "copy", v_out, v_hat)),
         (s5j, "build_colored_units", colored is not None, (sweep, "join_claims"), build),
-        (s6, "solve", True, (sweep, "solve", v_hat, v_out, ROWS_HELD)),
+        (s6, "solve", True, (sweep, "solve", v_hat, v_out, FREE_ROWS_HELD)),
         # The rest law (sleep.py): an asleep tree's solved velocity is zero.
         (s6, "hold_asleep", rest is not None, (rest, "hold", v_out)),
         (dynamics, "audit_step", "audit" in diagnostics, (solver._audit, "launch")),
