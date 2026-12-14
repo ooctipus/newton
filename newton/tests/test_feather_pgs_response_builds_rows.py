@@ -16,10 +16,13 @@ from newton._src.core.memory import Place
 from newton._src.solvers.feather_pgs import row_metadata
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT
 from newton._src.solvers.feather_pgs.row_metadata import (
-    HEADER_WORDS,
+    DENSE_FIELDS,
+    MOVING_QUAD,
     RECORD_WORDS,
     SPLIT_WORDS,
+    pack_moving_words,
     pack_row_record,
+    record_field,
     record_views,
     split_word,
     unpack_mf_header,
@@ -35,9 +38,9 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
 
     def test_meta_word_is_the_consumed_word(self):
         """The packed word's fields are the ones the sweeps' row loop decodes."""
-        word = pack_row_record("w", HEADER_WORDS, dof_a="a", dof_b="b", diagonal="inv", indent="")
-        self.assertIn("record_a.x = (a << 16) | (b & 0xFFFF);", word)
-        self.assertIn("record_a.y = __float_as_int(inv);", word)
+        word = pack_row_record("w", free=True, dof_a="a", dof_b="b", diagonal="inv", indent="")
+        self.assertEqual(word.count("make_int4"), 1, "a free row's header is one quad")
+        self.assertIn("make_int4((a << 16) | (b & 0xFFFF), __float_as_int(inv), __float_as_int(rhs),", word)
         consume = unpack_mf_header("w", "")
         self.assertIn("int dof_a = packed_dofs >> 16;", consume)
         self.assertIn("int dof_b = (packed_dofs << 16) >> 16;", consume)
@@ -81,7 +84,8 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
         rows = int(p.constraint_count.numpy()[0])
         self.assertGreater(rows, 0, "the box must touch the ground")
         line = int(p.dense_first.numpy()[0])
-        record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:rows]
+        record = record_views(p.row_record.numpy(), p.row_moving.numpy(), p.body_base.numpy(), p.dense_record_words)[0]
+        record = record[line][:rows]
         offset = p.forest.articulation_world_dof_offset.numpy()
         dofs = p.forest.articulation_response_dof_count.numpy()
         sides = p.row_sides.numpy()[line, p.record_first : rows]
@@ -91,18 +95,20 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
         width_b = np.where(sides[:, 1] >= 0, dofs[np.maximum(sides[:, 1], 0)], 0)
         np.testing.assert_array_equal(record[:, 0] >> 16, first_a)
         np.testing.assert_array_equal((record[:, 0] << 16) >> 16, first_b)
-        np.testing.assert_array_equal(record[:, 4], width_a | (width_b << 16))
+        np.testing.assert_array_equal(record[:, record_field("widths")], width_a | (width_b << 16))
         rows_at = slice(p.record_first, rows)
-        np.testing.assert_array_equal(record[:, 1].view(np.float32), p.diag.numpy()[line, rows_at])
+        np.testing.assert_array_equal(
+            record[:, record_field("diagonal")].view(np.float32), p.diag.numpy()[line, rows_at]
+        )
         rhs = p.rhs.numpy()[line, rows_at]
         residual = (rhs + p.row_incident.numpy()[line, rows_at]).view(np.int32)
         # A contact normal's residual keeps its rhs word's verdict in its lowest bit (:func:`.row_metadata.rhs_tag`).
         contact = p.row_type.numpy()[line, rows_at] == ROW_CONTACT
         residual[contact] = (residual[contact] & ~1) | (rhs.view(np.int32)[contact] & 1)
-        np.testing.assert_array_equal(record[:, 2], residual)
+        np.testing.assert_array_equal(record[:, record_field("rhs")], residual)
         np.testing.assert_array_equal(record[:, 3] & 0xFFFF, p.row_type.numpy()[line, rows_at])
         np.testing.assert_array_equal(record[:, 3] >> 16, p.row_parent.numpy()[line, rows_at])
-        np.testing.assert_array_equal(record[:, 5].view(np.float32), p.row_mu.numpy()[line, rows_at])
+        np.testing.assert_array_equal(record[:, record_field("mu")].view(np.float32), p.row_mu.numpy()[line, rows_at])
 
     def test_split_records_hold_the_rows(self):
         """A split record (:func:`.row_metadata.split_records`, here forced on a small world) holds each side's first
@@ -114,8 +120,10 @@ class TestFreeBodyRowsBuild(unittest.TestCase):
             rows = int(p.constraint_count.numpy()[0])
             self.assertGreater(rows, 0, "the box must touch the ground")
             line = int(p.dense_first.numpy()[0])
-            free_first = p.body_base.numpy() * p.dense_record_words
-            record = record_views(p.row_record.numpy(), free_first, split=True)[0][line][:rows]
+            views = record_views(
+                p.row_record.numpy(), p.row_moving.numpy(), p.body_base.numpy(), p.dense_record_words, split=True
+            )
+            record = views[0][line][:rows]
         self.assertEqual(record.shape[1], RECORD_WORDS + SPLIT_WORDS)
         offset = p.forest.articulation_world_dof_offset.numpy()
         sides = p.row_sides.numpy()[line, p.record_first : rows]
@@ -301,14 +309,44 @@ class TestHeldDenseRows(unittest.TestCase):
             rows = int(p.constraint_count.numpy()[0])
             self.assertGreater(rows, 0, "the pair must touch the ground")
             line = int(p.dense_first.numpy()[0])
-            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:rows]
-            np.testing.assert_array_equal(record[:, 1].view(np.float32), p.diag.numpy()[line, :rows])
-            words[name] = record[:, 1:3].view(np.float32)
+            views = record_views(p.row_record.numpy(), p.row_moving.numpy(), p.body_base.numpy(), p.dense_record_words)
+            record = views[0][line][:rows]
+            np.testing.assert_array_equal(
+                record[:, record_field("diagonal")].view(np.float32), p.diag.numpy()[line, :rows]
+            )
+            words[name] = record[:, [record_field("diagonal"), record_field("rhs")]].view(np.float32)
         held = words["held"]
         self.assertTrue(np.isfinite(held).all())
         np.testing.assert_array_equal(held[:, 0], words["first"][:, 0])
         self.assertFalse(np.array_equal(held[:, 0], words["fresh"][:, 0]))
         np.testing.assert_allclose(held[:, 1], words["fresh"][:, 1], rtol=1.0e-4, atol=1.0e-6)
+
+    def test_held_row_stores_its_moving_quad_alone(self):
+        """A held row's store is one whole quad in an array of its own (:data:`.row_metadata.MOVING`: its diagonal, rhs,
+        idle key and idle root, :data:`.row_metadata.MOVING_QUAD`), on the packed and the split record: the text stores
+        one ``int4``, and after a substep that holds the rows every fixed word of each dense row's record is the one its
+        collision pass's first substep stored, bit for bit, and its moving quad is the held substep's."""
+        self.assertEqual(DENSE_FIELDS[4 * MOVING_QUAD : 4 * MOVING_QUAD + 4], ("diagonal", "rhs", "key", "root"))
+        self.assertEqual(pack_moving_words("w").count("*reinterpret_cast<int4*>"), 1)
+        for split in (False, True):
+            with self.subTest(split=split), mock.patch.object(row_metadata, "_RECORD_MAX_DOFS", -1 if split else 32767):
+                fixed, moving = {}, {}
+                for name, life, substeps in (("first", 1, 1), ("held", 2, 2)):
+                    model, solver, pipeline = self._pair(life, substeps, box=False)
+                    contacts = pipeline.contacts()
+                    state, out = model.state(), model.state()
+                    pipeline.collide(state, contacts)
+                    solver.step(state, out, model.control(), contacts, substeps / 480.0)
+                    p = solver.placement
+                    self.assertEqual(p.split_records, split)
+                    rows = int(p.constraint_count.numpy()[0])
+                    self.assertGreater(rows, 0, "the pair must touch the ground")
+                    line = int(p.dense_first.numpy()[0])
+                    views = record_views(p.row_record.numpy(), None, p.body_base.numpy(), p.dense_record_words, split)
+                    fixed[name] = views[0][line][:rows]
+                    moving[name] = p.row_moving.numpy()[line, : 4 * rows].reshape(rows, 4)
+                np.testing.assert_array_equal(fixed["held"], fixed["first"])
+                self.assertFalse(np.array_equal(moving["held"], moving["first"]))
 
     def test_stack_held_three_substeps_rests_at_its_fresh_rows_depth(self):
         """A free box on a hinged pair, both resting on the ground (every contact a dense row of the tree), held two
@@ -366,8 +404,14 @@ class TestHeldDenseRows(unittest.TestCase):
             wp.synchronize_device(device)
             p = solver.placement
             count, line = int(p.constraint_count.numpy()[0]), int(p.dense_first.numpy()[0])
-            record = record_views(p.row_record.numpy(), p.body_base.numpy() * p.dense_record_words)[0][line][:count]
-            return count, line, p.packed_Z.numpy()[line, :count].copy(), record[:, 1:3].view(np.float32).copy()
+            views = record_views(p.row_record.numpy(), p.row_moving.numpy(), p.body_base.numpy(), p.dense_record_words)
+            record = views[0][line][:count]
+            return (
+                count,
+                line,
+                p.packed_Z.numpy()[line, :count].copy(),
+                record[:, [record_field("diagonal"), record_field("rhs")]].view(np.float32).copy(),
+            )
 
         # Each substep's plan (the step plans anew where the contacts carry identity) and the one writer's calls.
         run, write_walked = StepPlan.run, RowLaws.write_walked

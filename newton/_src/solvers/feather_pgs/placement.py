@@ -36,7 +36,7 @@ from .field_group import Field, FieldGroup, SolverArrays, fields_of
 from .forest_plan import RowLaw
 from .route_table import first_failed
 from .row_laws import LINK_ROWS, NO_LIMIT, ROW_JOINT_LIMIT, ROW_LINK, ROW_MIMIC, TOPOLOGY_KINDS
-from .row_metadata import RECORD_WORDS, SPLIT_WORDS, record_layout, record_words, split_records
+from .row_metadata import RECORD_WORDS, SPLIT_WORDS, fixed_words, record_layout, split_records
 from .row_records import DENSE_ROWS, ROW_RECORDS, RowSupport
 from .row_slots import ROW_SLOT_UNBOUNDED, RowGroups, RowOrder, reserve_group, row_groups, turn_words
 from .warm_start import ContactCarry, prepare_world_impulses, row_lanes
@@ -1112,13 +1112,16 @@ class Placement:
         dense = self.dense_max_constraints
         self.writes_records = bool(rows > 0 and (self.record_first < dense or free_rows > 0))
         words = record_layout(self.record_first, dense, self.row_pitch, self.split_records)[1]
-        # A line's free rows' records follow its dense rows' where those stream: from word ``body_base * words``.
-        self.dense_record_words = record_words(False, self.split_records) if self.record_first == 0 else 0
-        # A line's records at the store's line length: the most words its rows can need, a dense row's record a row
-        # (a line's free rows start at its body base, anywhere in it), whole words of the 16-byte quads records are
-        # stored in.
-        self.arrays.line_strides["record"] = self.line_rows * record_words(False, self.split_records)
-        self.arrays.allocate(ROW_RECORDS, line=self.lines, record=max(words, 1))
+        # A line's free rows' records follow its dense rows' fixed quads where those stream: from word
+        # ``body_base * words``; the dense rows' moving quads lie apart (row_metadata.MOVING), four words a row slot.
+        self.dense_record_words = fixed_words(self.split_records) if self.record_first == 0 else 0
+        moving = 4 * self.row_pitch if self.dense_record_words else 4
+        # A line's records at the store's line length: the most words its rows can need, a dense row's fixed quads a
+        # row (as many as a split free row's header, and a line's free rows start at its body base, anywhere in it),
+        # whole words of the 16-byte quads records are stored in.
+        self.arrays.line_strides["record"] = self.line_rows * fixed_words(self.split_records)
+        self.arrays.line_strides["moving"] = self.line_rows * 4
+        self.arrays.allocate(ROW_RECORDS, line=self.lines, record=max(words, 1), moving=moving)
 
     def hold_acts(self, solver) -> None:
         """Hold each world's acts word (:data:`WORLD_ACTS`) where every row is separable (:attr:`.route_table.Laws.separable`,
@@ -1525,9 +1528,9 @@ class Placement:
 
     def hold_runs(self) -> None:
         """The table of the fields a run's move copies (:meth:`move_topology`), built once the store's fields are laid
-        out, outside capture: every field laid out by line, the dense rows' records where they stream (a free row's
-        header sits past the dense rows' records, from its line's body base), with their addresses, their items' bytes,
-        their lines' bytes and their rows a line. Built inside a capture, the table's upload would be a copy from host
+        out, outside capture: every field laid out by line, the dense rows' records and moving quads where they stream
+        (a free row's header sits past the dense rows' fixed quads, from its line's body base), with their addresses,
+        their items' bytes, their lines' bytes and their rows a line. Built inside a capture, the table's upload would be a copy from host
         memory the graph's replays read after it is gone. None without an arena's reserve."""
         if not self.arena_reserve or not self.forest.world_count:
             return
@@ -1538,8 +1541,9 @@ class Placement:
             for array in self.arrays.line_fields
             if array.shape[0] == self.lines and array.shape[1] > 0 and array.ptr != self.impulses.ptr
         ]
+        records = (self.row_record, self.row_moving)
         if self.dense_record_words and self.row_record.shape[0] == self.lines:
-            fields.append(self.row_record)
+            fields.extend(records)
         device = self.model.device
         self._run_fields = (
             len(self.arrays.line_fields),
@@ -1551,7 +1555,7 @@ class Placement:
             # the store's line of rows in words).
             wp.array(
                 [
-                    min(int(self.line_rows), int(a.shape[1])) if a is not self.row_record else int(self.line_rows)
+                    int(self.line_rows) if any(a is r for r in records) else min(int(self.line_rows), int(a.shape[1]))
                     for a in fields
                 ],
                 dtype=wp.int64,

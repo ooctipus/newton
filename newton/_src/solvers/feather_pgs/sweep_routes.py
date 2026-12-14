@@ -42,7 +42,7 @@ from .region_sweep import (
 from .response_operator import Lanes, SparseFactor, Velocity
 from .row_inputs import RowArgument
 from .row_laws import CONTACT_OMEGA_DT, ROW_CONTACT, ROW_FRICTION, ROW_TORSION, TOPOLOGY_KINDS
-from .row_metadata import record_word, record_words
+from .row_metadata import MOVING, MOVING_QUAD, fixed_words, record_words
 from .row_records import line_size
 from .solve_policy import QUIET_LITERAL, block_argmax, sweep_exit
 from .sweep import (
@@ -132,6 +132,7 @@ MF_GS_ABI = kernel_template.params(
     ("mf_constraint_count", wp.array[int]),
     ("mf_contact_rows_end", wp.array[int]),
     ("row_record", wp.array2d[int]),
+    ("row_moving", wp.array2d[int]),
     ("walk", WalkTrees),
     ("iterations", int),
     ("omega", float),
@@ -324,13 +325,13 @@ def packed_operator(
             if split is not None:
                 # A split record's sides take a word each (row_metadata.split_records).
                 if classes:
-                    return f"CLASS_ENTRY({split[0]}, {split[1]}, {rows.word(row, 4)}, {entry})"
-                widths = rows.word(row, 4)
+                    return f"CLASS_ENTRY({split[0]}, {split[1]}, {rows.word(row, rows.field('widths'))}, {entry})"
+                widths = rows.word(row, rows.field("widths"))
                 return (
                     f"SIDES_COORDINATE({split[0]}, {widths} & 0xFFFF, {split[1]}, ({widths} >> 16) & 0xFFFF, {entry})"
                 )
             prefix = "CLASS_RECORD" if classes else "RECORD"
-            return f"{prefix}_COORDINATE({rows.word(row, 0)}, {rows.word(row, 4)}, {entry})"
+            return f"{prefix}_COORDINATE({rows.word(row, rows.field('sides'))}, {rows.word(row, rows.field('widths'))}, {entry})"
         if classes:
             return (
                 f"CLASS_COORDINATE(row_sides.data[off_dense + ({row})], row_classes.data[off_dense + ({row})], {entry})"
@@ -343,7 +344,10 @@ def packed_operator(
     def key(row):
         # The words a record's coordinates decode from (``coordinate``): its sides' and its classes' or widths'.
         split = rows.sides_of(row)
-        return (*(split if split is not None else (rows.word(row, 0),)), rows.word(row, 4))
+        return (
+            *(split if split is not None else (rows.word(row, rows.field("sides")),)),
+            rows.word(row, rows.field("widths")),
+        )
 
     keyed = rows is not None and rows.record and not wide
     return SparseFactor(
@@ -2369,6 +2373,37 @@ def row_window(rows: WorldRows, size: int, support: int, warps: int) -> str:
         else ""
     )
     plain_z = f"\n    for (int k = lane; k < copy_rows * {step}; k += 32) to_z[k] = from_z[k];" if held else ""
+    # The window holds its rows' records row by row, in DENSE_FIELDS' order. A run's records are copied in one loop,
+    # each lane a quad: the run's fixed quads (row by row in the line's records), then its moving quads (MOVING), each
+    # to its place in its window row, each lane forming its quad's address. Measured (STUDY94, EXEC130), a short run's
+    # copy in two loops, or in one loop through two run pointers, makes the GB300's big sweeps 6% slower.
+    quads = words // 4
+    fixed = quads - 1
+    places = [q for q in range(quads) if q != MOVING_QUAD]
+    if fixed not in (1, 2):
+        raise ValueError(f"a dense record holds one or two fixed quads, not {fixed}")
+    fixed_to = (
+        f"k * {quads} + {places[0]}" if fixed == 1 else f"(k >> 1) * {quads} + ((k & 1) ? {places[1]} : {places[0]})"
+    )
+    base = f"{rows.records} + " if rows.records else ""
+    fixed_from = f"reinterpret_cast<const int4*>(&{rows.record_store}[{base}(row_begin * {fixed} + k) * 4])"
+    moving_from = f"reinterpret_cast<const int4*>(&{MOVING}.data[off_mov_dense + (row_begin + k) * 4])"
+    to = f"to_rec + (mv ? k * {quads} + {MOVING_QUAD} : {fixed_to})"
+    src = f"mv ? {moving_from} : {fixed_from}"
+
+    def record_copy(copy: str) -> str:
+        return f"""for (int j = lane; j < copy_rows * {quads}; j += 32) {{
+        const bool mv = j >= copy_rows * {fixed};
+        const int k = mv ? j - copy_rows * {fixed} : j;
+        {copy}
+    }}"""
+
+    copy_async = record_copy(
+        f'asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"\n'
+        f'                     :: "r"((unsigned)__cvta_generic_to_shared({to})),\n'
+        f'                        "l"({src}) : "memory");'
+    )
+    copy_plain = record_copy(f"*({to}) = *({src});")
     return f"""// This group's rows at its warp's window: from its first through the rows its tests read past it.
 const int* const win_rec = s_window + warp * {window} - row_begin * {words};
 float* const win_lam = reinterpret_cast<float*>(s_window + {impulses}) + warp * {size} - row_begin;{view}
@@ -2376,19 +2411,16 @@ float* const win_lam = reinterpret_cast<float*>(s_window + {impulses}) + warp * 
     const int copy_rows = min(min(row_end + {WINDOW_AHEAD}, m_dense) - row_begin, {size});
     int4* const to_rec = reinterpret_cast<int4*>(s_window + warp * {window});
     float* const to_lam = reinterpret_cast<float*>(s_window + {impulses}) + warp * {size};{to_z}
-    const int4* const from_rec = reinterpret_cast<const int4*>(&{record_word("row_begin", 0, rows.records, words)});
     const float* const from_lam = {rows.readings} + row_begin;{from_z}
 #if __CUDA_ARCH__ >= 800
-    for (int k = lane; k < copy_rows * {words // 4}; k += 32)
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                     :: "r"((unsigned)__cvta_generic_to_shared(to_rec + k)), "l"(from_rec + k) : "memory");
+    {copy_async}
     for (int k = lane; k < copy_rows; k += 32)
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
                      :: "r"((unsigned)__cvta_generic_to_shared(to_lam + k)), "l"(from_lam + k) : "memory");{async_z}
     asm volatile("cp.async.commit_group;" ::: "memory");
     asm volatile("cp.async.wait_all;" ::: "memory");
 #else
-    for (int k = lane; k < copy_rows * {words // 4}; k += 32) to_rec[k] = from_rec[k];
+    {copy_plain}
     for (int k = lane; k < copy_rows; k += 32) to_lam[k] = from_lam[k];{plain_z}
 #endif
 }}
@@ -3022,11 +3054,14 @@ def mf_gs_source(sweep: GeneralSweep) -> tuple[str, Staging]:
     )
     # The streamed rows' records (row_record, row_metadata.record_layout). The row store's line (:mod:`.row_records`):
     # the dense rows, then the free bodies' from the line's body base (free_row0), at the store's line length; the
-    # free rows' records follow the dense rows' where those stream.
-    free_records = f"free_row0 * {record_words(False, split)}" if sweep.record_rows == 0 else "0"
+    # free rows' records follow the dense rows' fixed quads where those stream.
+    free_records = f"free_row0 * {fixed_words(split)}" if sweep.record_rows == 0 else "0"
     records = f"    const int off_rec_mf = line * {line_size('row_record')} + {free_records};"
     if dense.record:
-        records = f"    const int off_rec_dense = line * {line_size('row_record')};\n" + records
+        records = (
+            f"    const int off_rec_dense = line * {line_size('row_record')};\n"
+            f"    const int off_mov_dense = line * {line_size(MOVING)};\n" + records
+        )
     # The way back after the sweeps: the change in the walk's coordinates to the step's one leave (WalkTrees.du,
     # factor.walk.walk_leave_kernel).
     # The free bodies' run's rows (free_rows): their count, impulses' staging and publication.

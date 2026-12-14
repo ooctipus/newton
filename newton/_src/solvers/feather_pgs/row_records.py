@@ -45,10 +45,14 @@ def line_size(array: str) -> str:
     return f"({array}.strides[0] / (int)sizeof(*{array}.data))"
 
 
-ROW_RECORDS = FieldGroup(Field("row_record", wp.int32, ("line", "record"), owner="placement"))
+ROW_RECORDS = FieldGroup(
+    Field("row_record", wp.int32, ("line", "record"), owner="placement"),
+    Field("row_moving", wp.int32, ("line", "moving"), owner="placement"),
+)
 """The streamed rows' records, which the sweeps' row loops load a row ahead, stored by the rows' writers
-(:func:`.response_builds_rows.write_row_record`): the dense rows' from the plan's first streamed row, then the free
-rows' headers after them (:func:`.row_metadata.record_layout`). The free rows themselves are the line's, from its body
+(:func:`.response_builds_rows.write_row_record`): the dense rows' fixed quads from the plan's first streamed row, then
+the free rows' headers after them (:func:`.row_metadata.record_layout`), and the dense rows' moving quads apart in
+``row_moving``, four words a row slot (:data:`.row_metadata.MOVING`: what every substep stores). The free rows themselves are the line's, from its body
 base: their records the row store's (:data:`DENSE_ROWS`), their whitened ``Z = L^-1 J^T`` the packed rows'
 (:data:`.packed_rows.PACKED_ROWS`)."""
 

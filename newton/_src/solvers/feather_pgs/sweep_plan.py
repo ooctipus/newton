@@ -1174,6 +1174,7 @@ class Sweep:
             "mf_contact_rows_end": placement.mf_contact_rows_end,
             # The streamed rows' records (the free bodies', and the dense rows' where they stream).
             "row_record": placement.row_record,
+            "row_moving": placement.row_moving,
             "sweep_velocity": self.sweep_velocity,
             "wide_jobs": self.wide_jobs,
             "dense_runs": self.dense_runs,

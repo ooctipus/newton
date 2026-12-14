@@ -35,7 +35,12 @@ from newton._src.core.memory import Place, Staging
 from newton._src.solvers.feather_pgs import kernel_template, sweep_plan, sweep_routes, sweep_units
 from newton._src.solvers.feather_pgs.device_preludes import SHARED_STORAGE, cuda_native, lane_group
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION, ROW_TORSION
-from newton._src.solvers.feather_pgs.row_metadata import HEADER_WORDS, RECORD_WORDS, record_layout, record_views
+from newton._src.solvers.feather_pgs.row_metadata import (
+    HEADER_WORDS,
+    fixed_words,
+    record_layout,
+    record_views,
+)
 from newton._src.solvers.feather_pgs.row_records import line_size
 from newton._src.solvers.feather_pgs.rows import RowLaws
 from newton.solvers import SolverFeatherPGS
@@ -423,8 +428,12 @@ class TestColoredSweep(unittest.TestCase):
         host = solver.sweep.colored_units.host()
         # The free bodies' records (row_metadata.pack_row_header).
         placement = solver.placement
-        free_first = placement.body_base.numpy() * placement.dense_record_words
-        free = record_views(placement.row_record.numpy(), free_first)[1]
+        free = record_views(
+            placement.row_record.numpy(),
+            placement.row_moving.numpy(),
+            placement.body_base.numpy(),
+            placement.dense_record_words,
+        )[1]
         # A world's records are its line's (a run's first line where its rows run in the arena).
         metas = np.stack([free[line][: placement.mf_max_constraints] for line in placement.dense_first.numpy()])
         return solver, host, metas
@@ -600,7 +609,7 @@ class TestColoredSweep(unittest.TestCase):
         # line's body base).
         self.assertEqual(placement.row_record.shape[1], words)
         source = sweep_routes.mf_gs_source(sweep.colored_sweep)[0]
-        free = f"free_row0 * {RECORD_WORDS}"
+        free = f"free_row0 * {fixed_words()}"
         self.assertIn(f"const int off_rec_mf = line * {line_size('row_record')} + {free};", source)
         for name in ("body_q", "body_qd"):
             np.testing.assert_array_equal(getattr(runs[0], name), getattr(runs[1], name), err_msg=name)

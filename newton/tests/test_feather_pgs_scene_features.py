@@ -34,7 +34,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.feather_pgs import row_slots, sweep, sweep_routes
-from newton._src.solvers.feather_pgs.row_metadata import record_views, record_words, split_word
+from newton._src.solvers.feather_pgs.row_metadata import fixed_quad, record_views, record_words, split_word
 from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -736,7 +736,11 @@ def _ring_words_of(solver) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     placement = solver.placement
     line = int(placement.dense_first.numpy()[0])
     dense = record_views(
-        placement.row_record.numpy(), placement.body_base.numpy() * placement.dense_record_words, split=True
+        placement.row_record.numpy(),
+        placement.row_moving.numpy(),
+        placement.body_base.numpy(),
+        placement.dense_record_words,
+        split=True,
     )[0][line]
     rows, ring = int(placement.constraint_count.numpy()[0]), split_word(record_words(False, True), 2)
     heads, row = [], 0
@@ -803,8 +807,10 @@ def _ring_launches(solver, steps: int, model):
         before = {label: wp.clone(array) for label, array in arrays.items()}
         runs["named"] = _ring_heads(solver)
         records = before["row_record"].numpy()
-        dense = record_views(records, placement.body_base.numpy() * placement.dense_record_words, split=True)[0]
+        # The rings' words in the dense rows' fixed quads (their split quad's last two words).
+        dense = record_views(records, None, placement.body_base.numpy(), placement.dense_record_words, split=True)[0]
         ring = split_word(record_words(False, True), 2)
+        ring = 4 * fixed_quad(ring // 4) + ring % 4
         for case in ("rings", "rows"):
             for label, array in arrays.items():
                 wp.copy(array, before[label])

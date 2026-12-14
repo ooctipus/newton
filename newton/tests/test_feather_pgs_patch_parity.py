@@ -78,10 +78,10 @@ def _ring_pool_dropped(solver):
             placement.row_parent.assign(parents)
             if placement.writes_records:
                 records = placement.row_record.numpy()
-                # Each line's dense rows' records from row 0 (where they stream), its free rows' headers from its
-                # body base (record_layout).
+                # Each line's dense rows' fixed quads from row 0 (where they stream; the kind word in the first), its
+                # free rows' headers from its body base (record_layout).
                 bases = placement.body_base.numpy()
-                dense, free = record_views(records, bases * placement.dense_record_words)
+                dense, free = record_views(records, None, bases, placement.dense_record_words)
                 for line, base in enumerate(bases):
                     for words, start in ((dense[line], 0), (free[line], int(base))):
                         rows = min(words.shape[0], normals.shape[1] - start)

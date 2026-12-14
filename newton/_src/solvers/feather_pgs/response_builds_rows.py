@@ -16,7 +16,16 @@ import warp as wp
 from .device_preludes import CPU_MATH, CPU_WORDS, dual_native
 from .projection_laws import idle_key, idle_root
 from .row_laws import ROW_CONTACT, ROW_JOINT_LIMIT, ROW_TORSION
-from .row_metadata import pack_moving_words, pack_row_record, record_diagonal, record_words, rhs_soft, rhs_tag
+from .row_metadata import (
+    fixed_words,
+    moving_pointer,
+    pack_moving_words,
+    pack_row_record,
+    record_field,
+    record_words,
+    rhs_soft,
+    rhs_tag,
+)
 from .row_records import DenseRows, line_size
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -33,13 +42,15 @@ from .row_records import DenseRows, line_size
 
 @wp.struct
 class RowRecords:
-    """Where a line's rows' records sit (:func:`.row_metadata.record_layout`: ``record``, the dense rows' from row 0
-    where ``dense``, then the free rows' headers from the line's body base ``base`` where ``free``) and each
+    """Where a line's rows' records sit (:func:`.row_metadata.record_layout`: ``record``, the dense rows' fixed quads
+    from row 0 where ``dense``, their moving quads in ``moving``, then the free rows' headers from the line's body base
+    ``base`` where ``free``) and each
     articulation's first world coordinate and coordinates (``offset``, ``dofs``), or where the rows take support
     classes (``classed``) each row's word (``classes``, :func:`.packed_rows.row_classes`), which its record holds in
     place of its sides' widths."""
 
     record: wp.array2d[wp.int32]
+    moving: wp.array2d[wp.int32]
     dense: int
     free: int
     base: wp.array[int]
@@ -59,16 +70,17 @@ def _name(func, split: bool):
 
 
 @functools.cache
-def _record_store(split: bool) -> wp.Function:
-    """Store a row's record of ``words`` words at word ``at`` of line ``line``'s records
-    (:func:`.row_metadata.pack_row_record`), packed or ``split`` (:func:`.row_metadata.split_records`): the form is the
-    line's, fixed where the writer is built."""
+def _record_store(free: bool, split: bool) -> wp.Function:
+    """Store a row's record from word ``at`` of line ``line``'s records (:func:`.row_metadata.pack_row_record`): a
+    ``free`` row's header, or a dense row's fixed quads there and its moving quad at row ``slot`` of ``moving``; packed
+    or ``split`` (:func:`.row_metadata.split_records`): the form is the line's, fixed where the writer is built."""
 
     def store_row_record(
         record: wp.array2d[wp.int32],
+        moving: wp.array2d[wp.int32],
         line: int,
         at: int,
-        words: int,
+        slot: int,
         dof_a: int,
         dof_b: int,
         n_a: int,
@@ -82,28 +94,31 @@ def _record_store(split: bool) -> wp.Function:
         root: float,
     ): ...
 
+    store_row_record.__name__ = store_row_record.__qualname__ = "store_" + ("header" if free else "record")
     _name(store_row_record, split)
     return wp.func_native(
         dual_native(
-            pack_row_record(f"&record.data[(size_t)line * {line_size('record')} + at]", split=split),
+            pack_row_record(
+                f"&record.data[(size_t)line * {line_size('record')} + at]",
+                free=free,
+                split=split,
+                moving="" if free else moving_pointer("moving"),
+            ),
             preludes=(CPU_MATH, CPU_WORDS),
         )
     )(store_row_record)
 
 
 def _store_moving_words(
-    record: wp.array2d[wp.int32], line: int, at: int, diagonal: float, rhs: float, key: float, root: float
+    moving: wp.array2d[wp.int32], line: int, slot: int, diagonal: float, rhs: float, key: float, root: float
 ): ...
 
 
 store_moving_words = wp.func_native(
-    dual_native(
-        pack_moving_words(f"(&record.data[(size_t)line * {line_size('record')} + at])"),
-        preludes=(CPU_MATH, CPU_WORDS),
-    )
+    dual_native(pack_moving_words(moving_pointer("moving")), preludes=(CPU_MATH, CPU_WORDS))
 )(_store_moving_words)
-"""Store a dense row's record's moving words at word ``at`` of line ``line``'s records
-(:func:`.row_metadata.pack_moving_words`), in place in the packed and the split record alike."""
+"""Store dense row ``slot``'s moving quad whole at its slot of line ``line``'s moving quads
+(:func:`.row_metadata.pack_moving_words`), in the packed and the split record alike."""
 
 
 def _store_rhs_word(record: wp.array2d[wp.int32], line: int, at: int, rhs: float): ...
@@ -111,12 +126,13 @@ def _store_rhs_word(record: wp.array2d[wp.int32], line: int, at: int, rhs: float
 
 store_rhs_word = wp.func_native(
     dual_native(
-        pack_moving_words(f"(&record.data[(size_t)line * {line_size('record')} + at])", ("rhs",)),
+        f"    record.data[(size_t)line * {line_size('record')} + at + {record_field('rhs', free=True)}]"
+        " = __float_as_int(rhs);\n",
         preludes=(CPU_MATH, CPU_WORDS),
     )
 )(_store_rhs_word)
-"""Store a row's record's rhs word alone at word ``at`` of line ``line``'s records (:func:`.row_metadata.pack_moving_words`):
-a free row's header word that a substep holding the row re-forms."""
+"""Store the rhs word alone of the free row whose header starts at word ``at`` of line ``line``'s records
+(:data:`.row_metadata.HEADER_FIELDS`): the word a substep holding the row re-forms."""
 
 
 @wp.func
@@ -149,12 +165,12 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
     """The records' writers of a line whose records are packed or ``split`` (:func:`.row_metadata.split_records`, fixed
     where a writer is built, so a packed line's writer keeps the packed form's code): ``write_row_record``,
     ``write_world_records`` and ``write_held_record``."""
-    store = _record_store(split)
-    header, dense = record_words(True, split), record_words(False, split)
+    store_header, store_record = _record_store(True, split), _record_store(False, split)
+    header, dense = record_words(True, split), fixed_words(split)
 
     def record_at(records: RowRecords, line: int, slot: int) -> int:
-        """The word of row ``slot``'s record in line ``line``'s records (-1 for a row without one): a dense row's of
-        :func:`.row_metadata.record_words` words, a free row's header after the dense rows' records."""
+        """The first word of row ``slot``'s record in line ``line``'s records (-1 for a row without one): a dense row's
+        fixed quads (:func:`.row_metadata.fixed_words` a row), a free row's header after the dense rows' fixed quads."""
         base = records.base[line]
         if slot >= base:
             if records.free == 0:
@@ -168,9 +184,10 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
 
     def write_row_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int, held: bool):
         """Store row ``slot``'s record (:func:`.row_metadata.pack_row_record`) from the row as its writers left it (its
-        rhs plus ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`). A free row's is its header, with its diagonal's inverse and its parent from ``base``.
-        Where the step ``held`` its collision pass's rows (``writes``), a dense row's record keeps the words its pass
-        fixed, its patch ring's among them, and takes its moving words alone (:func:`store_moving_words`)."""
+        rhs plus ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`). A
+        free row's is its header, with its diagonal's inverse and its parent from ``base``. Where the step ``held`` its
+        collision pass's rows (``writes``), a dense row's record keeps the quads its pass fixed, its patch ring's among
+        them, and takes its moving quad alone (:func:`store_moving_words`)."""
         at = record_at(records, line, slot)
         if at < 0:
             return
@@ -180,41 +197,66 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
         kind = rows.row_type[line, slot]
         if kind == ROW_CONTACT:
             rhs = rhs_tag(rhs, rhs_soft(law_rhs))
-        if held and slot < records.base[line]:
+        base = records.base[line]
+        if held and slot < base:
             store_moving_words(
-                records.record, line, at, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
+                records.moving, line, slot, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
             )
             return
         parent = rows.row_parent[line, slot]
-        sides = rows.sides[line, slot]
-        firsts = record_firsts(records, sides)
-        words = int(wp.static(dense))
-        n_a = int(0)
-        n_b = int(0)
-        mu = float(0.0)
-        key = float(0.0)
-        root = float(0.0)
-        if slot >= records.base[line]:
-            words = wp.static(header)
+        firsts = record_firsts(records, rows.sides[line, slot])
+        if slot >= base:
             inverse = float(0.0)
             if diagonal > 0.0:
                 inverse = 1.0 / diagonal
-            diagonal = inverse
             if parent >= 0:
-                parent = parent - records.base[line]
+                parent = parent - base
+            store_header(
+                records.record,
+                records.moving,
+                line,
+                at,
+                slot,
+                firsts[0],
+                firsts[1],
+                0,
+                0,
+                inverse,
+                rhs,
+                kind,
+                parent,
+                0.0,
+                0.0,
+                0.0,
+            )
+            return
+        sides = rows.sides[line, slot]
+        n_a = int(0)
+        n_b = int(0)
+        if records.classed != 0:
+            n_a = records.classes[line, slot]
         else:
-            if records.classed != 0:
-                n_a = records.classes[line, slot]
-            else:
-                if sides[0] >= 0:
-                    n_a = records.dofs[sides[0]]
-                if sides[1] >= 0:
-                    n_b = records.dofs[sides[1]]
-            mu = rows.row_mu[line, slot]
-            key = row_idle_key(kind, rhs, diagonal)
-            root = idle_root(diagonal)
-        store(
-            records.record, line, at, words, firsts[0], firsts[1], n_a, n_b, diagonal, rhs, kind, parent, mu, key, root
+            if sides[0] >= 0:
+                n_a = records.dofs[sides[0]]
+            if sides[1] >= 0:
+                n_b = records.dofs[sides[1]]
+        store_record(
+            records.record,
+            records.moving,
+            line,
+            at,
+            slot,
+            firsts[0],
+            firsts[1],
+            n_a,
+            n_b,
+            diagonal,
+            rhs,
+            kind,
+            parent,
+            rows.row_mu[line, slot],
+            row_idle_key(kind, rhs, diagonal),
+            idle_root(diagonal),
         )
 
     write_row_record = wp.func(_name(write_row_record, split))
@@ -233,7 +275,7 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
     def write_held_record(records: RowRecords, rows: DenseRows, incident: float, line: int, slot: int):
         """Store the record of row ``slot`` that a substep holds (:func:`.step_plan.row_life`): its rhs (its rhs plus
         ``incident``, a contact normal's re-tagged with its law's verdict, :func:`.row_metadata.rhs_tag`) and, for a
-        dense row, the moving words it takes from its record's own diagonal (the row keeps its diagonal: no pass clears
+        dense row, the moving quad it takes from its record's own diagonal (the row keeps its diagonal: no pass clears
         a held row's); the rest of its record stays the substep's that formed it."""
         at = record_at(records, line, slot)
         if at >= 0:
@@ -245,9 +287,11 @@ def record_writers(split: bool = False) -> tuple[wp.Function, wp.Function, wp.Fu
             if slot >= records.base[line]:
                 store_rhs_word(records.record, line, at, rhs)
             else:
-                diagonal = record_diagonal(records.record, line, at)
+                # The row keeps its diagonal (no pass clears a held row's): the moving quad's store is whole and
+                # write-only.
+                diagonal = rows.diag[line, slot]
                 store_moving_words(
-                    records.record, line, at, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
+                    records.moving, line, slot, diagonal, rhs, row_idle_key(kind, rhs, diagonal), idle_root(diagonal)
                 )
 
     return write_row_record, wp.func(_name(write_world_records, split)), wp.func(_name(write_held_record, split))
@@ -257,6 +301,7 @@ def bind_row_records(placement) -> RowRecords:
     """The placement's records (:meth:`.placement.Placement.allocate_row_records`) as their pass takes them."""
     records = RowRecords()
     records.record = placement.row_record
+    records.moving = placement.row_moving
     records.dense = int(placement.writes_records and placement.record_first == 0)
     records.free = int(placement.writes_records)
     records.base = placement.body_base

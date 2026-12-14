@@ -60,9 +60,10 @@ from .row_laws import (
 from .row_metadata import (
     RECORDS,
     load_row_record,
+    record_field,
     record_kind,
     record_parent,
-    record_word,
+    record_ref,
     record_words,
     soft_bit,
     split_word,
@@ -200,9 +201,22 @@ class WorldRows:
     def staged_words(self) -> tuple[int, ...]:
         """The record words a staged row reads, in their stage's order: right-hand side, diagonal, kind and parent,
         friction coefficient, and with :attr:`sides` its sides' words."""
+        head = tuple(record_field(f) for f in ("rhs", "diagonal", "kind", "mu"))
+        sides = (record_field("sides"), record_field("widths")) if self.sides else ()
         if self.split:
-            return (2, 1, 3, 5, self.parent_word, *((0, 4, self.side_b_word) if self.sides else ()))
-        return (2, 1, 3, 5, 0, 4) if self.sides else (2, 1, 3, 5)
+            return (*head, self.parent_word, *((*sides, self.side_b_word) if self.sides else ()))
+        return (*head, *sides)
+
+    def field(self, name: str) -> int:
+        """The word of the class's record that holds ``name`` (:func:`.row_metadata.record_field`)."""
+        return record_field(name, self.free)
+
+    @property
+    def apart(self) -> bool:
+        """Whether the class's records lie apart (:func:`.row_metadata.record_ref`): a dense row's in the line's
+        arrays, its fixed quads in the records and its moving quad in its own; a free row's header and a window's
+        records lie row by row whole."""
+        return not (self.free or self.window)
 
     @property
     def side_b_word(self) -> int:
@@ -225,8 +239,15 @@ class WorldRows:
         ring = split_word(self.words, 2)
         if first == self.VISITED and slot == "0":
             return self.word(first, ring)
-        base = f"{self.records} + " if self.records else ""
-        return f"{self.record_store}[{base}(({first}) + (({slot}) >> 1)) * {self.words} + {ring} + (({slot}) & 1)]"
+        return record_ref(
+            f"({first}) + (({slot}) >> 1)",
+            ring,
+            self.records,
+            self.words,
+            self.record_store,
+            self.apart,
+            f"(({slot}) & 1)",
+        )
 
     @property
     def own_stores(self) -> bool:
@@ -279,11 +300,11 @@ class WorldRows:
             if word >= self.words:
                 raise ValueError(f"a record of {self.words} words has no word {word}")
             return f"rec_{'abc'[word // 4]}.{'xyzw'[word % 4]}"
-        return record_word(row, word, self.records, self.words, self.record_store)
+        return record_ref(row, word, self.records, self.words, self.record_store, self.apart)
 
     def load_record(self, names: tuple[str, ...], row: str, indent: str) -> str:
         """Load row ``row``'s record into the ``int4`` locals ``names`` (one a header's, two a dense record's)."""
-        return load_row_record(names, row, self.records, indent, self.words, self.record_store)
+        return load_row_record(names, row, self.records, indent, self.words, self.record_store, self.apart)
 
     def visit(self, row: str = "i") -> str:
         """Declare the visited row's record registers for a loop that does not load them a row ahead."""
@@ -292,24 +313,24 @@ class WorldRows:
         return f"int4 {', '.join(self.registers)};\n" + self.load_record(self.registers, row, "")
 
     def rhs_of(self, row: str) -> str:
-        return f"__int_as_float({self.word(row, 2)})"
+        return f"__int_as_float({self.word(row, self.field('rhs'))})"
 
     def diag(self, row: str) -> str:
-        return f"__int_as_float({self.word(row, 1)})"
+        return f"__int_as_float({self.word(row, self.field('diagonal'))})"
 
     def idle_key(self, row: str) -> str:
         """Row ``row``'s idle key (:func:`.projection_laws.idle_key`) as its streamed record holds it, formed by the
         writer (:func:`.row_metadata.pack_row_record`)."""
-        return f"__int_as_float({self.word(row, 6)})"
+        return f"__int_as_float({self.word(row, self.field('key'))})"
 
     def idle_root(self, row: str) -> str:
         """Row ``row``'s idle root (:func:`.projection_laws.idle_root`) as its streamed record holds it, formed by the
         writer (:func:`.row_metadata.pack_row_record`)."""
-        return f"__int_as_float({self.word(row, 7)})"
+        return f"__int_as_float({self.word(row, self.field('root'))})"
 
     def inverse(self, row: str) -> str:
         """A free row's stored inverse diagonal."""
-        return f"__int_as_float({self.word(row, 1)})"
+        return f"__int_as_float({self.word(row, self.field('diagonal'))})"
 
     def diagonal(self, own: str) -> Diagonal:
         """The rows' diagonals as the class keeps them (the visited row ``i``'s read into ``own``): a free row's
@@ -321,7 +342,7 @@ class WorldRows:
     def mu(self, row: str) -> str:
         if self.free:
             return f"world_row_mu.data[off_mf + {row}]"
-        return f"__int_as_float({self.word(row, 5)})"
+        return f"__int_as_float({self.word(row, self.field('mu'))})"
 
     def weight(self, row: str) -> str:
         return f"world_row_w.data[{self.base} + {row}]"
@@ -330,12 +351,12 @@ class WorldRows:
         return f"world_row_eps.data[{self.base} + {row}]"
 
     def kind(self, row: str, *, scan: bool = False) -> str:
-        return f"({self.word(row, 3)} & 0xFFFF)"
+        return f"({self.word(row, self.field('kind'))} & 0xFFFF)"
 
     def parent(self, row: str, *, enclosed: bool = False) -> str:
         if self.split:
             return self.word(row, self.parent_word)
-        decoded = self.parent_of(self.word(row, 3))
+        decoded = self.parent_of(self.word(row, self.field("kind")))
         return f"({decoded})" if enclosed else decoded
 
     def sides_of(self, row: str) -> tuple[str, str] | None:
@@ -343,7 +364,7 @@ class WorldRows:
         where they share the packed word (word 0's halves)."""
         if not self.split:
             return None
-        return self.word(row, 0), self.word(row, self.side_b_word)
+        return self.word(row, self.field("sides")), self.word(row, self.side_b_word)
 
     def side_coordinates(self, row: str) -> tuple[str, str]:
         """Row ``row``'s sides' first world coordinates (the second -1 for none), of a split record or a packed one
@@ -351,7 +372,7 @@ class WorldRows:
         split = self.sides_of(row)
         if split is not None:
             return split
-        word = self.word(row, 0)
+        word = self.word(row, self.field("sides"))
         return f"(({word}) >> 16)", f"((({word}) << 16) >> 16)"
 
     def parent_of(self, packed: str) -> str:
@@ -361,7 +382,7 @@ class WorldRows:
     def live_head(self, row: str) -> tuple[str, str, str, str]:
         """Row ``row``'s kind, diagonal, parent and right-hand side as the live order's test reads them, from its
         words (:func:`record_head`)."""
-        kind, diagonal, _, rhs = record_head(lambda k: self.word(row, k), self.parent_of)
+        kind, diagonal, _, rhs = record_head(lambda field: self.word(row, self.field(field)), self.parent_of)
         return kind, diagonal, self.parent(row), rhs
 
     def visited_parent(self) -> str:
@@ -495,10 +516,12 @@ class WorldRows:
             parent = f"world_row_parent.data[{at}]"
             kind = record_kind(f"world_row_type.data[{at}]", "-1" if self.split else parent)
             words = {
-                1: f"__float_as_int(world_diag.data[{at}])",
-                2: staged_rhs(f"rhs_bias.data[{at}]", f"row_incident.data[{at}]", f"world_row_type.data[{at}]"),
-                3: kind,
-                5: f"__float_as_int(world_row_mu.data[{at}])",
+                self.field("diagonal"): f"__float_as_int(world_diag.data[{at}])",
+                self.field("rhs"): staged_rhs(
+                    f"rhs_bias.data[{at}]", f"row_incident.data[{at}]", f"world_row_type.data[{at}]"
+                ),
+                self.field("kind"): kind,
+                self.field("mu"): f"__float_as_int(world_row_mu.data[{at}])",
             }
             if self.split:
                 words[self.parent_word] = parent
@@ -508,11 +531,11 @@ class WorldRows:
                 lines.append(f"const wp::vec2i sides = row_sides.data[{at}];")
                 first = "(sides[{0}] >= 0 ? articulation_world_dof_offset.data[sides[{0}]] : -1)"
                 if self.split:
-                    words[0], words[self.side_b_word] = first.format(0), first.format(1)
+                    words[self.field("sides")], words[self.side_b_word] = first.format(0), first.format(1)
                 else:
-                    words[0] = f"({first.format(0)} << 16) | ({first.format(1)} & 0xFFFF)"
+                    words[self.field("sides")] = f"({first.format(0)} << 16) | ({first.format(1)} & 0xFFFF)"
                 width = "(sides[{0}] >= 0 ? response_dofs.data[sides[{0}]] : 0)"
-                words[4] = (
+                words[self.field("widths")] = (
                     f"row_classes.data[{at}]"
                     if self.sides == "classes"
                     else f"{width.format(0)} | ({width.format(1)} << 16)"
@@ -2049,10 +2072,11 @@ class SlotOrder:
         return f"{pad}for (int i = {self.begin}; i < {self.end}; ++i) {{\n{visit}\n{pad}}}"
 
 
-def record_head(word: Callable[[int], str], parent_of: Callable[[str], str]) -> tuple[str, str, str, str]:
-    """A row's kind, diagonal, parent and right-hand side from its record's words (``word(k)``, pack_row_record): the
-    kind word holds its kind and its parent."""
-    return f"{word(3)} & 0xFFFF", f"__int_as_float({word(1)})", parent_of(word(3)), f"__int_as_float({word(2)})"
+def record_head(word: Callable[[str], str], parent_of: Callable[[str], str]) -> tuple[str, str, str, str]:
+    """A row's kind, diagonal, parent and right-hand side from its record's words (``word(field)``, pack_row_record):
+    the kind word holds its kind and its parent."""
+    kind = word("kind")
+    return f"{kind} & 0xFFFF", f"__int_as_float({word('diagonal')})", parent_of(kind), f"__int_as_float({word('rhs')})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2100,15 +2124,21 @@ class LiveOrder:
         rows = self.rows
         head = []
         if rows.record:
-            # The record's first quad: its sides, diagonal, right-hand side and kind word (pack_row_record).
-            head = [
-                f"const int4 ta = *reinterpret_cast<const int4*>(&row_record.data[{rows.records} + t * {rows.words}]);"
-            ]
-            kind, diagonal, parent, rhs = record_head({1: "ta.y", 2: "ta.z", 3: "ta.w"}.__getitem__, rows.parent_of)
+            # The record's first two quads (pack_row_record): its kind word in the first, its diagonal, right-hand side
+            # and idle key in the moving one.
+            head = [rows.load_record(("const int4 ta", "const int4 tb"), "t", "")]
+
+            def quad(field: str) -> str:
+                word = rows.field(field)
+                return f"t{'ab'[word // 4]}.{'xyzw'[word % 4]}"
+
+            kind, diagonal, parent, rhs = record_head(quad, rows.parent_of)
+            t_key = f"__int_as_float({quad('key')})"
             if rows.split:
                 parent = rows.parent("t")
         else:
             kind, diagonal, parent, rhs = rows.live_head("t")
+            t_key = self.key("t", rhs, "t_diagonal")
         never = (ROW_TORSION,) if self.torsion else ()
         kinds = " && ".join(f"t_kind != {k}" for k in never) or "true"
         unilateral = f"t_kind == {ROW_CONTACT} || t_kind == {ROW_JOINT_LIMIT}"
@@ -2152,7 +2182,7 @@ class LiveOrder:
             "    }",
             f"}} else if ({kinds} && !(t_diagonal <= 0.0f)) {{",
             f"    if (({unilateral}) && __float_as_int({rows.peek('t')}) == 0)",
-            f"        live_key = {self.key('t', rhs, 't_diagonal')};",
+            f"        live_key = {t_key};",
             "    else live_always = true;",
             "}",
         ]
