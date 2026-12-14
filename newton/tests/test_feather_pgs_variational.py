@@ -5,8 +5,8 @@
 drifts keep their energy in free flight, where the explicit step gains it or blows up; a tree under the budget steps
 as without the step, and so does an actuated one (one its model declares actuated is not held); a floating tree keeps
 its momentum; the published state is the whole end state (a caller that copies it back steps as one that swaps); the
-switch's memory is the step call; on CUDA the lane schedule is the serial one's arithmetic (bit for bit without fused
-multiply-adds)."""
+switch's memory is the step call; a stalled step is retried in halves; on CUDA the lane schedule is the serial one's
+arithmetic (bit for bit without fused multiply-adds)."""
 
 import unittest
 from unittest import mock
@@ -59,6 +59,11 @@ _FRAME_242_QD = (
     (-5.0233574, -17.533127, -13.763341, 330.45468, 80.774193, -14.690823),
     (-10.401528, -9.0950565, 7.3911004, 26.80682, -15.614565, 3.7851195),
 )
+
+# EXEC122's arm (seed 1, arm 11) at its substep 464, where the step's fixed point stalls (a joint at 138 rad/s, 0.58 rad a
+# substep): joint_q and joint_qd.
+_STALL_Q = (4.873655, -3.1120324, 17.180496, 0.7788673, 0.3165912, 0.337677, 16.906637)
+_STALL_QD = (88.45326, -10.6600895, 123.17737, 0.80886096, -106.555214, -9.523608, 90.66978)
 
 
 def _ragdoll(device):
@@ -145,6 +150,15 @@ def _arm(device, links=7, rate=3.0, arms=1, spread=0.0):
     return model, state
 
 
+def _stalled(device):
+    """The seven-link arm in the state where its step's fixed point stalls (``_STALL_Q``, ``_STALL_QD``)."""
+    model, state = _arm(device)
+    state.joint_q.assign(np.asarray(_STALL_Q, dtype=np.float32))
+    state.joint_qd.assign(np.asarray(_STALL_QD, dtype=np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return model, state
+
+
 def _energy(solver, state):
     """Each tree's kinetic energy of the published rates in the coordinates of the solver's own model (its ragdoll's D6
     joints are balls)."""
@@ -219,7 +233,8 @@ class TestVariational(unittest.TestCase):
     def test_arm_keeps_energy(self):
         """Sixteen seven-link arms at h 1/240 over 2 s, their rates 1% apart (the arm is chaotic: one start is one
         sample; the explicit step loses every arm): every arm stays finite, and the median arm's largest energy error
-        is under 0.5%. An open defect of the step: one arm in 16 can still jump by up to 13% within 0.1 s."""
+        is under 0.5%. The largest arms' 1-3.6% are converged steps at ~1 rad a substep (a link whipping at ~250
+        rad/s): the step's own accuracy at that length, PhoenX's too."""
         for device in _devices():
             with self.subTest(device=device):
                 model, state = _arm(device, arms=16, spread=0.01)
@@ -227,6 +242,19 @@ class TestVariational(unittest.TestCase):
                 self.assertTrue(np.isfinite(ratios).all())
                 self.assertLess(np.median(np.abs(ratios - 1.0).max(axis=0)), 0.005)
                 self.assertGreater(int(solver.factor.variational.work.iterations.numpy()[0]), 0)
+
+    def test_stalled_step_is_retried(self):
+        """One substep of the arm from the state where its fixed point stalls (h 1/240): taken as it stops, the step
+        gains 10.6% of the energy; retried in halves it keeps it within 0.5%."""
+        for device in _devices():
+            with self.subTest(device=device):
+                model, state = _stalled(device)
+                solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=1)
+                start = _energy(solver, state)
+                out = model.state()
+                solver.step(state, out, model.control(), None, 1.0 / 240.0)
+                self.assertGreater(int(solver.factor.variational.work.iterations.numpy()[0]), 0)
+                self.assertLess(abs(_energy(solver, out)[0] / start[0] - 1.0), 0.005)
 
     def test_tree_under_budget_steps_as_without(self):
         """A chain swinging slowly under gravity stays under the budget: it steps bit for bit as a solver that holds
@@ -370,8 +398,9 @@ class TestVariational(unittest.TestCase):
 
     def test_lane_schedule_is_the_serial_one(self):
         """On CUDA a tree up to a warp's joints takes the lane schedule (a lane a joint), the serial schedule's
-        arithmetic: with fused multiply-adds off the two step the spinning pile ragdoll, the seven-link arm and a
-        32-link chain bit for bit, their switches equal in every substep."""
+        arithmetic: with fused multiply-adds off the two step the spinning pile ragdoll, the seven-link arm, a 32-link
+        chain and the arm's stalled substep (the lane tree retried by the serial kernel) bit for bit, their switches
+        equal in every substep."""
         if not wp.is_cuda_available():
             self.skipTest("the lane schedule runs on CUDA")
         test = variational.VariationalStep.test
@@ -387,22 +416,30 @@ class TestVariational(unittest.TestCase):
         fused = wp.get_module_options(variational).get("fuse_fp", True)
         wp.set_module_options({"fuse_fp": False}, variational)
         try:
-            for name, build in (("ragdoll", ragdoll), ("arm", _arm), ("chain", lambda d: _arm(d, 32, 1.0))):
+            scenes = (
+                ("ragdoll", ragdoll, 20, 8, 1.0 / 60.0),
+                ("arm", _arm, 20, 8, 1.0 / 60.0),
+                ("chain", lambda d: _arm(d, 32, 1.0), 20, 8, 1.0 / 60.0),
+                ("stall", _stalled, 1, 1, 1.0 / 240.0),
+            )
+            for name, build, calls, substeps, frame in scenes:
                 with self.subTest(scene=name):
                     runs, switches = [], {}
                     for lanes in (variational.LANES, 0):
                         model, state = build("cuda:0")
                         with mock.patch.object(variational, "LANES", lanes):
-                            solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=8)
+                            solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=substeps)
                         step = solver.factor.variational
                         self.assertEqual(step.schedules[0].lanes > 1, lanes > 0)
                         switches[id(step)] = []
                         out, control = model.state(), model.control()
                         with mock.patch.object(variational.VariationalStep, "test", recorded):
-                            for _ in range(20):
-                                solver.step(state, out, control, None, 1.0 / 60.0)
+                            for _ in range(calls):
+                                solver.step(state, out, control, None, frame)
                                 state, out = out, state
                         self.assertGreater(int(step.work.iterations.numpy()[0]), 0)
+                        if name == "stall" and lanes:
+                            self.assertEqual(int(step.on_counts.numpy()[-1]), 1)
                         runs.append((state.joint_q.numpy(), state.joint_qd.numpy(), state.body_qd.numpy()))
                     self.assertEqual(*switches.values())
                     for laned, serial in zip(*runs, strict=True):

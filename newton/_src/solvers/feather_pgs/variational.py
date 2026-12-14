@@ -25,10 +25,14 @@ first (a drift crossing zero inside a call leaves no explicit substep).
 start pose with the predictor's explicit products taken out, ``T = M(q0) (v + v_out - v_hat) + h J^T (G + f)``;
 the fixed point ``J(q0)^T p(q0, q1(v_mid)) = T`` (each body's secant linear and geodesic midpoint angular
 momentum) is solved by the tree's articulated-body factor at the start pose from halfway between ``M^-1 T`` and
-``v_out``; it stops at PhoenX's tolerance or where the residual stops falling (the float32 floor). The tree's output
-state is the fixed point's end pose and its exact end rates, ``M(q1) v1 = J(q1)^T p``, by the factor at the end pose:
-the published state is the true end state, nothing is carried into the next substep. Its FK/ID cache is cleared: the
-next substep's FK/ID publishes the tree again (after the carry beside it, which reads that state, joins).
+``v_out``; it stops at PhoenX's tolerance or where the residual stops falling. A fixed point that stops above its
+float32 floor (:data:`ROUNDING`) stalled: no solution lies near its start, the step being too long for the tree's
+turning (a seven-link arm at ~0.6 rad a substep gains 10% in that one substep if it is taken). Such a step is retried
+in halves, PhoenX's: each sub-step from the last one's end, a stalled one at half length, down to ``dt /``
+:data:`UNITS`. The tree's output state is the last fixed point's end pose and its exact end rates,
+``M(q1) v1 = J(q1)^T p``, by the factor at the end pose: the published state is the true end state, nothing is carried
+into the next substep. Its FK/ID cache is cleared: the next substep's FK/ID publishes the tree again (after the carry
+beside it, which reads that state, joins).
 
 **One law, two schedules.** A joint's laws are written once: its columns and rates, its Coriolis rate and drift terms,
 its factor step (``U = A S``, ``D^-1``, and below a parent the projected inertia ``A - U W^T``, ``W = U D^-1``), its
@@ -37,7 +41,9 @@ past a warp's :data:`LANES` joints); the lane schedule (CUDA) gives a tree a lan
 a value that passes root to leaf comes from the parent's lane a depth level a round, one that passes leaf to root from
 the children's lanes last child first (the serial loop's order), and the tree's sums run in joint order, so both
 schedules do one arithmetic. Each schedule launches its test over its trees and its step over the trees its test
-turned on, after the finish.
+turned on, after the finish. The serial step halves its own stalled trees; the lane step lists its stalled trees and
+leaves them to one more launch of the serial step from ``dt / 2`` (the halving's loop and its live values in the lane
+kernel spill its registers: the bridge's time doubles).
 
 Eligible trees: two or more coordinates, some below the root (a tree of welds is one rigid body; a free one steps on the
 free path), joints in parent-first order, a free root or a fixed base, ball, revolute, prismatic, D6 and fixed joints
@@ -75,6 +81,16 @@ TOLERANCE = 1.0e-8
 
 ITERATIONS = 16
 """The fixed point's iterations at most."""
+
+UNITS = 16
+"""A stalled step's shortest sub-step is dt / UNITS: PhoenX's four halvings (``_MIDPOINT_MAX_HALVINGS``)."""
+
+ROUNDING = 64.0 * 2.0**-24
+"""The float32 floor's rounding on the bodies' centres of mass: a fixed point that stops above
+``TOLERANCE * scale + (ROUNDING / h)^2 sum m |x|^2`` stalled (no solution near its start: the step is too long for the
+tree's turning) and is retried in halves. PhoenX takes 8 eps for its free bodies; FPGS composes each body's pose through
+its tree, and its fixed points stop at up to 16x that (32 eps) on the bridge and the ragdoll piles (STUDY90), so twice
+that: 64 eps leaves none of them stalled, while a stalled arm stops ~4e5x above it."""
 
 LANES = 32
 """The joints of the widest tree the lane schedule holds (a warp); a wider tree takes the serial schedule."""
@@ -129,7 +145,7 @@ class EnergySwitch:
 @wp.struct
 class EnergyWork:
     """Each body's and coordinate's scratch (a tree's own entries; the lane schedule keeps only its columns and
-    factor here), and the step's iterations."""
+    factor here), the step's iterations, and the lane schedule's stalled trees (the retry list and its count)."""
 
     pose0: wp.array[wp.transform]
     pose1: wp.array[wp.transform]
@@ -149,7 +165,11 @@ class EnergyWork:
     vmid: wp.array[float]
     rhs: wp.array[float]
     dx: wp.array[float]
+    qs: wp.array[float]
+    vs: wp.array[float]
     iterations: wp.array[int]
+    retry: wp.array[int]
+    retry_count: wp.array[int]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -843,6 +863,7 @@ def midpoint_step(
     w: EnergyWork,
     s: EnergySwitch,
     lanes: int,
+    units: int,
     q0: wp.array[float],
     qd0: wp.array[float],
     body_q0: wp.array[wp.transform],
@@ -855,8 +876,10 @@ def midpoint_step(
     body_qd1: wp.array[wp.spatial_vector],
     cache_valid: wp.array[int],
 ):
-    """The variational midpoint step (the module docstring) of each tree on the on list, a thread a tree: ``qd1`` holds
-    the post-row rates on entry, the tree's output state on exit."""
+    """The variational midpoint step (the module docstring) of each tree on the on list, a thread a tree, in sub-steps
+    from ``dt * units / UNITS``: a sub-step whose fixed point stalls is retried at half length (PhoenX's halvings); a
+    taken one ends at its end pose and exact end rates, the next one's start. ``qd1`` holds the post-row rates on
+    entry, the tree's output state on exit."""
     i = wp.tid()
     if i >= s.on_count[0]:
         return
@@ -889,71 +912,115 @@ def midpoint_step(
         n = m.joint_qd_start[j + 1] - d0
         T = momentum(rows(w.S0, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
         store(w.target, d0, n, T)
-    # The fixed point starts halfway between v_start = M0^-1 T (the predictor's free motion) and v_out.
+    # The fixed point starts halfway between v_start = M0^-1 T (the predictor's free motion) and v_out (the restart
+    # guess ``vs``); the sub-steps start at the start coordinates (``qs``).
     solve(m, w, js, je, w.S0, w.target, w.dx)
     scale = float(0.0)
     for j in range(js, je):
+        for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
+            w.qs[k] = q0[k]
         for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
             scale += w.target[d] * w.dx[d]
             w.vmid[d] = 0.5 * (w.dx[d] + qd1[d])
-    previous = float(3.4e38)
-    it = int(0)
-    while it < ITERATIONS:
-        end_poses(m, w, js, je, q0, origin, dt, q1)
-        for j in range(js, je):
-            c = m.joint_child[j]
-            p = step_momentum(m, c, w.pose0[c], w.pose1[c], dt)
-            w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose0[c], m.body_com[c]))
-        subtree_sums(m, w, js, je)
-        for j in range(js, je):
-            d0 = m.joint_qd_start[j]
-            n = m.joint_qd_start[j + 1] - d0
-            r = residual_of(
-                entries(w.target, d0, n),
-                rows(w.S0, d0, n),
-                w.Mb[m.joint_child[j]],
-                n,
-                d0,
-                m.armature,
-                entries(w.vmid, d0, n),
-            )
-            store(w.rhs, d0, n, r)
-        residual = solve(m, w, js, je, w.S0, w.rhs, w.dx)
-        it += 1
-        if residual > previous:
-            # The float32 floor: the residual stopped falling.
-            break
-        for j in range(js, je):
-            for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-                w.vmid[d] = w.vmid[d] + w.dx[d]
-        previous = residual
-        if residual <= TOLERANCE * scale:
-            break
-    wp.atomic_add(w.iterations, 0, it)
-    # The end: its poses about the end's origin (a free root's rates are its centre of mass's, which moved), each
-    # body's step momentum there, and the exact end rates M(q1) v1 = J(q1)^T p by the factor at the end pose.
-    end_poses(m, w, js, je, q0, origin, dt, q1)
-    shift = wp.transform_point(w.pose1[root], m.body_com[root])
-    for j in range(js, je):
-        c = m.joint_child[j]
-        X1 = w.pose1[c]
-        body_q1[c] = wp.transform(wp.transform_get_translation(X1) + origin, wp.transform_get_rotation(X1))
-        p = step_momentum(m, c, w.pose0[c], X1, dt)
-        w.pose1[c] = relative(X1, shift)
-        w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose1[c], m.body_com[c]))
-        w.inertia[c] = body_inertia(m, c, w.pose1[c])
-    for j in range(js, je):
-        base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin + shift)
-        columns(m, j, base, q1, qd0, w.S1)
-    factor(m, w, js, je, w.S1)
-    subtree_sums(m, w, js, je)
-    for j in range(js, je):
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        store(
-            w.rhs, d0, n, momentum(rows(w.S1, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
-        )
-    solve(m, w, js, je, w.S1, w.rhs, qd1)
+            w.vs[d] = w.vmid[d]
+    left = int(UNITS)
+    size = int(units)
+    total = int(0)
+    while left > 0:
+        size = wp.min(size, left)
+        h = dt * float(size) / float(UNITS)
+        previous = float(3.4e38)
+        it = int(0)
+        while it < ITERATIONS:
+            end_poses(m, w, js, je, w.qs, origin, h, q1)
+            for j in range(js, je):
+                c = m.joint_child[j]
+                p = step_momentum(m, c, w.pose0[c], w.pose1[c], h)
+                w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose0[c], m.body_com[c]))
+            subtree_sums(m, w, js, je)
+            for j in range(js, je):
+                d0 = m.joint_qd_start[j]
+                n = m.joint_qd_start[j + 1] - d0
+                r = residual_of(
+                    entries(w.target, d0, n),
+                    rows(w.S0, d0, n),
+                    w.Mb[m.joint_child[j]],
+                    n,
+                    d0,
+                    m.armature,
+                    entries(w.vmid, d0, n),
+                )
+                store(w.rhs, d0, n, r)
+            residual = solve(m, w, js, je, w.S0, w.rhs, w.dx)
+            it += 1
+            if residual > previous:
+                # The residual stopped falling: the float32 floor, or a stall.
+                break
+            for j in range(js, je):
+                for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                    w.vmid[d] = w.vmid[d] + w.dx[d]
+            previous = residual
+            if residual <= TOLERANCE * scale:
+                break
+        total += it
+        # Stopped above the float32 floor at the sub-step's length (a stall): the sub-step again at half length from
+        # the same start guess, down to dt / UNITS (taken there).
+        floor = TOLERANCE * scale
+        if previous > floor and size > 1:
+            moment = float(0.0)
+            for j in range(js, je):
+                c = m.joint_child[j]
+                x = wp.transform_point(w.pose0[c], m.body_com[c])
+                moment += m.body_mass[c] * wp.dot(x, x)
+            floor += (ROUNDING / h) * (ROUNDING / h) * moment
+        if previous > floor and size > 1:
+            size = size // 2
+            for j in range(js, je):
+                for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                    w.vmid[d] = w.vs[d]
+        else:
+            # The sub-step's end: its poses about the end's origin (a free root's rates are its centre of mass's, which
+            # moved), each body's step momentum there, and the exact end rates M(q1) v1 = J(q1)^T p by the factor at
+            # the end pose.
+            end_poses(m, w, js, je, w.qs, origin, h, q1)
+            shift = wp.transform_point(w.pose1[root], m.body_com[root])
+            for j in range(js, je):
+                c = m.joint_child[j]
+                X1 = w.pose1[c]
+                body_q1[c] = wp.transform(wp.transform_get_translation(X1) + origin, wp.transform_get_rotation(X1))
+                p = step_momentum(m, c, w.pose0[c], X1, h)
+                w.pose1[c] = relative(X1, shift)
+                w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose1[c], m.body_com[c]))
+                w.inertia[c] = body_inertia(m, c, w.pose1[c])
+            for j in range(js, je):
+                base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin + shift)
+                columns(m, j, base, q1, qd0, w.S1)
+            factor(m, w, js, je, w.S1)
+            subtree_sums(m, w, js, je)
+            for j in range(js, je):
+                d0 = m.joint_qd_start[j]
+                n = m.joint_qd_start[j + 1] - d0
+                T = momentum(rows(w.S1, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
+                store(w.rhs, d0, n, T)
+            solve(m, w, js, je, w.S1, w.rhs, qd1)
+            left -= size
+            if left > 0:
+                # The next sub-step starts at this end: its pose, coordinates, columns and factor, its end momentum
+                # the target and its end rates the start guess.
+                origin = origin + shift
+                scale = float(0.0)
+                for j in range(js, je):
+                    c = m.joint_child[j]
+                    w.pose0[c] = w.pose1[c]
+                    for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
+                        w.qs[k] = q1[k]
+                    for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                        w.S0[d] = w.S1[d]
+                        w.target[d] = w.rhs[d]
+                        scale += w.rhs[d] * qd1[d]
+                        w.vmid[d] = qd1[d]
+                        w.vs[d] = qd1[d]
+    wp.atomic_add(w.iterations, 0, total)
     for j in range(js, je):
         c = m.joint_child[j]
         twist = w.Tw[c]
@@ -1224,6 +1291,7 @@ def midpoint_step_lanes(
     w: EnergyWork,
     s: EnergySwitch,
     lanes: int,
+    units: int,
     q0: wp.array[float],
     qd0: wp.array[float],
     body_q0: wp.array[wp.transform],
@@ -1236,8 +1304,9 @@ def midpoint_step_lanes(
     body_qd1: wp.array[wp.spatial_vector],
     cache_valid: wp.array[int],
 ):
-    """:func:`midpoint_step` a lane a joint: every value that passes between joints by the lane group's reads, a
-    joint's columns, factor and coordinates in its lane."""
+    """:func:`midpoint_step` a lane a joint, its whole step only (``units`` is the serial one's): every value that
+    passes between joints by the lane group's reads, a joint's columns, factor and coordinates in its lane. A tree
+    whose fixed point stalls goes on the retry list, which the serial kernel steps in halves from ``dt / 2``."""
     thread = wp.tid()
     i = thread // lanes
     lane = thread - i * lanes
@@ -1302,7 +1371,7 @@ def midpoint_step_lanes(
         residual = joint_sum(wp.cw_mul(dx, rhs), n, joints, lanes)
         it += 1
         if residual > previous:
-            # The float32 floor: the residual stopped falling.
+            # The residual stopped falling: the float32 floor, or a stall.
             break
         vmid = vmid + dx
         previous = residual
@@ -1310,6 +1379,15 @@ def midpoint_step_lanes(
             break
     if lane == 0:
         wp.atomic_add(w.iterations, 0, it)
+    if previous > TOLERANCE * scale:
+        # Stopped above the float32 floor (a stall): the tree goes on the retry list, which the serial schedule steps
+        # in halves, and its output is left to it.
+        xc = wp.transform_point(pose0, com)
+        moment = joint_sum(_vec6(m.body_mass[c] * wp.dot(xc, xc), 0.0, 0.0, 0.0, 0.0, 0.0), 1, joints, lanes)
+        if previous > TOLERANCE * scale + (ROUNDING / dt) * (ROUNDING / dt) * moment:
+            if lane == 0:
+                w.retry[wp.atomic_add(w.retry_count, 0, 1)] = t
+            return
     # The end: poses about the end's origin, each body's step momentum there, the exact end rates by the end factor.
     twist, pose1 = end_poses_lanes(m, j, pose0, pose1, S0, vmid, n, pl, depth, levels, lanes, q0, origin, dt, q1)
     shift = wp.transform_point(lane_value(pose1, 0, lanes), m.body_com[root])
@@ -1383,7 +1461,8 @@ def eligible_trees(model) -> np.ndarray:
 
 
 class Schedule(NamedTuple):
-    """One schedule's kernels, its trees and the lanes a tree takes (1: a thread a tree)."""
+    """One schedule's kernels, its trees, the lanes a tree takes (1: a thread a tree) and its first sub-step's length
+    in ``dt / UNITS``."""
 
     test: Any
     step: Any
@@ -1391,6 +1470,7 @@ class Schedule(NamedTuple):
     count: int
     lanes: int
     block: int
+    units: int
 
 
 class VariationalStep:
@@ -1403,7 +1483,7 @@ class VariationalStep:
         self.device = device
         arts = eligible_trees(model)
         self.count = int(arts.size)
-        self.schedules = ()
+        self.schedules = self.steps = ()
         if not self.count:
             return
         bodies, dofs, joint_count = (
@@ -1457,7 +1537,8 @@ class VariationalStep:
         w.inertia, w.articulated = z(bodies, wp.spatial_matrix), z(bodies, wp.spatial_matrix)
         w.Dinv = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
         w.Fb, w.Tw, w.Ab, w.kk, w.Mb = (z(bodies, wp.spatial_vector) for _ in range(5))
-        w.reduced, w.target, w.vmid, w.rhs, w.dx = (z(dofs, wp.float32) for _ in range(5))
+        w.reduced, w.target, w.vmid, w.rhs, w.dx, w.vs = (z(dofs, wp.float32) for _ in range(6))
+        w.qs = z(max(1, int(model.joint_coord_count)), wp.float32)
         w.iterations = z(1, wp.int32)
         self.trees, self.work = m, w
         # A tree up to a warp's joints takes the lane schedule on CUDA, four trees a warp at least; the others, and
@@ -1475,8 +1556,8 @@ class VariationalStep:
             )
             if k[0].any()
         ]
-        # The schedules' on counts in one array: one clear a substep.
-        self.on_counts = z(len(kinds), wp.int32)
+        # The schedules' on counts and the retry list's count in one array: one clear a substep.
+        self.on_counts = z(len(kinds) + 1, wp.int32)
         schedules = []
         for k, (chosen, test, step, lanes, block) in enumerate(kinds):
             s = EnergySwitch()
@@ -1485,8 +1566,17 @@ class VariationalStep:
             s.families = wp.array(families[chosen], dtype=int, device=device)
             s.latched, s.on = z(int(chosen.sum()), wp.int32), z(int(chosen.sum()), wp.int32)
             s.on_count = self.on_counts[k : k + 1]
-            schedules.append(Schedule(test, step, s, int(chosen.sum()), lanes, block))
+            schedules.append(Schedule(test, step, s, int(chosen.sum()), lanes, block, UNITS))
         self.schedules = tuple(schedules)
+        # The lane schedule's stalled trees (its retry list, the list's count the on counts' last): its whole step
+        # already stalled, the serial kernel steps them in halves from dt / 2, after it.
+        lane = self.schedules[0]
+        w.retry, w.retry_count = z(lane.count, wp.int32), self.on_counts[len(kinds) :]
+        self.steps = self.schedules
+        if lane.lanes > 1:
+            retry = EnergySwitch()
+            retry.arts, retry.on, retry.on_count = lane.switch.arts, w.retry, w.retry_count
+            self.steps += (Schedule(None, midpoint_step, retry, lane.count, 1, 256, UNITS // 2),)
 
     def test(self, state_in, control, dt: float, v_hat: wp.array, first: bool) -> None:
         """The drift test of every eligible tree; ``first``: the call's first substep."""
@@ -1514,8 +1604,8 @@ class VariationalStep:
             )
 
     def step(self, factor, state_in, state_out, dt: float, v_hat: wp.array) -> None:
-        """The midpoint step of the trees that are on: their output state."""
-        for s in self.schedules:
+        """The midpoint step of the trees that are on, then the lane schedule's stalled ones: their output state."""
+        for s in self.steps:
             wp.launch(
                 s.step,
                 dim=s.count * s.lanes,
@@ -1524,6 +1614,7 @@ class VariationalStep:
                     self.work,
                     s.switch,
                     s.lanes,
+                    s.units,
                     state_in.joint_q,
                     state_in.joint_qd,
                     state_in.body_q,
