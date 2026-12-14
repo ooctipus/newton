@@ -7550,6 +7550,7 @@ class TestMuJoCoKernels(unittest.TestCase):
             inputs=[
                 mapping,
                 wp.array([inertia], dtype=wp.mat33),
+                wp.full(1, wp.mat33(*([float("nan")] * 9)), dtype=wp.mat33),
                 principal,
                 quaternion,
             ],

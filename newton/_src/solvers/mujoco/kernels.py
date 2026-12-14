@@ -2222,6 +2222,7 @@ def _ensure_proper_rotation(V: wp.mat33f) -> wp.mat33f:
 def update_body_inertia_kernel(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_inertia: wp.array[wp.mat33f],
+    previous_inertia: wp.array[wp.mat33f],
     # outputs
     body_inertia_out: wp.array2d[wp.vec3f],
     body_iquat_out: wp.array2d[wp.quatf],
@@ -2229,15 +2230,19 @@ def update_body_inertia_kernel(
     """Update MuJoCo body inertia from Newton body inertia tensor.
 
     Iterates over MuJoCo bodies [world, mjc_body], looks up Newton body index,
-    computes eigendecomposition, and writes to MuJoCo arrays.
+    computes eigendecomposition, and writes to MuJoCo arrays. Bodies whose tensor equals
+    ``previous_inertia``, the input of the last update, keep their outputs; NaN entries force an update.
     """
     world, mjc_body = wp.tid()
     newton_body = mjc_body_to_newton[world, mjc_body]
     if newton_body < 0:
         return
+    inertia = body_inertia[newton_body]
+    if inertia == previous_inertia[newton_body]:
+        return
 
     # Eigendecomposition of inertia tensor
-    eigenvectors, eigenvalues = _eig_inertia(body_inertia[newton_body])
+    eigenvectors, eigenvalues = _eig_inertia(inertia)
 
     # Sort descending (MuJoCo convention)
     eigenvalues, V = _sort_eigenpairs_descending(eigenvalues, eigenvectors)
