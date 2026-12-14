@@ -4,8 +4,8 @@
 """Shape-pair segmented reduction of buffered mesh contacts.
 
 Applies the global reducer's rule (normal-binned spatial extremes and deepest contacts, voxel deepest contacts, and
-roundoff-duplicate suppression) to each convex shape's buffered mesh contacts in one thread, after grouping the buffer
-by shape. Without a hashtable there is nothing to clear, insert or scan, which suits scenes where each shape touches
+roundoff-duplicate suppression) to each convex shape's buffered mesh contacts in one thread block with a slot table,
+after grouping the buffer by shape. Without a hashtable there is nothing to clear, insert or scan, which suits scenes where each shape touches
 one mesh with few contacts, such as robots on a terrain.
 """
 
@@ -76,7 +76,6 @@ def scatter_contacts_by_shape_kernel(
     total_num_threads: int,
     # outputs, indexed by grouped position
     order: wp.array[int],
-    grouped_shape: wp.array[int],
     grouped_key: wp.array[wp.vec2i],
 ):
     """Group buffered contact ids by convex shape with their (normal bin, voxel) reduction keys."""
@@ -92,7 +91,6 @@ def scatter_contacts_by_shape_kernel(
             local, shape_collision_aabb_lower[mesh], shape_collision_aabb_upper[mesh], shape_voxel_resolution[mesh]
         )
         order[dst] = contact_id
-        grouped_shape[dst] = shape
         grouped_key[dst] = wp.vec2i(get_slot(normal), wp.clamp(voxel, 0, wp.static(NUM_VOXEL_DEPTH_SLOTS - 1)))
 
 
@@ -115,9 +113,24 @@ def _slot_suppressed(slot: int, own: int, winners: _slot_ids, reducer_data: Glob
     return False
 
 
+PAIRWISE_BLOCK_DIM = 32
+"""Threads that reduce one shape's grouped contacts together."""
+_BIN_TABLE_SLOTS = NUM_NORMAL_BINS * _SLOTS
+# Voxel slots of a group run past the last voxel key up to a whole group.
+PAIRWISE_TABLE_SLOTS = _BIN_TABLE_SLOTS + ((NUM_VOXEL_DEPTH_SLOTS + _SLOTS - 1) // _SLOTS) * _SLOTS
+_slot_bits = wp.types.vector(length=_SLOTS, dtype=wp.uint64)
+
+
 @lru_cache
 def create_pairwise_reduce_export_kernel(writer_func: Any):
-    """Create the kernel in which each grouped contact decides whether the reduction keeps it, and exports itself."""
+    """Create the kernel that reduces each shape's grouped contacts with one thread block and a slot table.
+
+    Each grouped contact enters the slots of its normal-bin entry and voxel group as packed values, the maximum of
+    which names the winner, so a shape's reduction costs one pass over its contacts instead of one pass per contact.
+    Threads fold their contacts into register-held slots before merging, since a shape's contacts mostly share one
+    normal bin and voxel slot. Packed values carry the contact IDs, so the winners are those of the per-contact
+    scan over the shape's contacts that this replaces.
+    """
     module = f"pairwise_reduce_export_{writer_func.__name__}"
     wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
 
@@ -126,85 +139,108 @@ def create_pairwise_reduce_export_kernel(writer_func: Any):
         reducer_data: GlobalContactReducerData,
         shape_offsets: wp.array[int],
         order: wp.array[int],
-        grouped_shape: wp.array[int],
         grouped_key: wp.array[wp.vec2i],
         shape_collision_aabb_lower: wp.array[wp.vec3],
         shape_collision_aabb_upper: wp.array[wp.vec3],
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_gap: wp.array[float],
+        table: wp.array[wp.uint64],
         writer_data: Any,
-        total_num_threads: int,
+        num_blocks: int,
     ):
-        count = wp.min(reducer_data.contact_count[0], reducer_data.capacity)
-        for k in range(wp.tid(), count, total_num_threads):
-            own = order[k]
-            shape = grouped_shape[k]
+        block, lane = wp.tid()
+        base = block * wp.static(PAIRWISE_TABLE_SLOTS)
+        for shape in range(block, shape_offsets.shape[0] - 1, num_blocks):
             start = shape_offsets[shape]
             end = shape_offsets[shape + 1]
-            key = grouped_key[k]
-            mesh = reducer_data.shape_pairs[own][0]
-            beta = wp.static(BETA_THRESHOLD) * wp.length(
-                shape_collision_aabb_upper[mesh] - shape_collision_aabb_lower[mesh]
-            )
-            # Winners of this contact's normal-bin entry and voxel-group entry, as the hashtable would hold them.
-            bin_best = _slot_values()
-            bin_winners = _slot_ids()
-            voxel_best = _slot_values()
-            voxel_winners = _slot_ids()
-            group = key[1] // _SLOTS
-            for j in range(start, end):
-                other = grouped_key[j]
-                same_bin = other[0] == key[0]
-                same_group = other[1] // _SLOTS == group
-                if not same_bin and not same_group:
-                    continue
-                contact_id = order[j]
+            if end == start:
+                continue
+            for t in range(lane, wp.static(PAIRWISE_TABLE_SLOTS), wp.static(PAIRWISE_BLOCK_DIM)):
+                table[base + t] = wp.uint64(0)
+            wp.tile_sum(wp.tile(lane))  # block barrier
+
+            own_bin = int(-1)
+            own_bin_best = _slot_bits()
+            own_voxel = int(-1)
+            own_voxel_best = wp.uint64(0)
+            for k in range(start + lane, end, wp.static(PAIRWISE_BLOCK_DIM)):
+                contact_id = order[k]
+                key = grouped_key[k]
+                mesh = reducer_data.shape_pairs[contact_id][0]
+                beta = wp.static(BETA_THRESHOLD) * wp.length(
+                    shape_collision_aabb_upper[mesh] - shape_collision_aabb_lower[mesh]
+                )
                 pd = reducer_data.position_depth[contact_id]
                 depth = pd[3]
                 fingerprint = reducer_data.contact_fingerprints[contact_id]
+                values = _slot_bits()
+                if depth < beta:
+                    pos_2d = project_point_to_plane(key[0], wp.vec3(pd[0], pd[1], pd[2]))
+                    for direction in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
+                        score = wp.dot(pos_2d, get_spatial_direction_2d(direction))
+                        values[direction] = make_contact_value(score, fingerprint, contact_id, 0)
                 deepest = make_contact_value(-depth, fingerprint, contact_id, 0)
-                if same_bin:
-                    if depth < beta:
-                        pos_2d = project_point_to_plane(key[0], wp.vec3(pd[0], pd[1], pd[2]))
-                        for direction in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
-                            score = wp.dot(pos_2d, get_spatial_direction_2d(direction))
-                            value = make_contact_value(score, fingerprint, contact_id, 0)
-                            if value > bin_best[direction]:
-                                bin_best[direction] = value
-                                bin_winners[direction] = contact_id
-                    if deepest > bin_best[wp.static(NUM_SPATIAL_DIRECTIONS)]:
-                        bin_best[wp.static(NUM_SPATIAL_DIRECTIONS)] = deepest
-                        bin_winners[wp.static(NUM_SPATIAL_DIRECTIONS)] = contact_id
-                if same_group:
-                    slot = other[1] % _SLOTS
-                    if deepest > voxel_best[slot]:
-                        voxel_best[slot] = deepest
-                        voxel_winners[slot] = contact_id
-            keep = int(0)
-            for slot in range(_SLOTS):
-                if bin_winners[slot] == own and not _slot_suppressed(slot, own, bin_winners, reducer_data):
-                    keep = int(1)
-                if voxel_winners[slot] == own and not _slot_suppressed(slot, own, voxel_winners, reducer_data):
-                    keep = int(1)
-            if keep == 0:
-                continue
-            position, contact_normal, depth = unpack_contact(own, reducer_data.position_depth, reducer_data.normal)
-            pair = reducer_data.shape_pairs[own]
-            shape_a = pair[0]
-            shape_b = pair[1]
-            contact_data = ContactData()
-            contact_data.contact_point_center = position
-            contact_data.contact_normal_a_to_b = contact_normal
-            contact_data.contact_distance = depth
-            contact_data.radius_eff_a = compute_effective_radius(shape_types[shape_a], shape_data[shape_a])
-            contact_data.radius_eff_b = compute_effective_radius(shape_types[shape_b], shape_data[shape_b])
-            contact_data.margin_a = shape_data[shape_a][3]
-            contact_data.margin_b = shape_data[shape_b][3]
-            contact_data.shape_a = shape_a
-            contact_data.shape_b = shape_b
-            contact_data.gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
-            contact_data.sort_sub_key = reducer_data.contact_fingerprints[own]
-            writer_func(contact_data, writer_data, -1)
+                values[wp.static(NUM_SPATIAL_DIRECTIONS)] = deepest
+                if own_bin < 0:
+                    own_bin = key[0]
+                if key[0] == own_bin:
+                    for s in range(_SLOTS):
+                        own_bin_best[s] = wp.max(own_bin_best[s], values[s])
+                else:
+                    for s in range(_SLOTS):
+                        if values[s] != wp.uint64(0):
+                            wp.atomic_max(table, base + key[0] * wp.static(_SLOTS) + s, values[s])
+                if own_voxel < 0:
+                    own_voxel = key[1]
+                if key[1] == own_voxel:
+                    own_voxel_best = wp.max(own_voxel_best, deepest)
+                else:
+                    wp.atomic_max(table, base + wp.static(_BIN_TABLE_SLOTS) + key[1], deepest)
+            if own_bin >= 0:
+                for s in range(_SLOTS):
+                    if own_bin_best[s] != wp.uint64(0):
+                        wp.atomic_max(table, base + own_bin * wp.static(_SLOTS) + s, own_bin_best[s])
+            if own_voxel >= 0:
+                wp.atomic_max(table, base + wp.static(_BIN_TABLE_SLOTS) + own_voxel, own_voxel_best)
+            wp.tile_sum(wp.tile(lane))  # block barrier
+
+            for k in range(start + lane, end, wp.static(PAIRWISE_BLOCK_DIM)):
+                own = order[k]
+                key = grouped_key[k]
+                bin_entry = base + key[0] * wp.static(_SLOTS)
+                group_entry = base + wp.static(_BIN_TABLE_SLOTS) + (key[1] // _SLOTS) * _SLOTS
+                bin_winners = _slot_ids()
+                voxel_winners = _slot_ids()
+                for s in range(_SLOTS):
+                    # The fast packing keeps the contact ID in the low 32 bits.
+                    bin_winners[s] = int(table[bin_entry + s] & wp.uint64(0xFFFFFFFF))
+                    voxel_winners[s] = int(table[group_entry + s] & wp.uint64(0xFFFFFFFF))
+                keep = int(0)
+                for s in range(_SLOTS):
+                    if bin_winners[s] == own and not _slot_suppressed(s, own, bin_winners, reducer_data):
+                        keep = int(1)
+                    if voxel_winners[s] == own and not _slot_suppressed(s, own, voxel_winners, reducer_data):
+                        keep = int(1)
+                if keep == 0:
+                    continue
+                position, contact_normal, depth = unpack_contact(own, reducer_data.position_depth, reducer_data.normal)
+                pair = reducer_data.shape_pairs[own]
+                shape_a = pair[0]
+                shape_b = pair[1]
+                contact_data = ContactData()
+                contact_data.contact_point_center = position
+                contact_data.contact_normal_a_to_b = contact_normal
+                contact_data.contact_distance = depth
+                contact_data.radius_eff_a = compute_effective_radius(shape_types[shape_a], shape_data[shape_a])
+                contact_data.radius_eff_b = compute_effective_radius(shape_types[shape_b], shape_data[shape_b])
+                contact_data.margin_a = shape_data[shape_a][3]
+                contact_data.margin_b = shape_data[shape_b][3]
+                contact_data.shape_a = shape_a
+                contact_data.shape_b = shape_b
+                contact_data.gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
+                contact_data.sort_sub_key = reducer_data.contact_fingerprints[own]
+                writer_func(contact_data, writer_data, -1)
+            wp.tile_sum(wp.tile(lane))  # the next shape clears the table only after every read
 
     return pairwise_reduce_export_kernel

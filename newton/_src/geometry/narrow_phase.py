@@ -73,6 +73,8 @@ from ..geometry.contact_reduction_global import (
     write_contact_to_reducer,
 )
 from ..geometry.contact_reduction_pairwise import (
+    PAIRWISE_BLOCK_DIM,
+    PAIRWISE_TABLE_SLOTS,
     count_contacts_per_shape_kernel,
     create_pairwise_reduce_export_kernel,
     reset_pairwise_reduction_kernel,
@@ -3180,6 +3182,11 @@ class NarrowPhase:
             and (self.mesh_mesh_contacts_kernel is None or self.max_mesh_mesh_pairs == 0)
         ):
             self.pairwise_reduce_export_kernel = create_pairwise_reduce_export_kernel(writer_func)
+            # One reduction block per shape at a time; each block owns a slot table.
+            self.pairwise_num_blocks = 128 * wp.get_device(device).sm_count
+            self.pairwise_table = wp.zeros(
+                self.pairwise_num_blocks * PAIRWISE_TABLE_SLOTS, dtype=wp.uint64, device=device
+            )
         self._pairwise_buffers = None
 
         # Pre-allocate all intermediate buffers.
@@ -3699,7 +3706,6 @@ class NarrowPhase:
             wp.zeros(shape_count + 1, dtype=int, device=device),  # exclusive offsets
             wp.zeros(shape_count, dtype=int, device=device),  # scatter cursors
             wp.zeros(capacity, dtype=int, device=device),  # contact ids grouped by shape
-            wp.zeros(capacity, dtype=int, device=device),  # shape of each grouped contact
             wp.zeros(capacity, dtype=wp.vec2i, device=device),  # (normal bin, voxel) of each grouped contact
         )
 
@@ -3717,7 +3723,7 @@ class NarrowPhase:
         device,
     ) -> None:
         """Group the buffered mesh contacts by convex shape, then reduce and export each shape's contacts."""
-        counts, offsets, fill, order, grouped_shape, keys = self._pairwise_buffers
+        counts, offsets, fill, order, keys = self._pairwise_buffers
         wp.launch(
             count_contacts_per_shape_kernel,
             dim=self.total_num_threads,
@@ -3740,28 +3746,29 @@ class NarrowPhase:
                 shape_voxel_resolution,
                 self.total_num_threads,
             ],
-            outputs=[order, grouped_shape, keys],
+            outputs=[order, keys],
             device=device,
             record_tape=False,
         )
         wp.launch(
             self.pairwise_reduce_export_kernel,
-            dim=self.total_num_threads,
+            dim=(self.pairwise_num_blocks, PAIRWISE_BLOCK_DIM),
             inputs=[
                 reducer_data,
                 offsets,
                 order,
-                grouped_shape,
                 keys,
                 shape_collision_aabb_lower,
                 shape_collision_aabb_upper,
                 shape_types,
                 shape_data,
                 shape_gap,
+                self.pairwise_table,
                 writer_data,
-                self.total_num_threads,
+                self.pairwise_num_blocks,
             ],
             device=device,
+            block_dim=PAIRWISE_BLOCK_DIM,
             record_tape=False,
         )
 
