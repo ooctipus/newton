@@ -65,7 +65,7 @@ from ..geometry.contact_reduction_global import (
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
     finish_group_frame_kernel,
-    mesh_triangle_box_contacts_to_reducer_kernel,
+    mesh_triangle_closed_form_contacts_to_reducer_kernel,
     mesh_triangle_contacts_to_reducer_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
@@ -3264,7 +3264,7 @@ class NarrowPhase:
             self.triangle_pairs = (
                 wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
             )
-            # Triangle pairs processed after the analytic sphere pairs: GJK/MPR pairs, then box pairs.
+            # Triangle pairs processed after the analytic sphere pairs: GJK/MPR pairs, then closed-form pairs.
             self.deferred_triangle_pairs = (
                 wp.zeros((2, max_triangle_pairs), dtype=wp.int32, device=device)
                 if has_meshes or has_heightfields
@@ -4150,11 +4150,11 @@ class NarrowPhase:
                     )
 
                 # Mesh/heightfield-triangle contacts → same global reducer. Analytic sphere pairs
-                # run first; GJK/MPR pairs and closed-form box pairs follow in compacted passes.
+                # run first; GJK/MPR pairs and closed-form capsule/box pairs follow in compacted passes.
                 self.deferred_triangle_pair_count.zero_()
                 for pass_index in (1, 2, 3):
                     wp.launch(
-                        kernel=mesh_triangle_box_contacts_to_reducer_kernel
+                        kernel=mesh_triangle_closed_form_contacts_to_reducer_kernel
                         if pass_index == 3
                         else mesh_triangle_contacts_to_reducer_kernel,
                         dim=self.total_num_threads,

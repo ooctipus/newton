@@ -17,6 +17,7 @@ from typing import Any
 import warp as wp
 
 from .contact_data import ContactData
+from .support_function import closest_point_on_triangle
 
 _poly = wp.types.matrix(shape=(8, 3), dtype=wp.float32)
 """Up to eight polygon vertices: a quad or triangle clipped by at most four planes."""
@@ -257,3 +258,119 @@ def create_collide_box_triangle(writer_func):
         return written
 
     return collide_box_triangle
+
+
+@wp.func
+def _inside_triangle(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, normal: wp.vec3) -> bool:
+    """Whether ``p``'s projection along ``normal`` falls inside triangle ``abc`` (boundary included)."""
+    return (
+        wp.dot(wp.cross(b - a, p - a), normal) >= 0.0
+        and wp.dot(wp.cross(c - b, p - b), normal) >= 0.0
+        and wp.dot(wp.cross(a - c, p - c), normal) >= 0.0
+    )
+
+
+def create_collide_capsule_triangle(writer_func):
+    """Create the capsule-triangle contact function that writes through ``writer_func``."""
+
+    @wp.func
+    def collide_capsule_triangle(
+        capsule_position: wp.vec3,
+        capsule_rotation: wp.quat,
+        radius: float,
+        half_height: float,
+        a: wp.vec3,
+        b: wp.vec3,
+        c: wp.vec3,
+        threshold: float,
+        template: ContactData,
+        writer_data: Any,
+    ) -> int:
+        """Write the contacts of a Z-axis capsule and a front-facing triangle (normal from triangle to capsule).
+
+        Endpoints over the face contact it along the face normal, which keeps a capsule lying on the face on two
+        points; otherwise the closest points of the segment and the triangle give one contact. Distances are surface
+        separations; ``threshold`` excludes the radius.
+        """
+        axis = wp.quat_rotate(capsule_rotation, wp.vec3(0.0, 0.0, half_height))
+        p0 = capsule_position - axis
+        p1 = capsule_position + axis
+        face = wp.cross(b - a, c - a)
+        face_length = wp.length(face)
+        if face_length < 1.0e-12:
+            return 0
+        normal = face / face_length
+        written = int(0)
+        face_contacts = int(0)
+        for e in range(2):
+            p = wp.where(e == 0, p0, p1)
+            height = wp.dot(p - a, normal)
+            if height - radius <= threshold and height > -radius and _inside_triangle(p, a, b, c, normal):
+                distance = height - radius
+                contact = template
+                contact.contact_point_center = p - 0.5 * (height + radius) * normal
+                contact.contact_normal_a_to_b = normal
+                contact.contact_distance = distance
+                contact.sort_sub_key = (template.sort_sub_key << 3) | written
+                writer_func(contact, writer_data, -1)
+                written += 1
+                face_contacts += 1
+        if face_contacts == 2:
+            return written
+
+        # Closest points of the segment and the triangle: the endpoints against the face, the segment against the
+        # three edges, and a crossing of the face.
+        best_s = p0
+        best_t = closest_point_on_triangle(p0, a, b, c)
+        best = wp.length_sq(best_s - best_t)
+        q = closest_point_on_triangle(p1, a, b, c)
+        if wp.length_sq(p1 - q) < best:
+            best_s = p1
+            best_t = q
+            best = wp.length_sq(p1 - q)
+        tri = wp.matrix_from_rows(a, b, c)
+        for j in range(3):
+            ps, pt = _segment_closest_points(p0, p1, tri[j], tri[(j + 1) % 3])
+            if wp.length_sq(ps - pt) < best:
+                best_s = ps
+                best_t = pt
+                best = wp.length_sq(ps - pt)
+        h0 = wp.dot(p0 - a, normal)
+        h1 = wp.dot(p1 - a, normal)
+        crossing = False
+        if (h0 > 0.0) != (h1 > 0.0):
+            x = p0 + (h0 / (h0 - h1)) * (p1 - p0)
+            crossing = _inside_triangle(x, a, b, c, normal)
+        if crossing:
+            # The segment pierces the face: push out along the normal by the deeper endpoint.
+            depth = wp.min(h0, h1)
+            low = wp.where(h0 < h1, p0, p1)
+            contact = template
+            contact.contact_point_center = low - 0.5 * (depth + radius) * normal
+            contact.contact_normal_a_to_b = normal
+            contact.contact_distance = depth - radius
+            contact.sort_sub_key = (template.sort_sub_key << 3) | written
+            writer_func(contact, writer_data, -1)
+            return written + 1
+        separation = wp.sqrt(best)
+        if separation - radius > threshold:
+            return written
+        # An endpoint already contacting the face covers a closest point inside it.
+        if (
+            face_contacts > 0
+            and _inside_triangle(best_t, a, b, c, normal)
+            and (wp.length_sq(best_s - p0) < 1.0e-12 or wp.length_sq(best_s - p1) < 1.0e-12)
+        ):
+            return written
+        contact_normal = normal
+        if separation > 1.0e-9:
+            contact_normal = (best_s - best_t) / separation
+        contact = template
+        contact.contact_point_center = best_t + 0.5 * (separation - radius) * contact_normal
+        contact.contact_normal_a_to_b = contact_normal
+        contact.contact_distance = separation - radius
+        contact.sort_sub_key = (template.sort_sub_key << 3) | written
+        writer_func(contact, writer_data, -1)
+        return written + 1
+
+    return collide_capsule_triangle

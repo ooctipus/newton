@@ -134,6 +134,33 @@ def create_pairwise_reduce_export_kernel(writer_func: Any):
     module = f"pairwise_reduce_export_{writer_func.__name__}"
     wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
 
+    @wp.func
+    def export(
+        own: int,
+        reducer_data: GlobalContactReducerData,
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_gap: wp.array[float],
+        writer_data: Any,
+    ):
+        position, contact_normal, depth = unpack_contact(own, reducer_data.position_depth, reducer_data.normal)
+        pair = reducer_data.shape_pairs[own]
+        shape_a = pair[0]
+        shape_b = pair[1]
+        contact_data = ContactData()
+        contact_data.contact_point_center = position
+        contact_data.contact_normal_a_to_b = contact_normal
+        contact_data.contact_distance = depth
+        contact_data.radius_eff_a = compute_effective_radius(shape_types[shape_a], shape_data[shape_a])
+        contact_data.radius_eff_b = compute_effective_radius(shape_types[shape_b], shape_data[shape_b])
+        contact_data.margin_a = shape_data[shape_a][3]
+        contact_data.margin_b = shape_data[shape_b][3]
+        contact_data.shape_a = shape_a
+        contact_data.shape_b = shape_b
+        contact_data.gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
+        contact_data.sort_sub_key = reducer_data.contact_fingerprints[own]
+        writer_func(contact_data, writer_data, -1)
+
     @wp.kernel(enable_backward=False, module=module)
     def pairwise_reduce_export_kernel(
         reducer_data: GlobalContactReducerData,
@@ -155,6 +182,11 @@ def create_pairwise_reduce_export_kernel(writer_func: Any):
             start = shape_offsets[shape]
             end = shape_offsets[shape + 1]
             if end == start:
+                continue
+            if end == start + 1:
+                # A lone contact wins every slot of its entries, and nothing can suppress it.
+                if lane == 0:
+                    export(order[start], reducer_data, shape_types, shape_data, shape_gap, writer_data)
                 continue
             for t in range(lane, wp.static(PAIRWISE_TABLE_SLOTS), wp.static(PAIRWISE_BLOCK_DIM)):
                 table[base + t] = wp.uint64(0)
@@ -224,23 +256,7 @@ def create_pairwise_reduce_export_kernel(writer_func: Any):
                         keep = int(1)
                 if keep == 0:
                     continue
-                position, contact_normal, depth = unpack_contact(own, reducer_data.position_depth, reducer_data.normal)
-                pair = reducer_data.shape_pairs[own]
-                shape_a = pair[0]
-                shape_b = pair[1]
-                contact_data = ContactData()
-                contact_data.contact_point_center = position
-                contact_data.contact_normal_a_to_b = contact_normal
-                contact_data.contact_distance = depth
-                contact_data.radius_eff_a = compute_effective_radius(shape_types[shape_a], shape_data[shape_a])
-                contact_data.radius_eff_b = compute_effective_radius(shape_types[shape_b], shape_data[shape_b])
-                contact_data.margin_a = shape_data[shape_a][3]
-                contact_data.margin_b = shape_data[shape_b][3]
-                contact_data.shape_a = shape_a
-                contact_data.shape_b = shape_b
-                contact_data.gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
-                contact_data.sort_sub_key = reducer_data.contact_fingerprints[own]
-                writer_func(contact_data, writer_data, -1)
+                export(own, reducer_data, shape_types, shape_data, shape_gap, writer_data)
             wp.tile_sum(wp.tile(lane))  # the next shape clears the table only after every read
 
     return pairwise_reduce_export_kernel

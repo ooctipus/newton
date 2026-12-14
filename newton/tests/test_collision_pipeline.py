@@ -4454,6 +4454,39 @@ add_function_test(
 )
 
 
+def test_capsule_mesh_contacts_hold_both_ends(test, device):
+    """A capsule lying on a mesh contacts it under both segment ends, at the surface separation."""
+    vertices = np.array([[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]], dtype=np.float32)
+    floor = newton.Mesh(vertices, np.array([0, 1, 2, 0, 2, 3], dtype=np.int32), compute_inertia=False)
+    radius, half_height, sink = 0.03, 0.12, 0.002
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=floor)
+    lying = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.3, 0.2, radius - sink), lying))
+    builder.add_shape_capsule(body, radius=radius, half_height=half_height)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model, reduce_contacts=True, mesh_query_cache_margin=0.05, pairwise_mesh_contact_reduction=True
+    )
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    normals = contacts.rigid_contact_normal.numpy()[:count]
+    points = contacts.rigid_contact_point1.numpy()[:count]
+    # Body-frame points on the capsule surface under each segment end (the capsule axis is the body z axis).
+    ends = {round(float(p[2]) / half_height) for p in points}
+    test.assertEqual(ends, {-1, 1})
+    np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (count, 1)), atol=1.0e-5)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_capsule_mesh_contacts_hold_both_ends",
+    test_capsule_mesh_contacts_hold_both_ends,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_rigid_mesh_contacts_export_surface_velocity(test, device):
     """Transform and export a varying mesh velocity field at contacts."""
     vertices = np.array(

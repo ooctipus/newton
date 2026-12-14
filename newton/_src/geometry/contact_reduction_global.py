@@ -67,7 +67,11 @@ from newton._src.geometry.hashtable import (
 )
 
 from ..utils.heightfield import HeightfieldData, get_triangle_shape_from_heightfield
-from .box_triangle import convex_mesh_box_half_extents, create_collide_box_triangle
+from .box_triangle import (
+    convex_mesh_box_half_extents,
+    create_collide_box_triangle,
+    create_collide_capsule_triangle,
+)
 from .collision_core import (
     create_compute_gjk_mpr_contacts,
     get_triangle_shape_from_mesh,
@@ -3155,8 +3159,8 @@ def create_export_marked_contacts_kernel(writer_func: Any):
 
 
 @lru_cache
-def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
-    """Create the mesh/heightfield-triangle contact kernel; ``boxes_only`` compiles only the box-triangle route."""
+def create_mesh_triangle_contacts_to_reducer_kernel(closed_form: bool):
+    """Create the mesh/heightfield-triangle contact kernel; ``closed_form`` compiles only the box/capsule routes."""
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def mesh_triangle_contacts_to_reducer_kernel(
@@ -3188,9 +3192,9 @@ def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
         in the GlobalContactReducer for subsequent reduction and export.
 
         Uses grid stride loop over triangle pairs. ``pass_index`` 0 processes every pair. Pass 1
-        processes the analytic sphere pairs and appends the others to ``deferred``: boxes, including convex meshes
-        that are centered boxes, to row 1 and the GJK/MPR pairs to row 0. Pass 2 processes row 0 and pass 3, in the
-        ``boxes_only`` kernel, row 1, so that cheap pairs do not wait in warps with GJK/MPR lanes.
+        processes the analytic sphere pairs and appends the others to ``deferred``: capsules and boxes, including
+        convex meshes that are centered boxes, to row 1 and the GJK/MPR pairs to row 0. Pass 2 processes row 0 and
+        pass 3, in the ``closed_form`` kernel, row 1, so that cheap pairs do not wait in warps with GJK/MPR lanes.
         """
         tid = wp.tid()
 
@@ -3216,7 +3220,7 @@ def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
             if pass_index == 1 and (type_b != GeoType.SPHERE or type_a == GeoType.HFIELD):
                 defer_row = int(0)
                 if type_a != GeoType.HFIELD:
-                    if type_b == GeoType.BOX:
+                    if type_b == GeoType.BOX or type_b == GeoType.CAPSULE:
                         defer_row = 1
                     elif type_b == GeoType.CONVEX_MESH:
                         data_b = shape_data[shape_b]
@@ -3312,8 +3316,31 @@ def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
                     write_contact_to_reducer(contact_data, reducer_data, -1)
                 continue
 
+            # Capsules have closed-form triangle contacts; distances exclude the radius, as after GJK/MPR.
+            if wp.static(closed_form) and shape_data_b.shape_type == GeoType.CAPSULE:
+                template = ContactData()
+                template.radius_eff_b = shape_data_b.scale[0]
+                template.margin_a = margin_offset_a
+                template.margin_b = margin_offset_b
+                template.shape_a = shape_a
+                template.shape_b = shape_b
+                template.gap_sum = gap_sum
+                template.sort_sub_key = (tri_idx << 1) | 1
+                wp.static(create_collide_capsule_triangle(write_contact_to_reducer))(
+                    pos_b,
+                    quat_b,
+                    shape_data_b.scale[0],
+                    shape_data_b.scale[1],
+                    pos_a,
+                    pos_a + shape_data_a.scale,
+                    pos_a + shape_data_a.auxiliary,
+                    gap_sum + margin_offset_a + margin_offset_b,
+                    template,
+                    reducer_data,
+                )
+                continue
             # Boxes, including convex meshes that are centered boxes, have closed-form triangle contacts.
-            if wp.static(boxes_only) and (
+            if wp.static(closed_form) and (
                 shape_data_b.shape_type == GeoType.BOX or shape_data_b.shape_type == GeoType.CONVEX_MESH
             ):
                 half = shape_data_b.scale
@@ -3340,7 +3367,7 @@ def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
                     )
                     continue
 
-            if wp.static(boxes_only):
+            if wp.static(closed_form):
                 continue
             data_provider = AcceleratedSupportMapDataProvider()
             data_provider.shape_support_data = shape_support_data
@@ -3375,4 +3402,4 @@ def create_mesh_triangle_contacts_to_reducer_kernel(boxes_only: bool):
 
 
 mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(False)
-mesh_triangle_box_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(True)
+mesh_triangle_closed_form_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(True)
