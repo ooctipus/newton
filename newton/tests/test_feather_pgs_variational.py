@@ -3,10 +3,10 @@
 
 """The tree's energy-keeping step (:mod:`newton._src.solvers.feather_pgs.variational`): trees whose explicit step
 drifts keep their energy in free flight, where the explicit step gains it or blows up; a tree under the budget steps
-as without the step, and so does an actuated one (one its model declares actuated is not held); a floating tree keeps
-its momentum; the published state is the whole end state (a caller that copies it back steps as one that swaps); the
-switch's memory is the step call; a stalled step is retried in halves; on CUDA the lane schedule is the serial one's
-arithmetic (bit for bit without fused multiply-adds)."""
+as without the step, and so does an actuated one (one its model declares actuated is not held); floating trees keep
+their momentum; the published state is the whole end state (a caller that copies it back steps as one that swaps); the
+switch's memory is the step call; a stalled step is retried in halves; the step is built at the coordinate counts
+its trees hold; on CUDA the lane schedule is the serial one's arithmetic (bit for bit without fused multiply-adds)."""
 
 import unittest
 from unittest import mock
@@ -66,8 +66,8 @@ _STALL_Q = (4.873655, -3.1120324, 17.180496, 0.7788673, 0.3165912, 0.337677, 16.
 _STALL_QD = (88.45326, -10.6600895, 123.17737, 0.80886096, -106.555214, -9.523608, 90.66978)
 
 
-def _ragdoll(device):
-    """One pile ragdoll, its torso on a free joint, in free flight."""
+def _ragdoll(device, count=None):
+    """One pile ragdoll, its torso on a free joint, in free flight; ``count`` of them, a world each, where given."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     config = newton.ModelBuilder.ShapeConfig(density=200.0)
     config.collision_group = -1
@@ -90,24 +90,29 @@ def _ragdoll(device):
             )
         )
     builder.add_articulation(joints)
+    if count is not None:
+        ragdoll, builder = builder, newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(ragdoll, count)
     return builder.finalize(device=device)
 
 
 def _spinning(model, spin):
-    """The ragdoll's torso turning at 3 rad/s and drifting, every limb with it, its left leg also spinning at ``spin``
-    about a skew axis through its hip (STUDY87's probe)."""
+    """Each ragdoll's torso turning at 3 rad/s and drifting, every limb with it, its left leg also spinning at
+    ``spin`` (one value, or one a ragdoll) about a skew axis through its hip (STUDY87's probe)."""
     state = model.state()
     q = state.body_q.numpy()
     com = model.body_com.numpy()
-    x = np.array([wp.transform_point(wp.transform(q[i, :3], q[i, 3:]), wp.vec3(*com[i])) for i in range(6)])
+    x = np.array([wp.transform_point(wp.transform(q[i, :3], q[i, 3:]), wp.vec3(*com[i])) for i in range(len(q))])
     turn = 3.0 * np.array([0.3, 1.0, 0.2]) / np.linalg.norm([0.3, 1.0, 0.2])
-    qd = np.zeros((6, 6))
-    for i in range(6):
-        qd[i, :3] = np.array((0.5, 0.0, 0.0)) + np.cross(turn, x[i] - x[0])
-        qd[i, 3:] = turn
     axis = np.array([1.0, 0.4, 0.3]) / np.linalg.norm([1.0, 0.4, 0.3])
-    qd[4, 3:] += spin * axis
-    qd[4, :3] += np.cross(spin * axis, x[4] - np.asarray(_JOINTS[3][1]))
+    qd = np.zeros((len(q), 6))
+    for r, rate in enumerate(np.broadcast_to(spin, len(q) // 6)):
+        body = 6 * r
+        for i in range(body, body + 6):
+            qd[i, :3] = np.array((0.5, 0.0, 0.0)) + np.cross(turn, x[i] - x[body])
+            qd[i, 3:] = turn
+        qd[body + 4, 3:] += rate * axis
+        qd[body + 4, :3] += np.cross(rate * axis, x[body + 4] - np.asarray(_JOINTS[3][1]))
     state.body_qd.assign(qd.astype(np.float32))
     newton.eval_ik(model, state, state.joint_q, state.joint_qd)
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
@@ -177,12 +182,14 @@ def _energy(solver, state):
     return energy
 
 
-def _momentum(model, state):
-    """The linear and angular momentum about the world origin of the bodies of ``state``."""
+def _momentum(model, state, bodies=None):
+    """The linear and angular momentum about the world origin of the bodies of ``state`` (those of ``bodies``, a range,
+    where given)."""
     mass, inertia, com = model.body_mass.numpy(), model.body_inertia.numpy(), model.body_com.numpy()
     q, qd = state.body_q.numpy(), state.body_qd.numpy()
-    linear, angular = (mass[:, None] * qd[:, :3]).sum(axis=0), np.zeros(3)
-    for i in range(model.body_count):
+    bodies = range(model.body_count) if bodies is None else bodies
+    linear, angular = (mass[bodies, None] * qd[bodies, :3]).sum(axis=0), np.zeros(3)
+    for i in bodies:
         x = np.asarray(wp.transform_point(wp.transform(q[i, :3], q[i, 3:]), wp.vec3(*com[i])))
         R = np.array(wp.quat_to_matrix(wp.quat(*q[i, 3:]))).reshape(3, 3)
         angular += np.cross(x, mass[i] * qd[i, :3]) + R @ inertia[i] @ R.T @ qd[i, 3:]
@@ -331,22 +338,37 @@ class TestVariational(unittest.TestCase):
                             np.testing.assert_array_equal(on, off)
 
     def test_floating_tree_keeps_momentum(self):
-        """The spinning ragdoll (102 rad/s) without gravity keeps its linear and angular momentum about the world
-        origin over 1 s, within 0.1% and 1% (the explicit step: 59% and 8x). A substep the switch leaves explicit
-        conserves neither exactly."""
+        """Eight spinning ragdolls (their legs at 100-107 rad/s: one start is one sample of a rounding-sensitive
+        path, which moves one ragdoll's error 0.1-1% from build to build) without gravity over 1 s: every ragdoll
+        stays finite and keeps its linear momentum about the world origin within 0.1%, and the median ragdoll its
+        angular momentum within 1% (0.3% on the CPU). The explicit step keeps neither (the median ragdoll's angular
+        momentum ~5.5x off, a linear one 60%). A substep the switch leaves explicit conserves neither exactly."""
+        spins = np.arange(100.0, 108.0)
         for device in _devices():
-            with self.subTest(device=device):
-                model = _ragdoll(device)
-                state = _spinning(model, 102.0)
-                solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=8)
-                linear0, angular0 = _momentum(model, state)
-                out, control = model.state(), model.control()
-                for _ in range(60):
-                    solver.step(state, out, control, None, 1.0 / 60.0)
-                    state, out = out, state
-                linear, angular = _momentum(model, state)
-                np.testing.assert_allclose(linear, linear0, atol=1e-3 * np.linalg.norm(linear0))
-                np.testing.assert_allclose(angular, angular0, atol=1e-2 * np.linalg.norm(angular0))
+            for law in (True, False):
+                with self.subTest(device=device, law=law):
+                    model = _ragdoll(device, len(spins))
+                    state = _spinning(model, spins)
+                    held = variational.eligible_trees if law else (lambda m: np.zeros(0, dtype=np.int32))
+                    with mock.patch.object(variational, "eligible_trees", held):
+                        solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=8)
+                    ragdolls = [range(6 * r, 6 * r + 6) for r in range(len(spins))]
+                    start = [_momentum(model, state, bodies) for bodies in ragdolls]
+                    out, control = model.state(), model.control()
+                    for _ in range(60):
+                        solver.step(state, out, control, None, 1.0 / 60.0)
+                        state, out = out, state
+                    self.assertTrue(np.isfinite(state.body_qd.numpy()).all())
+                    linear, angular = [], []
+                    for bodies, (linear0, angular0) in zip(ragdolls, start, strict=True):
+                        linear1, angular1 = _momentum(model, state, bodies)
+                        linear.append(np.abs(linear1 - linear0).max() / np.linalg.norm(linear0))
+                        angular.append(np.abs(angular1 - angular0).max() / np.linalg.norm(angular0))
+                    if law:
+                        self.assertLess(max(linear), 1.0e-3)
+                        self.assertLess(np.median(angular), 1.0e-2)
+                    else:
+                        self.assertGreater(np.median(angular), 1.0e-2)
 
     def test_copied_state_steps_as_swapped(self):
         """The published state is the whole end state: the arm on the step, its output copied back into the input
@@ -395,6 +417,24 @@ class TestVariational(unittest.TestCase):
                 self.assertGreater(sum(map(sum, calls)), 0)
                 for on in calls:
                     self.assertEqual(on, sorted(on))
+
+    def test_kernels_follow_the_trees_counts(self):
+        """The test and the step are built at the coordinate counts the eligible trees' joints hold (their light laws
+        to the widest): a pile ragdoll's at 3 (its balls) and 6 (its free root), a revolute chain's at 1."""
+        scenes = (
+            ("ragdoll", _ragdoll, (3, 6)),
+            ("chain", lambda d: _arm(d, 32, 1.0)[0], (1,)),
+        )
+        for device in _devices():
+            for name, build, counts in scenes:
+                with self.subTest(device=device, scene=name):
+                    step = SolverFeatherPGS(build(device), pgs_iterations=2, substeps=8).factor.variational
+                    self.assertEqual(step.counts, counts)
+                    key = "_".join(str(count) for count in counts)
+                    for s in step.steps:
+                        for kernel in (s.test, s.step):
+                            if kernel is not None:
+                                self.assertTrue(kernel.key.endswith(f"_{key}"), kernel.key)
 
     def test_lane_schedule_is_the_serial_one(self):
         """On CUDA a tree up to a warp's joints takes the lane schedule (a lane a joint), the serial schedule's

@@ -36,14 +36,16 @@ beside it, which reads that state, joins).
 
 **One law, two schedules.** A joint's laws are written once: its columns and rates, its Coriolis rate and drift terms,
 its factor step (``U = A S``, ``D^-1``, and below a parent the projected inertia ``A - U W^T``, ``W = U D^-1``), its
-solve steps, its end pose and its load. The serial schedule walks a tree's joints on one thread (the CPU, and trees
-past a warp's :data:`LANES` joints); the lane schedule (CUDA) gives a tree a lane a joint, four trees a warp at least:
-a value that passes root to leaf comes from the parent's lane a depth level a round, one that passes leaf to root from
-the children's lanes last child first (the serial loop's order), and the tree's sums run in joint order, so both
-schedules do one arithmetic. Each schedule launches its test over its trees and its step over the trees its test
-turned on, after the finish. The serial step halves its own stalled trees; the lane step lists its stalled trees and
-leaves them to one more launch of the serial step from ``dt / 2`` (the halving's loop and its live values in the lane
-kernel spill its registers: the bridge's time doubles).
+solve steps, its end pose and its load. The serial schedule walks a tree's joints on one thread (the CPU, and trees past
+a warp's :data:`LANES` joints); the lane schedule (CUDA) gives a tree a lane a joint, four trees a warp at least: a
+value that passes root to leaf comes from the parent's lane a depth level a round, one that passes leaf to root from the
+children's lanes last child first (the serial loop's order), and the tree's sums run in joint order, so both schedules
+do one arithmetic. Both are built at the coordinate counts the trees' joints hold (:func:`schedule_laws`): a joint's
+factor step is written once with its count a constant (:func:`factor_law`), so a revolute joint issues one coordinate's
+work, not six, and the light laws run their slots to the widest count. Each schedule launches its test over its trees
+and its step over the trees its test turned on, after the finish. The serial step halves its own stalled trees; the lane
+step lists its stalled trees and leaves them to one more launch of the serial step from ``dt / 2`` (the halving's loop
+and its live values in the lane kernel spill its registers: the bridge's time doubles).
 
 Eligible trees: two or more coordinates, some below the root (a tree of welds is one rigid body; a free one steps on the
 free path), joints in parent-first order, a free root or a fixed base, ball, revolute, prismatic, D6 and fixed joints
@@ -52,6 +54,7 @@ passive springs or damping (the momentum takes gravity and applied wrenches). Ev
 origin (about the world origin at 30 m float32 secant momenta lose energy).
 """
 
+import functools
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -59,13 +62,14 @@ import warp as wp
 
 from ...sim import JointType
 from .device_preludes import lane_any, lane_last, lane_read, lane_word
+from .kernel_template import python_kernel
 from .spatial_laws import (
+    coordinate_transform,
     inertia_apply,
     inertia_at,
     inertia_matrix,
     joint_frame_pose,
     joint_motion,
-    joint_transform,
     point_velocity,
     weight_fraction,
     wrench_shift,
@@ -221,96 +225,9 @@ def midpoint_momentum(rotation0: wp.quat, rotation1: wp.quat, inertia: wp.mat33,
 
 
 @wp.func
-def invert(matrix: _mat66, size: int) -> _mat66:
-    """The inverse of a symmetric positive ``size`` x ``size`` block (Cholesky), the identity past it."""
-    factor = _mat66(0.0)
-    for row in range(6):
-        if row < size:
-            for col in range(6):
-                if col <= row:
-                    value = matrix[row, col]
-                    for inner in range(6):
-                        if inner < col:
-                            value -= factor[row, inner] * factor[col, inner]
-                    if row == col:
-                        factor[row, col] = wp.sqrt(wp.max(value, 1.0e-20))
-                    else:
-                        factor[row, col] = value / factor[col, col]
-        else:
-            factor[row, row] = 1.0
-    inverse = _mat66(0.0)
-    for column in range(6):
-        if column < size:
-            forward = _vec6(0.0)
-            solution = _vec6(0.0)
-            for row in range(6):
-                if row < size:
-                    value = float(0.0)
-                    if row == column:
-                        value = 1.0
-                    for col in range(6):
-                        if col < row:
-                            value -= factor[row, col] * forward[col]
-                    forward[row] = value / factor[row, row]
-            for reverse in range(6):
-                row = 5 - reverse
-                if row < size:
-                    value = forward[row]
-                    for col in range(6):
-                        if col > row and col < size:
-                            value -= factor[col, row] * solution[col]
-                    solution[row] = value / factor[row, row]
-            for row in range(6):
-                if row < size:
-                    inverse[row, column] = solution[row]
-    return inverse
-
-
-@wp.func
 def relative(X: wp.transform, origin: wp.vec3) -> wp.transform:
     """``X`` relative to the tree's origin."""
     return wp.transform(wp.transform_get_translation(X) - origin, wp.transform_get_rotation(X))
-
-
-@wp.func
-def entries(x: wp.array[float], d0: int, n: int) -> _vec6:
-    """A joint's ``n`` coordinates of ``x`` from ``d0``."""
-    out = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            out[a] = x[d0 + a]
-    return out
-
-
-@wp.func
-def store(x: wp.array[float], d0: int, n: int, values: _vec6):
-    """A joint's ``n`` coordinates into ``x`` from ``d0``."""
-    for a in range(6):
-        if a < n:
-            x[d0 + a] = values[a]
-
-
-@wp.func
-def rows(S: wp.array[wp.spatial_vector], d0: int, n: int) -> wp.spatial_matrix:
-    """A joint's ``n`` columns from ``d0``, as the rows of a matrix."""
-    out = wp.spatial_matrix()
-    for a in range(6):
-        if a < n:
-            out[a] = S[d0 + a]
-    return out
-
-
-@wp.func
-def stored_factor(U: wp.array[wp.spatial_vector], Dinv: wp.array2d[float], d0: int, n: int):
-    """A joint's stored factor: its ``U`` rows and ``D^-1``."""
-    Ui = wp.spatial_matrix()
-    Di = _mat66(0.0)
-    for a in range(6):
-        if a < n:
-            Ui[a] = U[d0 + a]
-            for b in range(6):
-                Di[a, b] = Dinv[d0 + a, b]
-    return Ui, Di
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -410,18 +327,6 @@ def blocked(m: EnergyTrees, j: int, joint_f: wp.array[float]) -> int:
 
 
 @wp.func
-def joint_acceleration(
-    S: wp.array[wp.spatial_vector], d0: int, n: int, qd0: wp.array[float], v_hat: wp.array[float], dt: float
-) -> wp.spatial_vector:
-    """A joint's relative acceleration at the predictor's coordinate acceleration ``(v_hat - v) / h``."""
-    ja = wp.spatial_vector()
-    for a in range(6):
-        if a < n:
-            ja = ja + S[d0 + a] * ((v_hat[d0 + a] - qd0[d0 + a]) / dt)
-    return ja
-
-
-@wp.func
 def root_acceleration(jv: wp.spatial_vector, ja: wp.spatial_vector, g: wp.vec3) -> wp.spatial_vector:
     """A floating root's acceleration: its rates are its centre of mass's, less gravity's uniform acceleration, plus
     the change of the twist about the point the centre of mass passes (PhoenX's origin rates, ``v_c x w``)."""
@@ -487,115 +392,108 @@ def over_budget(drift: float, energy: float, dt: float) -> int:
     return 0
 
 
-@wp.func
-def factor_step(
-    A: wp.spatial_matrix,
-    S: wp.spatial_matrix,
-    n: int,
-    d0: int,
-    parent: bool,
-    armature: wp.array[float],
-    U: wp.array[wp.spatial_vector],
-    Dinv: wp.array2d[float],
-) -> wp.spatial_matrix:
-    """A joint's step of the articulated-body factor of ``M(q) + armature``: from its articulated inertia ``A`` its
+@functools.cache
+def factor_law(count: int):
+    """A joint's step of the articulated-body factor of ``M(q) + armature``, written once with its coordinate count
+    ``count`` a constant (``n``, a joint law's count, is ``count`` here): from its articulated inertia ``A`` its
     ``U = A S`` and ``D^-1`` (stored), and below a parent its projected inertia ``A - U D^-1 U^T`` (returned; a root
-    has none to pass)."""
-    D = _mat66(0.0)
-    Ui = wp.spatial_matrix()
-    for a in range(6):
-        if a < n:
+    has none to pass, a fixed joint passes ``A``). ``D^-1`` is the Cholesky inverse of ``D = S^T U + armature``."""
+
+    @wp.func(name=f"invert_{count}")
+    def invert(matrix: _mat66) -> _mat66:
+        factor = _mat66(0.0)
+        for row in range(count):
+            for col in range(count):
+                if col <= row:
+                    value = matrix[row, col]
+                    for inner in range(count):
+                        if inner < col:
+                            value -= factor[row, inner] * factor[col, inner]
+                    if row == col:
+                        factor[row, col] = wp.sqrt(wp.max(value, 1.0e-20))
+                    else:
+                        factor[row, col] = value / factor[col, col]
+        inverse = _mat66(0.0)
+        for column in range(count):
+            forward = _vec6(0.0)
+            solution = _vec6(0.0)
+            for row in range(count):
+                value = float(0.0)
+                if row == column:
+                    value = 1.0
+                for col in range(count):
+                    if col < row:
+                        value -= factor[row, col] * forward[col]
+                forward[row] = value / factor[row, row]
+            for reverse in range(count):
+                row = count - 1 - reverse
+                value = forward[row]
+                for col in range(count):
+                    if col > row:
+                        value -= factor[col, row] * solution[col]
+                solution[row] = value / factor[row, row]
+            for row in range(count):
+                inverse[row, column] = solution[row]
+        return inverse
+
+    @wp.func(name=f"factor_step_{count}")
+    def factor_step(
+        A: wp.spatial_matrix,
+        S: wp.spatial_matrix,
+        n: int,
+        d0: int,
+        parent: bool,
+        armature: wp.array[float],
+        U: wp.array[wp.spatial_vector],
+        Dinv: wp.array2d[float],
+    ) -> wp.spatial_matrix:
+        D = _mat66(0.0)
+        Ui = wp.spatial_matrix()
+        for a in range(count):
             Ui[a] = A * S[a]
             U[d0 + a] = Ui[a]
-    for a in range(6):
-        if a < n:
-            for b in range(6):
-                if b < n:
-                    D[a, b] = wp.dot(S[a], Ui[b])
+        for a in range(count):
+            for b in range(count):
+                D[a, b] = wp.dot(S[a], Ui[b])
             D[a, a] = D[a, a] + armature[d0 + a]
-    Di = invert(D, n)
-    for a in range(6):
-        if a < n:
+        Di = invert(D)
+        for a in range(count):
             for b in range(6):
                 Dinv[d0 + a, b] = Di[a, b]
-    if parent:
-        for a in range(6):
-            if a < n:
-                for b in range(6):
-                    if b < n:
-                        A = A - Di[a, b] * wp.outer(Ui[a], Ui[b])
-    return A
+        if parent:
+            for a in range(count):
+                for b in range(count):
+                    A = A - Di[a, b] * wp.outer(Ui[a], Ui[b])
+        return A
+
+    return factor_step
 
 
-@wp.func
-def solve_up(f: _vec6, bias: wp.spatial_vector, S: wp.spatial_matrix, Ui: wp.spatial_matrix, Di: _mat66, n: int):
-    """A joint's leaf-to-root solve step: its reduced force against its children's carried ``bias``, and its own
-    carried bias for its parent."""
-    reduced = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            reduced[a] = f[a] - wp.dot(S[a], bias)
-    carried = bias
-    for a in range(6):
-        if a < n:
-            gain = float(0.0)
-            for b in range(6):
-                if b < n:
-                    gain += Di[a, b] * reduced[b]
-            carried = carried + Ui[a] * gain
-    return reduced, carried
+@functools.cache
+def factor_at(counts: tuple[int, ...]):
+    """A joint's factor step at its own count ``n`` among ``counts``: :func:`factor_law` at the first count where the
+    joint holds it, at the others elsewhere (the last count's law where it holds none before it)."""
+    own = factor_law(counts[0])
+    if len(counts) == 1:
+        return own
+    count, other = counts[0], factor_at(counts[1:])
 
+    @wp.func(name="factor_at_" + "_".join(str(n) for n in counts))
+    def factor_step(
+        A: wp.spatial_matrix,
+        S: wp.spatial_matrix,
+        n: int,
+        d0: int,
+        parent: bool,
+        armature: wp.array[float],
+        U: wp.array[wp.spatial_vector],
+        Dinv: wp.array2d[float],
+    ) -> wp.spatial_matrix:
+        if n == count:
+            return own(A, S, n, d0, parent, armature, U, Dinv)
+        return other(A, S, n, d0, parent, armature, U, Dinv)
 
-@wp.func
-def solve_down(reduced: _vec6, parent_twist: wp.spatial_vector, Ui: wp.spatial_matrix, Di: _mat66, n: int) -> _vec6:
-    """A joint's root-to-leaf solve step: its solution against its parent body's twist."""
-    rhs = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            rhs[a] = reduced[a] - wp.dot(Ui[a], parent_twist)
-    x = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            value = float(0.0)
-            for b in range(6):
-                if b < n:
-                    value += Di[a, b] * rhs[b]
-            x[a] = value
-    return x
-
-
-@wp.func
-def joint_twist(parent_twist: wp.spatial_vector, S: wp.spatial_matrix, v: _vec6, n: int) -> wp.spatial_vector:
-    """A body's twist: its parent's plus its joint's columns at the rates ``v``."""
-    twist = parent_twist
-    for a in range(6):
-        if a < n:
-            twist = twist + S[a] * v[a]
-    return twist
-
-
-@wp.func
-def momentum(
-    S: wp.spatial_matrix, wrench: wp.spatial_vector, n: int, d0: int, armature: wp.array[float], v: _vec6
-) -> _vec6:
-    """A joint's generalized momentum ``S^T w + armature v`` of its subtree's momentum ``w``."""
-    out = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            out[a] = wp.dot(S[a], wrench) + armature[d0 + a] * v[a]
-    return out
-
-
-@wp.func
-def residual_of(
-    target: _vec6, S: wp.spatial_matrix, wrench: wp.spatial_vector, n: int, d0: int, armature: wp.array[float], v: _vec6
-) -> _vec6:
-    """A joint's fixed-point residual ``T - S^T w - armature v``."""
-    out = _vec6(0.0)
-    for a in range(6):
-        if a < n:
-            out[a] = target[a] - wp.dot(S[a], wrench) - armature[d0 + a] * v[a]
-    return out
+    return factor_step
 
 
 @wp.func
@@ -660,10 +558,12 @@ def end_pose(
         for a in range(4):
             q1[qs + a] = turn[a]
         return base * wp.transform(wp.vec3(0.0), turn) * wp.transform_inverse(m.joint_X_c[j])
+    q = _vec6(0.0)
     for a in range(6):
         if a < m.joint_qd_start[j + 1] - d0:
-            q1[qs + a] = q0[qs + a] + dt * v[a]
-    motion = joint_transform(kind, m.joint_axis, d0, m.joint_dof_dim[j, 0], m.joint_dof_dim[j, 1], q1, qs)
+            q[a] = q0[qs + a] + dt * v[a]
+            q1[qs + a] = q[a]
+    motion = coordinate_transform(kind, m.joint_axis, d0, m.joint_dof_dim[j, 0], m.joint_dof_dim[j, 1], q)
     return base * joint_frame_pose(wp.transform_identity(), motion, m.joint_X_c[j])
 
 
@@ -680,19 +580,6 @@ def parent_of(poses: wp.array[wp.transform], p: int) -> wp.transform:
 
 
 @wp.func
-def twists(m: EnergyTrees, w: EnergyWork, js: int, je: int, S: wp.array[wp.spatial_vector], v: wp.array[float]):
-    """Each body's twist about the origin (``w.Tw``) for the rates ``v`` with the columns ``S``."""
-    for j in range(js, je):
-        p = m.joint_parent[j]
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        parent = wp.spatial_vector()
-        if p >= 0:
-            parent = w.Tw[p]
-        w.Tw[m.joint_child[j]] = joint_twist(parent, rows(S, d0, n), entries(v, d0, n), n)
-
-
-@wp.func
 def subtree_sums(m: EnergyTrees, w: EnergyWork, js: int, je: int):
     """The body wrenches ``w.Mb`` summed over each subtree, in place, last child first."""
     for r in range(je - js):
@@ -700,334 +587,6 @@ def subtree_sums(m: EnergyTrees, w: EnergyWork, js: int, je: int):
         p = m.joint_parent[j]
         if p >= 0:
             w.Mb[p] = w.Mb[p] + w.Mb[m.joint_child[j]]
-
-
-@wp.func
-def factor(m: EnergyTrees, w: EnergyWork, js: int, je: int, S: wp.array[wp.spatial_vector]):
-    """The tree's articulated-body factor of ``M(q) + armature`` at the pose of the columns ``S`` and ``w.inertia``."""
-    for j in range(js, je):
-        c = m.joint_child[j]
-        w.articulated[c] = w.inertia[c]
-    for r in range(je - js):
-        j = je - 1 - r
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        p = m.joint_parent[j]
-        A = factor_step(w.articulated[m.joint_child[j]], rows(S, d0, n), n, d0, p >= 0, m.armature, w.U, w.Dinv)
-        if p >= 0:
-            w.articulated[p] = w.articulated[p] + A
-
-
-@wp.func
-def solve(
-    m: EnergyTrees,
-    w: EnergyWork,
-    js: int,
-    je: int,
-    S: wp.array[wp.spatial_vector],
-    f: wp.array[float],
-    x: wp.array[float],
-) -> float:
-    """``x = (M(q) + armature)^-1 f`` by the factor at the columns ``S``; returns ``x . f``."""
-    for j in range(js, je):
-        w.Fb[m.joint_child[j]] = wp.spatial_vector()
-    for r in range(je - js):
-        j = je - 1 - r
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        Ui, Di = stored_factor(w.U, w.Dinv, d0, n)
-        reduced, carried = solve_up(entries(f, d0, n), w.Fb[m.joint_child[j]], rows(S, d0, n), Ui, Di, n)
-        store(w.reduced, d0, n, reduced)
-        p = m.joint_parent[j]
-        if p >= 0:
-            w.Fb[p] = w.Fb[p] + carried
-    work = float(0.0)
-    for j in range(js, je):
-        p = m.joint_parent[j]
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        parent = wp.spatial_vector()
-        if p >= 0:
-            parent = w.Tw[p]
-        Ui, Di = stored_factor(w.U, w.Dinv, d0, n)
-        Sj = rows(S, d0, n)
-        value = solve_down(entries(w.reduced, d0, n), parent, Ui, Di, n)
-        store(x, d0, n, value)
-        for a in range(6):
-            if a < n:
-                work += value[a] * f[d0 + a]
-        w.Tw[m.joint_child[j]] = joint_twist(parent, Sj, value, n)
-    return work
-
-
-@wp.func
-def end_poses(
-    m: EnergyTrees,
-    w: EnergyWork,
-    js: int,
-    je: int,
-    q0: wp.array[float],
-    origin: wp.vec3,
-    dt: float,
-    q1: wp.array[float],
-):
-    """Each joint's :func:`end_pose` at the rates ``w.vmid``: the coordinates to ``q1``, the poses to ``w.pose1``."""
-    twists(m, w, js, je, w.S0, w.vmid)
-    for j in range(js, je):
-        c = m.joint_child[j]
-        d0 = m.joint_qd_start[j]
-        base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin)
-        v = entries(w.vmid, d0, m.joint_qd_start[j + 1] - d0)
-        w.pose1[c] = end_pose(m, j, w.pose0[c], base, w.Tw[c], v, q0, origin, dt, q1)
-
-
-@wp.kernel
-def drift_test(
-    m: EnergyTrees,
-    w: EnergyWork,
-    s: EnergySwitch,
-    lanes: int,
-    q0: wp.array[float],
-    qd0: wp.array[float],
-    body_q0: wp.array[wp.transform],
-    joint_f: wp.array[float],
-    v_hat: wp.array[float],
-    dt: float,
-    first: bool,
-):
-    """Each tree's drift test (the module docstring) on the call's first substep and while it is off, a thread a
-    tree; a tree that is on joins the on list, an actuated one stays off."""
-    t = wp.tid()
-    art = s.arts[t]
-    js = m.joint_start[art]
-    je = m.joint_start[art + 1]
-    actuated = int(0)
-    for j in range(js, je):
-        actuated = actuated | blocked(m, j, joint_f)
-    on = int(0)
-    if actuated == 0 and not first and s.latched[t] != 0:
-        on = 1
-    elif actuated == 0:
-        root = m.joint_child[js]
-        origin = wp.transform_point(body_q0[root], m.body_com[root])
-        g = tree_gravity(m, root)
-        free = floating(m, js)
-        for j in range(js, je):
-            c = m.joint_child[j]
-            w.pose0[c] = relative(body_q0[c], origin)
-        for j in range(js, je):
-            c = m.joint_child[j]
-            p = m.joint_parent[j]
-            d0 = m.joint_qd_start[j]
-            jv = columns(m, j, joint_base(m, j, parent_of(w.pose0, p), origin), q0, qd0, w.S0)
-            ja = joint_acceleration(w.S0, d0, m.joint_qd_start[j + 1] - d0, qd0, v_hat, dt)
-            V = jv
-            A = ja
-            if p >= 0:
-                V = w.Tw[p] + jv
-                A = w.Ab[p] + ja
-            elif free:
-                A = root_acceleration(jv, ja, g)
-            w.Tw[c] = V
-            w.Ab[c] = A
-        u = wp.vec3(0.0)
-        frame_acc = wp.vec3(0.0)
-        if free:
-            u, frame_acc = frame_rates(w.Tw[root], w.pose0[root])
-        drift = float(0.0)
-        energy = float(0.0)
-        for j in range(js, je):
-            c = m.joint_child[j]
-            p = m.joint_parent[j]
-            Vp = wp.spatial_vector()
-            Ap = wp.spatial_vector()
-            if p >= 0:
-                Vp = w.Tw[p]
-                Ap = w.Ab[p]
-            k = coriolis(w.Tw[c], w.Ab[c], Vp, Ap, p >= 0, u, frame_acc)
-            if p >= 0:
-                k = w.kk[p] + k
-            w.kk[c] = k
-            terms = drift_terms(m, c, w.pose0[c], w.Tw[c], w.Ab[c], k, u, frame_acc)
-            drift += terms[0]
-            energy += terms[1]
-        on = over_budget(drift, energy, dt)
-    s.latched[t] = on
-    if on != 0:
-        s.on[wp.atomic_add(s.on_count, 0, 1)] = t
-
-
-@wp.kernel
-def midpoint_step(
-    m: EnergyTrees,
-    w: EnergyWork,
-    s: EnergySwitch,
-    lanes: int,
-    units: int,
-    q0: wp.array[float],
-    qd0: wp.array[float],
-    body_q0: wp.array[wp.transform],
-    body_f: wp.array[wp.spatial_vector],
-    v_hat: wp.array[float],
-    dt: float,
-    q1: wp.array[float],
-    qd1: wp.array[float],
-    body_q1: wp.array[wp.transform],
-    body_qd1: wp.array[wp.spatial_vector],
-    cache_valid: wp.array[int],
-):
-    """The variational midpoint step (the module docstring) of each tree on the on list, a thread a tree, in sub-steps
-    from ``dt * units / UNITS``: a sub-step whose fixed point stalls is retried at half length (PhoenX's halvings); a
-    taken one ends at its end pose and exact end rates, the next one's start. ``qd1`` holds the post-row rates on
-    entry, the tree's output state on exit."""
-    i = wp.tid()
-    if i >= s.on_count[0]:
-        return
-    art = s.arts[s.on[i]]
-    js = m.joint_start[art]
-    je = m.joint_start[art + 1]
-    root = m.joint_child[js]
-    origin = wp.transform_point(body_q0[root], m.body_com[root])
-    g = tree_gravity(m, root)
-    # The start pose's columns and inertias, the factor.
-    for j in range(js, je):
-        c = m.joint_child[j]
-        w.pose0[c] = relative(body_q0[c], origin)
-    for j in range(js, je):
-        c = m.joint_child[j]
-        w.inertia[c] = body_inertia(m, c, w.pose0[c])
-        columns(m, j, joint_base(m, j, parent_of(w.pose0, m.joint_parent[j]), origin), q0, qd0, w.S0)
-    factor(m, w, js, je, w.S0)
-    # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f): the post-row momentum less the products.
-    for j in range(js, je):
-        for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-            w.vmid[d] = qd0[d] + qd1[d] - v_hat[d]
-    twists(m, w, js, je, w.S0, w.vmid)
-    for j in range(js, je):
-        c = m.joint_child[j]
-        w.Mb[c] = body_load(m, c, w.pose0[c], w.inertia[c], w.Tw[c], body_f, g, dt)
-    subtree_sums(m, w, js, je)
-    for j in range(js, je):
-        d0 = m.joint_qd_start[j]
-        n = m.joint_qd_start[j + 1] - d0
-        T = momentum(rows(w.S0, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
-        store(w.target, d0, n, T)
-    # The fixed point starts halfway between v_start = M0^-1 T (the predictor's free motion) and v_out (the restart
-    # guess ``vs``); the sub-steps start at the start coordinates (``qs``).
-    solve(m, w, js, je, w.S0, w.target, w.dx)
-    scale = float(0.0)
-    for j in range(js, je):
-        for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
-            w.qs[k] = q0[k]
-        for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-            scale += w.target[d] * w.dx[d]
-            w.vmid[d] = 0.5 * (w.dx[d] + qd1[d])
-            w.vs[d] = w.vmid[d]
-    left = int(UNITS)
-    size = int(units)
-    total = int(0)
-    while left > 0:
-        size = wp.min(size, left)
-        h = dt * float(size) / float(UNITS)
-        previous = float(3.4e38)
-        it = int(0)
-        while it < ITERATIONS:
-            end_poses(m, w, js, je, w.qs, origin, h, q1)
-            for j in range(js, je):
-                c = m.joint_child[j]
-                p = step_momentum(m, c, w.pose0[c], w.pose1[c], h)
-                w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose0[c], m.body_com[c]))
-            subtree_sums(m, w, js, je)
-            for j in range(js, je):
-                d0 = m.joint_qd_start[j]
-                n = m.joint_qd_start[j + 1] - d0
-                r = residual_of(
-                    entries(w.target, d0, n),
-                    rows(w.S0, d0, n),
-                    w.Mb[m.joint_child[j]],
-                    n,
-                    d0,
-                    m.armature,
-                    entries(w.vmid, d0, n),
-                )
-                store(w.rhs, d0, n, r)
-            residual = solve(m, w, js, je, w.S0, w.rhs, w.dx)
-            it += 1
-            if residual > previous:
-                # The residual stopped falling: the float32 floor, or a stall.
-                break
-            for j in range(js, je):
-                for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-                    w.vmid[d] = w.vmid[d] + w.dx[d]
-            previous = residual
-            if residual <= TOLERANCE * scale:
-                break
-        total += it
-        # Stopped above the float32 floor at the sub-step's length (a stall): the sub-step again at half length from
-        # the same start guess, down to dt / UNITS (taken there).
-        floor = TOLERANCE * scale
-        if previous > floor and size > 1:
-            moment = float(0.0)
-            for j in range(js, je):
-                c = m.joint_child[j]
-                x = wp.transform_point(w.pose0[c], m.body_com[c])
-                moment += m.body_mass[c] * wp.dot(x, x)
-            floor += (ROUNDING / h) * (ROUNDING / h) * moment
-        if previous > floor and size > 1:
-            size = size // 2
-            for j in range(js, je):
-                for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-                    w.vmid[d] = w.vs[d]
-        else:
-            # The sub-step's end: its poses about the end's origin (a free root's rates are its centre of mass's, which
-            # moved), each body's step momentum there, and the exact end rates M(q1) v1 = J(q1)^T p by the factor at
-            # the end pose.
-            end_poses(m, w, js, je, w.qs, origin, h, q1)
-            shift = wp.transform_point(w.pose1[root], m.body_com[root])
-            for j in range(js, je):
-                c = m.joint_child[j]
-                X1 = w.pose1[c]
-                body_q1[c] = wp.transform(wp.transform_get_translation(X1) + origin, wp.transform_get_rotation(X1))
-                p = step_momentum(m, c, w.pose0[c], X1, h)
-                w.pose1[c] = relative(X1, shift)
-                w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose1[c], m.body_com[c]))
-                w.inertia[c] = body_inertia(m, c, w.pose1[c])
-            for j in range(js, je):
-                base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin + shift)
-                columns(m, j, base, q1, qd0, w.S1)
-            factor(m, w, js, je, w.S1)
-            subtree_sums(m, w, js, je)
-            for j in range(js, je):
-                d0 = m.joint_qd_start[j]
-                n = m.joint_qd_start[j + 1] - d0
-                T = momentum(rows(w.S1, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
-                store(w.rhs, d0, n, T)
-            solve(m, w, js, je, w.S1, w.rhs, qd1)
-            left -= size
-            if left > 0:
-                # The next sub-step starts at this end: its pose, coordinates, columns and factor, its end momentum
-                # the target and its end rates the start guess.
-                origin = origin + shift
-                scale = float(0.0)
-                for j in range(js, je):
-                    c = m.joint_child[j]
-                    w.pose0[c] = w.pose1[c]
-                    for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
-                        w.qs[k] = q1[k]
-                    for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
-                        w.S0[d] = w.S1[d]
-                        w.target[d] = w.rhs[d]
-                        scale += w.rhs[d] * qd1[d]
-                        w.vmid[d] = qd1[d]
-                        w.vs[d] = qd1[d]
-    wp.atomic_add(w.iterations, 0, total)
-    for j in range(js, je):
-        c = m.joint_child[j]
-        twist = w.Tw[c]
-        body_qd1[c] = wp.spatial_vector(
-            point_velocity(twist, wp.transform_point(w.pose1[c], m.body_com[c])), wp.spatial_bottom(twist)
-        )
-    cache_valid[art] = 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1102,314 +661,810 @@ def subtree_sum(
     return total
 
 
-@wp.func
-def factor_lanes(
-    own: wp.spatial_matrix,
-    S: wp.spatial_matrix,
-    n: int,
-    d0: int,
-    parent: bool,
-    children: wp.uint32,
-    depth: int,
-    levels: int,
-    families: int,
-    lanes: int,
-    armature: wp.array[float],
-    U: wp.array[wp.spatial_vector],
-    Dinv: wp.array2d[float],
-):
-    """The tree's articulated-body factor, leaf to root: each joint's :func:`factor_step` on its inertia plus its
-    children's projected inertias."""
-    projected = own
-    for r in range(levels + 1):
-        A = from_children(own, projected, children, families, lanes)
-        if depth == levels - r:
-            projected = factor_step(A, S, n, d0, parent, armature, U, Dinv)
+# ---------------------------------------------------------------------------------------------------------------------
+# The schedules at the trees' coordinate counts
+# ---------------------------------------------------------------------------------------------------------------------
 
 
-@wp.func
-def solve_lanes(
-    f: _vec6,
-    S: wp.spatial_matrix,
-    n: int,
-    d0: int,
-    parent_lane: int,
-    children: wp.uint32,
-    depth: int,
-    levels: int,
-    families: int,
-    lanes: int,
-    U: wp.array[wp.spatial_vector],
-    Dinv: wp.array2d[float],
-):
-    """:func:`solve` a lane a joint: the joint's solution and its body's twist."""
-    Ui, Di = stored_factor(U, Dinv, d0, n)
-    carried = wp.spatial_vector()
-    reduced = _vec6(0.0)
-    for r in range(levels + 1):
-        bias = from_children(wp.spatial_vector(), carried, children, families, lanes)
-        if depth == levels - r:
-            reduced, carried = solve_up(f, bias, S, Ui, Di, n)
-    x = _vec6(0.0)
-    twist = wp.spatial_vector()
-    for level in range(levels + 1):
-        parent = lane_value(twist, wp.max(parent_lane, 0), lanes)
-        if depth == level:
-            if parent_lane < 0:
-                parent = wp.spatial_vector()
-            x = solve_down(reduced, parent, Ui, Di, n)
-            twist = joint_twist(parent, S, x, n)
-    return x, twist
+@functools.cache
+def schedule_laws(counts: tuple[int, ...]) -> tuple:
+    """The test and step of both schedules for trees whose joints hold ``counts`` coordinates (each count once, rising):
+    a joint's factor step is :func:`factor_law` at its own count (:func:`factor_at`), and its light laws (its entries,
+    columns, stored factor, solve steps, twist, momenta and sums) run their slots to the widest count, ``widest``,
+    guarded by its own. Returns the variant's key and its kernels' functions by name (serial test and step, lane test
+    and step), each a closure over ``counts``, which :func:`schedule_kernels` builds."""
+    widest = max(counts)
+    key = "_".join(str(count) for count in counts)
 
+    def law(function):
+        return wp.func(function, name=f"{function.__name__}_{key}")
 
-@wp.func
-def joint_sum(values: _vec6, n: int, joints: int, lanes: int) -> float:
-    """The sum of every joint's coordinate ``values`` in joint order (the serial loops' order), on every lane."""
-    total = float(0.0)
-    for lane in range(joints):
-        count = lane_read(n, lane, lanes)
-        for a in range(6):
-            value = lane_read(values[a], lane, lanes)
-            if a < count:
-                total += value
-    return total
+    @law
+    def entries(x: wp.array[float], d0: int, n: int) -> _vec6:
+        """A joint's ``n`` coordinates of ``x`` from ``d0``."""
+        out = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                out[a] = x[d0 + a]
+        return out
 
+    @law
+    def store(x: wp.array[float], d0: int, n: int, values: _vec6):
+        """A joint's ``n`` coordinates into ``x`` from ``d0``."""
+        for a in range(widest):
+            if a < n:
+                x[d0 + a] = values[a]
 
-@wp.func
-def end_poses_lanes(
-    m: EnergyTrees,
-    j: int,
-    pose0: wp.transform,
-    pose1: wp.transform,
-    S: wp.spatial_matrix,
-    v: _vec6,
-    n: int,
-    parent_lane: int,
-    depth: int,
-    levels: int,
-    lanes: int,
-    q0: wp.array[float],
-    origin: wp.vec3,
-    dt: float,
-    q1: wp.array[float],
-):
-    """:func:`end_poses` a lane a joint, root to leaf: the joint's body twist at ``v`` and its end pose."""
-    twist = wp.spatial_vector()
-    for level in range(levels + 1):
-        parent = lane_value(twist, wp.max(parent_lane, 0), lanes)
-        parent_pose = lane_value(pose1, wp.max(parent_lane, 0), lanes)
-        if depth == level:
-            if parent_lane < 0:
-                parent = wp.spatial_vector()
-            twist = joint_twist(parent, S, v, n)
-            pose1 = end_pose(m, j, pose0, joint_base(m, j, parent_pose, origin), twist, v, q0, origin, dt, q1)
-    return twist, pose1
+    @law
+    def rows(S: wp.array[wp.spatial_vector], d0: int, n: int) -> wp.spatial_matrix:
+        """A joint's ``n`` columns from ``d0``, as the rows of a matrix."""
+        out = wp.spatial_matrix()
+        for a in range(widest):
+            if a < n:
+                out[a] = S[d0 + a]
+        return out
 
+    @law
+    def stored_factor(U: wp.array[wp.spatial_vector], Dinv: wp.array2d[float], d0: int, n: int):
+        """A joint's stored factor: its ``U`` rows and ``D^-1``."""
+        Ui = wp.spatial_matrix()
+        Di = _mat66(0.0)
+        for a in range(widest):
+            if a < n:
+                Ui[a] = U[d0 + a]
+                for b in range(widest):
+                    Di[a, b] = Dinv[d0 + a, b]
+        return Ui, Di
 
-@wp.kernel
-def drift_test_lanes(
-    m: EnergyTrees,
-    w: EnergyWork,
-    s: EnergySwitch,
-    lanes: int,
-    q0: wp.array[float],
-    qd0: wp.array[float],
-    body_q0: wp.array[wp.transform],
-    joint_f: wp.array[float],
-    v_hat: wp.array[float],
-    dt: float,
-    first: bool,
-):
-    """:func:`drift_test` a lane a joint."""
-    thread = wp.tid()
-    t = thread // lanes
-    lane = thread - t * lanes
-    art = s.arts[t]
-    js = m.joint_start[art]
-    joints = m.joint_start[art + 1] - js
-    idle = lane >= joints
-    j = js + wp.min(lane, joints - 1)
-    flag = int(0)
-    if not idle:
-        flag = blocked(m, j, joint_f)
-    on = int(0)
-    if lane_any(flag != 0, lanes):
-        on = 0
-    elif not first and s.latched[t] != 0:
-        on = 1
-    else:
-        levels = s.levels[t]
-        depth = m.depth[j]
-        if idle:
-            depth = -1
-        pl = m.parent_lane[j]
-        root = m.joint_child[js]
-        origin = wp.transform_point(body_q0[root], m.body_com[root])
-        g = tree_gravity(m, root)
-        free = floating(m, js)
-        c = m.joint_child[j]
-        p = m.joint_parent[j]
-        pose0 = relative(body_q0[c], origin)
-        parent_pose = wp.transform_identity()
-        if p >= 0:
-            parent_pose = relative(body_q0[p], origin)
-        jv = wp.spatial_vector()
+    @law
+    def joint_acceleration(
+        S: wp.array[wp.spatial_vector], d0: int, n: int, qd0: wp.array[float], v_hat: wp.array[float], dt: float
+    ) -> wp.spatial_vector:
+        """A joint's relative acceleration at the predictor's coordinate acceleration ``(v_hat - v) / h``."""
         ja = wp.spatial_vector()
-        if not idle:
+        for a in range(widest):
+            if a < n:
+                ja = ja + S[d0 + a] * ((v_hat[d0 + a] - qd0[d0 + a]) / dt)
+        return ja
+
+    @law
+    def solve_up(f: _vec6, bias: wp.spatial_vector, S: wp.spatial_matrix, Ui: wp.spatial_matrix, Di: _mat66, n: int):
+        """A joint's leaf-to-root solve step: its reduced force against its children's carried ``bias``, and its own
+        carried bias for its parent."""
+        reduced = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                reduced[a] = f[a] - wp.dot(S[a], bias)
+        carried = bias
+        for a in range(widest):
+            if a < n:
+                gain = float(0.0)
+                for b in range(widest):
+                    if b < n:
+                        gain += Di[a, b] * reduced[b]
+                carried = carried + Ui[a] * gain
+        return reduced, carried
+
+    @law
+    def solve_down(reduced: _vec6, parent_twist: wp.spatial_vector, Ui: wp.spatial_matrix, Di: _mat66, n: int) -> _vec6:
+        """A joint's root-to-leaf solve step: its solution against its parent body's twist."""
+        rhs = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                rhs[a] = reduced[a] - wp.dot(Ui[a], parent_twist)
+        x = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                value = float(0.0)
+                for b in range(widest):
+                    if b < n:
+                        value += Di[a, b] * rhs[b]
+                x[a] = value
+        return x
+
+    @law
+    def joint_twist(parent_twist: wp.spatial_vector, S: wp.spatial_matrix, v: _vec6, n: int) -> wp.spatial_vector:
+        """A body's twist: its parent's plus its joint's columns at the rates ``v``."""
+        twist = parent_twist
+        for a in range(widest):
+            if a < n:
+                twist = twist + S[a] * v[a]
+        return twist
+
+    @law
+    def momentum(
+        S: wp.spatial_matrix, wrench: wp.spatial_vector, n: int, d0: int, armature: wp.array[float], v: _vec6
+    ) -> _vec6:
+        """A joint's generalized momentum ``S^T w + armature v`` of its subtree's momentum ``w``."""
+        out = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                out[a] = wp.dot(S[a], wrench) + armature[d0 + a] * v[a]
+        return out
+
+    @law
+    def residual_of(
+        target: _vec6,
+        S: wp.spatial_matrix,
+        wrench: wp.spatial_vector,
+        n: int,
+        d0: int,
+        armature: wp.array[float],
+        v: _vec6,
+    ) -> _vec6:
+        """A joint's fixed-point residual ``T - S^T w - armature v``."""
+        out = _vec6(0.0)
+        for a in range(widest):
+            if a < n:
+                out[a] = target[a] - wp.dot(S[a], wrench) - armature[d0 + a] * v[a]
+        return out
+
+    factor_step = factor_at(counts)
+
+    @law
+    def twists(m: EnergyTrees, w: EnergyWork, js: int, je: int, S: wp.array[wp.spatial_vector], v: wp.array[float]):
+        """Each body's twist about the origin (``w.Tw``) for the rates ``v`` with the columns ``S``."""
+        for j in range(js, je):
+            p = m.joint_parent[j]
             d0 = m.joint_qd_start[j]
-            jv = columns(m, j, joint_base(m, j, parent_pose, origin), q0, qd0, w.S0)
-            ja = joint_acceleration(w.S0, d0, m.joint_qd_start[j + 1] - d0, qd0, v_hat, dt)
-        A = ja
-        if pl < 0 and free:
-            A = root_acceleration(jv, ja, g)
-        V = from_parent(jv, jv, pl, depth, levels, lanes)
-        A = from_parent(A, ja, pl, depth, levels, lanes)
-        u = wp.vec3(0.0)
-        frame_acc = wp.vec3(0.0)
-        if free:
-            u, frame_acc = frame_rates(lane_value(V, 0, lanes), relative(body_q0[root], origin))
-        Vp = lane_value(V, wp.max(pl, 0), lanes)
-        Ap = lane_value(A, wp.max(pl, 0), lanes)
-        own = coriolis(V, A, Vp, Ap, pl >= 0, u, frame_acc)
-        k = from_parent(own, own, pl, depth, levels, lanes)
-        terms = drift_terms(m, c, pose0, V, A, k, u, frame_acc)
-        drift = float(0.0)
-        energy = float(0.0)
-        for source in range(joints):
-            drift += lane_read(terms[0], source, lanes)
-            energy += lane_read(terms[1], source, lanes)
-        on = over_budget(drift, energy, dt)
-    if lane == 0:
+            n = m.joint_qd_start[j + 1] - d0
+            parent = wp.spatial_vector()
+            if p >= 0:
+                parent = w.Tw[p]
+            w.Tw[m.joint_child[j]] = joint_twist(parent, rows(S, d0, n), entries(v, d0, n), n)
+
+    @law
+    def factor(m: EnergyTrees, w: EnergyWork, js: int, je: int, S: wp.array[wp.spatial_vector]):
+        """The tree's articulated-body factor of ``M(q) + armature`` at the pose of the columns ``S`` and ``w.inertia``."""
+        for j in range(js, je):
+            c = m.joint_child[j]
+            w.articulated[c] = w.inertia[c]
+        for r in range(je - js):
+            j = je - 1 - r
+            d0 = m.joint_qd_start[j]
+            n = m.joint_qd_start[j + 1] - d0
+            p = m.joint_parent[j]
+            A = factor_step(w.articulated[m.joint_child[j]], rows(S, d0, n), n, d0, p >= 0, m.armature, w.U, w.Dinv)
+            if p >= 0:
+                w.articulated[p] = w.articulated[p] + A
+
+    @law
+    def solve(
+        m: EnergyTrees,
+        w: EnergyWork,
+        js: int,
+        je: int,
+        S: wp.array[wp.spatial_vector],
+        f: wp.array[float],
+        x: wp.array[float],
+    ) -> float:
+        """``x = (M(q) + armature)^-1 f`` by the factor at the columns ``S``; returns ``x . f``."""
+        for j in range(js, je):
+            w.Fb[m.joint_child[j]] = wp.spatial_vector()
+        for r in range(je - js):
+            j = je - 1 - r
+            d0 = m.joint_qd_start[j]
+            n = m.joint_qd_start[j + 1] - d0
+            Ui, Di = stored_factor(w.U, w.Dinv, d0, n)
+            reduced, carried = solve_up(entries(f, d0, n), w.Fb[m.joint_child[j]], rows(S, d0, n), Ui, Di, n)
+            store(w.reduced, d0, n, reduced)
+            p = m.joint_parent[j]
+            if p >= 0:
+                w.Fb[p] = w.Fb[p] + carried
+        work = float(0.0)
+        for j in range(js, je):
+            p = m.joint_parent[j]
+            d0 = m.joint_qd_start[j]
+            n = m.joint_qd_start[j + 1] - d0
+            parent = wp.spatial_vector()
+            if p >= 0:
+                parent = w.Tw[p]
+            Ui, Di = stored_factor(w.U, w.Dinv, d0, n)
+            Sj = rows(S, d0, n)
+            value = solve_down(entries(w.reduced, d0, n), parent, Ui, Di, n)
+            store(x, d0, n, value)
+            for a in range(widest):
+                if a < n:
+                    work += value[a] * f[d0 + a]
+            w.Tw[m.joint_child[j]] = joint_twist(parent, Sj, value, n)
+        return work
+
+    @law
+    def end_poses(
+        m: EnergyTrees,
+        w: EnergyWork,
+        js: int,
+        je: int,
+        q0: wp.array[float],
+        origin: wp.vec3,
+        dt: float,
+        q1: wp.array[float],
+    ):
+        """Each joint's :func:`end_pose` at the rates ``w.vmid``: the coordinates to ``q1``, the poses to ``w.pose1``."""
+        twists(m, w, js, je, w.S0, w.vmid)
+        for j in range(js, je):
+            c = m.joint_child[j]
+            d0 = m.joint_qd_start[j]
+            base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin)
+            v = entries(w.vmid, d0, m.joint_qd_start[j + 1] - d0)
+            w.pose1[c] = end_pose(m, j, w.pose0[c], base, w.Tw[c], v, q0, origin, dt, q1)
+
+    def drift_test(
+        m: EnergyTrees,
+        w: EnergyWork,
+        s: EnergySwitch,
+        lanes: int,
+        q0: wp.array[float],
+        qd0: wp.array[float],
+        body_q0: wp.array[wp.transform],
+        joint_f: wp.array[float],
+        v_hat: wp.array[float],
+        dt: float,
+        first: bool,
+    ):
+        """Each tree's drift test (the module docstring) on the call's first substep and while it is off, a thread a
+        tree; a tree that is on joins the on list, an actuated one stays off."""
+        t = wp.tid()
+        art = s.arts[t]
+        js = m.joint_start[art]
+        je = m.joint_start[art + 1]
+        actuated = int(0)
+        for j in range(js, je):
+            actuated = actuated | blocked(m, j, joint_f)
+        on = int(0)
+        if actuated == 0 and not first and s.latched[t] != 0:
+            on = 1
+        elif actuated == 0:
+            root = m.joint_child[js]
+            origin = wp.transform_point(body_q0[root], m.body_com[root])
+            g = tree_gravity(m, root)
+            free = floating(m, js)
+            for j in range(js, je):
+                c = m.joint_child[j]
+                w.pose0[c] = relative(body_q0[c], origin)
+            for j in range(js, je):
+                c = m.joint_child[j]
+                p = m.joint_parent[j]
+                d0 = m.joint_qd_start[j]
+                jv = columns(m, j, joint_base(m, j, parent_of(w.pose0, p), origin), q0, qd0, w.S0)
+                ja = joint_acceleration(w.S0, d0, m.joint_qd_start[j + 1] - d0, qd0, v_hat, dt)
+                V = jv
+                A = ja
+                if p >= 0:
+                    V = w.Tw[p] + jv
+                    A = w.Ab[p] + ja
+                elif free:
+                    A = root_acceleration(jv, ja, g)
+                w.Tw[c] = V
+                w.Ab[c] = A
+            u = wp.vec3(0.0)
+            frame_acc = wp.vec3(0.0)
+            if free:
+                u, frame_acc = frame_rates(w.Tw[root], w.pose0[root])
+            drift = float(0.0)
+            energy = float(0.0)
+            for j in range(js, je):
+                c = m.joint_child[j]
+                p = m.joint_parent[j]
+                Vp = wp.spatial_vector()
+                Ap = wp.spatial_vector()
+                if p >= 0:
+                    Vp = w.Tw[p]
+                    Ap = w.Ab[p]
+                k = coriolis(w.Tw[c], w.Ab[c], Vp, Ap, p >= 0, u, frame_acc)
+                if p >= 0:
+                    k = w.kk[p] + k
+                w.kk[c] = k
+                terms = drift_terms(m, c, w.pose0[c], w.Tw[c], w.Ab[c], k, u, frame_acc)
+                drift += terms[0]
+                energy += terms[1]
+            on = over_budget(drift, energy, dt)
         s.latched[t] = on
         if on != 0:
             s.on[wp.atomic_add(s.on_count, 0, 1)] = t
 
-
-@wp.kernel
-def midpoint_step_lanes(
-    m: EnergyTrees,
-    w: EnergyWork,
-    s: EnergySwitch,
-    lanes: int,
-    units: int,
-    q0: wp.array[float],
-    qd0: wp.array[float],
-    body_q0: wp.array[wp.transform],
-    body_f: wp.array[wp.spatial_vector],
-    v_hat: wp.array[float],
-    dt: float,
-    q1: wp.array[float],
-    qd1: wp.array[float],
-    body_q1: wp.array[wp.transform],
-    body_qd1: wp.array[wp.spatial_vector],
-    cache_valid: wp.array[int],
-):
-    """:func:`midpoint_step` a lane a joint, its whole step only (``units`` is the serial one's): every value that
-    passes between joints by the lane group's reads, a joint's columns, factor and coordinates in its lane. A tree
-    whose fixed point stalls goes on the retry list, which the serial kernel steps in halves from ``dt / 2``."""
-    thread = wp.tid()
-    i = thread // lanes
-    lane = thread - i * lanes
-    if i >= s.on_count[0]:
-        return
-    t = s.on[i]
-    art = s.arts[t]
-    js = m.joint_start[art]
-    joints = m.joint_start[art + 1] - js
-    idle = lane >= joints
-    j = js + wp.min(lane, joints - 1)
-    d0 = m.joint_qd_start[j]
-    n = m.joint_qd_start[j + 1] - d0
-    levels = s.levels[t]
-    families = s.families[t]
-    depth = m.depth[j]
-    children = m.children[j]
-    if idle:
-        depth = -1
-        children = wp.uint32(0)
-    pl = m.parent_lane[j]
-    parent = pl >= 0
-    root = m.joint_child[js]
-    origin = wp.transform_point(body_q0[root], m.body_com[root])
-    g = tree_gravity(m, root)
-    c = m.joint_child[j]
-    p = m.joint_parent[j]
-    com = m.body_com[c]
-    # The start pose's columns and inertia, the factor.
-    pose0 = relative(body_q0[c], origin)
-    parent_pose = wp.transform_identity()
-    if p >= 0:
-        parent_pose = relative(body_q0[p], origin)
-    inertia = body_inertia(m, c, pose0)
-    if not idle:
-        columns(m, j, joint_base(m, j, parent_pose, origin), q0, qd0, w.S0)
-    S0 = rows(w.S0, d0, n)
-    factor_lanes(inertia, S0, n, d0, parent, children, depth, levels, families, lanes, m.armature, w.U, w.Dinv)
-    # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f).
-    out = entries(qd1, d0, n)
-    vmid = entries(qd0, d0, n) + out - entries(v_hat, d0, n)
-    twist = joint_twist(wp.spatial_vector(), S0, vmid, n)
-    for level in range(1, levels + 1):
-        above = lane_value(twist, wp.max(pl, 0), lanes)
-        if depth == level:
-            twist = joint_twist(above, S0, vmid, n)
-    total = subtree_sum(body_load(m, c, pose0, inertia, twist, body_f, g, dt), children, depth, levels, families, lanes)
-    target = momentum(S0, total, n, d0, m.armature, vmid)
-    # The fixed point starts halfway between v_start = M0^-1 T and v_out.
-    dx, twist = solve_lanes(target, S0, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
-    scale = joint_sum(wp.cw_mul(target, dx), n, joints, lanes)
-    vmid = 0.5 * (dx + out)
-    previous = float(3.4e38)
-    it = int(0)
-    pose1 = pose0
-    while it < ITERATIONS:
-        twist, pose1 = end_poses_lanes(m, j, pose0, pose1, S0, vmid, n, pl, depth, levels, lanes, q0, origin, dt, q1)
-        Mb = wrench_shift(step_momentum(m, c, pose0, pose1, dt), wp.transform_point(pose0, com))
-        total = subtree_sum(Mb, children, depth, levels, families, lanes)
-        rhs = residual_of(target, S0, total, n, d0, m.armature, vmid)
-        dx, twist = solve_lanes(rhs, S0, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
-        residual = joint_sum(wp.cw_mul(dx, rhs), n, joints, lanes)
-        it += 1
-        if residual > previous:
-            # The residual stopped falling: the float32 floor, or a stall.
-            break
-        vmid = vmid + dx
-        previous = residual
-        if residual <= TOLERANCE * scale:
-            break
-    if lane == 0:
-        wp.atomic_add(w.iterations, 0, it)
-    if previous > TOLERANCE * scale:
-        # Stopped above the float32 floor (a stall): the tree goes on the retry list, which the serial schedule steps
-        # in halves, and its output is left to it.
-        xc = wp.transform_point(pose0, com)
-        moment = joint_sum(_vec6(m.body_mass[c] * wp.dot(xc, xc), 0.0, 0.0, 0.0, 0.0, 0.0), 1, joints, lanes)
-        if previous > TOLERANCE * scale + (ROUNDING / dt) * (ROUNDING / dt) * moment:
-            if lane == 0:
-                w.retry[wp.atomic_add(w.retry_count, 0, 1)] = t
+    def midpoint_step(
+        m: EnergyTrees,
+        w: EnergyWork,
+        s: EnergySwitch,
+        lanes: int,
+        units: int,
+        q0: wp.array[float],
+        qd0: wp.array[float],
+        body_q0: wp.array[wp.transform],
+        body_f: wp.array[wp.spatial_vector],
+        v_hat: wp.array[float],
+        dt: float,
+        q1: wp.array[float],
+        qd1: wp.array[float],
+        body_q1: wp.array[wp.transform],
+        body_qd1: wp.array[wp.spatial_vector],
+        cache_valid: wp.array[int],
+    ):
+        """The variational midpoint step (the module docstring) of each tree on the on list, a thread a tree, in sub-steps
+        from ``dt * units / UNITS``: a sub-step whose fixed point stalls is retried at half length (PhoenX's halvings); a
+        taken one ends at its end pose and exact end rates, the next one's start. ``qd1`` holds the post-row rates on
+        entry, the tree's output state on exit."""
+        i = wp.tid()
+        if i >= s.on_count[0]:
             return
-    # The end: poses about the end's origin, each body's step momentum there, the exact end rates by the end factor.
-    twist, pose1 = end_poses_lanes(m, j, pose0, pose1, S0, vmid, n, pl, depth, levels, lanes, q0, origin, dt, q1)
-    shift = wp.transform_point(lane_value(pose1, 0, lanes), m.body_com[root])
-    if not idle:
-        body_q1[c] = wp.transform(wp.transform_get_translation(pose1) + origin, wp.transform_get_rotation(pose1))
-    moved = relative(pose1, shift)
-    Mb = wrench_shift(step_momentum(m, c, pose0, pose1, dt), wp.transform_point(moved, com))
-    parent_moved = lane_value(moved, wp.max(pl, 0), lanes)
-    if not idle:
-        columns(m, j, joint_base(m, j, parent_moved, origin + shift), q1, qd0, w.S1)
-    S1 = rows(w.S1, d0, n)
-    factor_lanes(
-        body_inertia(m, c, moved), S1, n, d0, parent, children, depth, levels, families, lanes, m.armature, w.U, w.Dinv
-    )
-    total = subtree_sum(Mb, children, depth, levels, families, lanes)
-    rhs = momentum(S1, total, n, d0, m.armature, vmid)
-    x, twist = solve_lanes(rhs, S1, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
-    if not idle:
-        store(qd1, d0, n, x)
-        body_qd1[c] = wp.spatial_vector(point_velocity(twist, wp.transform_point(moved, com)), wp.spatial_bottom(twist))
-    if lane == 0:
+        art = s.arts[s.on[i]]
+        js = m.joint_start[art]
+        je = m.joint_start[art + 1]
+        root = m.joint_child[js]
+        origin = wp.transform_point(body_q0[root], m.body_com[root])
+        g = tree_gravity(m, root)
+        # The start pose's columns and inertias, the factor.
+        for j in range(js, je):
+            c = m.joint_child[j]
+            w.pose0[c] = relative(body_q0[c], origin)
+        for j in range(js, je):
+            c = m.joint_child[j]
+            w.inertia[c] = body_inertia(m, c, w.pose0[c])
+            columns(m, j, joint_base(m, j, parent_of(w.pose0, m.joint_parent[j]), origin), q0, qd0, w.S0)
+        factor(m, w, js, je, w.S0)
+        # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f): the post-row momentum less the products.
+        for j in range(js, je):
+            for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                w.vmid[d] = qd0[d] + qd1[d] - v_hat[d]
+        twists(m, w, js, je, w.S0, w.vmid)
+        for j in range(js, je):
+            c = m.joint_child[j]
+            w.Mb[c] = body_load(m, c, w.pose0[c], w.inertia[c], w.Tw[c], body_f, g, dt)
+        subtree_sums(m, w, js, je)
+        for j in range(js, je):
+            d0 = m.joint_qd_start[j]
+            n = m.joint_qd_start[j + 1] - d0
+            T = momentum(rows(w.S0, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
+            store(w.target, d0, n, T)
+        # The fixed point starts halfway between v_start = M0^-1 T (the predictor's free motion) and v_out (the restart
+        # guess ``vs``); the sub-steps start at the start coordinates (``qs``).
+        solve(m, w, js, je, w.S0, w.target, w.dx)
+        scale = float(0.0)
+        for j in range(js, je):
+            for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
+                w.qs[k] = q0[k]
+            for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                scale += w.target[d] * w.dx[d]
+                w.vmid[d] = 0.5 * (w.dx[d] + qd1[d])
+                w.vs[d] = w.vmid[d]
+        left = int(UNITS)
+        size = int(units)
+        total = int(0)
+        while left > 0:
+            size = wp.min(size, left)
+            h = dt * float(size) / float(UNITS)
+            previous = float(3.4e38)
+            it = int(0)
+            while it < ITERATIONS:
+                end_poses(m, w, js, je, w.qs, origin, h, q1)
+                for j in range(js, je):
+                    c = m.joint_child[j]
+                    p = step_momentum(m, c, w.pose0[c], w.pose1[c], h)
+                    w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose0[c], m.body_com[c]))
+                subtree_sums(m, w, js, je)
+                for j in range(js, je):
+                    d0 = m.joint_qd_start[j]
+                    n = m.joint_qd_start[j + 1] - d0
+                    r = residual_of(
+                        entries(w.target, d0, n),
+                        rows(w.S0, d0, n),
+                        w.Mb[m.joint_child[j]],
+                        n,
+                        d0,
+                        m.armature,
+                        entries(w.vmid, d0, n),
+                    )
+                    store(w.rhs, d0, n, r)
+                residual = solve(m, w, js, je, w.S0, w.rhs, w.dx)
+                it += 1
+                if residual > previous:
+                    # The residual stopped falling: the float32 floor, or a stall.
+                    break
+                for j in range(js, je):
+                    for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                        w.vmid[d] = w.vmid[d] + w.dx[d]
+                previous = residual
+                if residual <= TOLERANCE * scale:
+                    break
+            total += it
+            # Stopped above the float32 floor at the sub-step's length (a stall): the sub-step again at half length from
+            # the same start guess, down to dt / UNITS (taken there).
+            floor = TOLERANCE * scale
+            if previous > floor and size > 1:
+                moment = float(0.0)
+                for j in range(js, je):
+                    c = m.joint_child[j]
+                    x = wp.transform_point(w.pose0[c], m.body_com[c])
+                    moment += m.body_mass[c] * wp.dot(x, x)
+                floor += (ROUNDING / h) * (ROUNDING / h) * moment
+            if previous > floor and size > 1:
+                size = size // 2
+                for j in range(js, je):
+                    for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                        w.vmid[d] = w.vs[d]
+            else:
+                # The sub-step's end: its poses about the end's origin (a free root's rates are its centre of mass's, which
+                # moved), each body's step momentum there, and the exact end rates M(q1) v1 = J(q1)^T p by the factor at
+                # the end pose.
+                end_poses(m, w, js, je, w.qs, origin, h, q1)
+                shift = wp.transform_point(w.pose1[root], m.body_com[root])
+                for j in range(js, je):
+                    c = m.joint_child[j]
+                    X1 = w.pose1[c]
+                    body_q1[c] = wp.transform(wp.transform_get_translation(X1) + origin, wp.transform_get_rotation(X1))
+                    p = step_momentum(m, c, w.pose0[c], X1, h)
+                    w.pose1[c] = relative(X1, shift)
+                    w.Mb[c] = wrench_shift(p, wp.transform_point(w.pose1[c], m.body_com[c]))
+                    w.inertia[c] = body_inertia(m, c, w.pose1[c])
+                for j in range(js, je):
+                    base = joint_base(m, j, parent_of(w.pose1, m.joint_parent[j]), origin + shift)
+                    columns(m, j, base, q1, qd0, w.S1)
+                factor(m, w, js, je, w.S1)
+                subtree_sums(m, w, js, je)
+                for j in range(js, je):
+                    d0 = m.joint_qd_start[j]
+                    n = m.joint_qd_start[j + 1] - d0
+                    T = momentum(rows(w.S1, d0, n), w.Mb[m.joint_child[j]], n, d0, m.armature, entries(w.vmid, d0, n))
+                    store(w.rhs, d0, n, T)
+                solve(m, w, js, je, w.S1, w.rhs, qd1)
+                left -= size
+                if left > 0:
+                    # The next sub-step starts at this end: its pose, coordinates, columns and factor, its end momentum
+                    # the target and its end rates the start guess.
+                    origin = origin + shift
+                    scale = float(0.0)
+                    for j in range(js, je):
+                        c = m.joint_child[j]
+                        w.pose0[c] = w.pose1[c]
+                        for k in range(m.joint_q_start[j], m.joint_q_start[j + 1]):
+                            w.qs[k] = q1[k]
+                        for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
+                            w.S0[d] = w.S1[d]
+                            w.target[d] = w.rhs[d]
+                            scale += w.rhs[d] * qd1[d]
+                            w.vmid[d] = qd1[d]
+                            w.vs[d] = qd1[d]
+        wp.atomic_add(w.iterations, 0, total)
+        for j in range(js, je):
+            c = m.joint_child[j]
+            twist = w.Tw[c]
+            body_qd1[c] = wp.spatial_vector(
+                point_velocity(twist, wp.transform_point(w.pose1[c], m.body_com[c])), wp.spatial_bottom(twist)
+            )
         cache_valid[art] = 0
+
+    @law
+    def factor_lanes(
+        own: wp.spatial_matrix,
+        S: wp.spatial_matrix,
+        n: int,
+        d0: int,
+        parent: bool,
+        children: wp.uint32,
+        depth: int,
+        levels: int,
+        families: int,
+        lanes: int,
+        armature: wp.array[float],
+        U: wp.array[wp.spatial_vector],
+        Dinv: wp.array2d[float],
+    ):
+        """The tree's articulated-body factor, leaf to root: each joint's :func:`factor_step` on its inertia plus its
+        children's projected inertias."""
+        projected = own
+        for r in range(levels + 1):
+            A = from_children(own, projected, children, families, lanes)
+            if depth == levels - r:
+                projected = factor_step(A, S, n, d0, parent, armature, U, Dinv)
+
+    @law
+    def solve_lanes(
+        f: _vec6,
+        S: wp.spatial_matrix,
+        n: int,
+        d0: int,
+        parent_lane: int,
+        children: wp.uint32,
+        depth: int,
+        levels: int,
+        families: int,
+        lanes: int,
+        U: wp.array[wp.spatial_vector],
+        Dinv: wp.array2d[float],
+    ):
+        """:func:`solve` a lane a joint: the joint's solution and its body's twist."""
+        Ui, Di = stored_factor(U, Dinv, d0, n)
+        carried = wp.spatial_vector()
+        reduced = _vec6(0.0)
+        for r in range(levels + 1):
+            bias = from_children(wp.spatial_vector(), carried, children, families, lanes)
+            if depth == levels - r:
+                reduced, carried = solve_up(f, bias, S, Ui, Di, n)
+        x = _vec6(0.0)
+        twist = wp.spatial_vector()
+        for level in range(levels + 1):
+            parent = lane_value(twist, wp.max(parent_lane, 0), lanes)
+            if depth == level:
+                if parent_lane < 0:
+                    parent = wp.spatial_vector()
+                x = solve_down(reduced, parent, Ui, Di, n)
+                twist = joint_twist(parent, S, x, n)
+        return x, twist
+
+    @law
+    def joint_sum(values: _vec6, n: int, joints: int, lanes: int) -> float:
+        """The sum of every joint's coordinate ``values`` in joint order (the serial loops' order), on every lane."""
+        total = float(0.0)
+        for lane in range(joints):
+            count = lane_read(n, lane, lanes)
+            for a in range(widest):
+                value = lane_read(values[a], lane, lanes)
+                if a < count:
+                    total += value
+        return total
+
+    @law
+    def end_poses_lanes(
+        m: EnergyTrees,
+        j: int,
+        pose0: wp.transform,
+        pose1: wp.transform,
+        S: wp.spatial_matrix,
+        v: _vec6,
+        n: int,
+        parent_lane: int,
+        depth: int,
+        levels: int,
+        lanes: int,
+        q0: wp.array[float],
+        origin: wp.vec3,
+        dt: float,
+        q1: wp.array[float],
+    ):
+        """:func:`end_poses` a lane a joint, root to leaf: the joint's body twist at ``v`` and its end pose."""
+        twist = wp.spatial_vector()
+        for level in range(levels + 1):
+            parent = lane_value(twist, wp.max(parent_lane, 0), lanes)
+            parent_pose = lane_value(pose1, wp.max(parent_lane, 0), lanes)
+            if depth == level:
+                if parent_lane < 0:
+                    parent = wp.spatial_vector()
+                twist = joint_twist(parent, S, v, n)
+                pose1 = end_pose(m, j, pose0, joint_base(m, j, parent_pose, origin), twist, v, q0, origin, dt, q1)
+        return twist, pose1
+
+    def drift_test_lanes(
+        m: EnergyTrees,
+        w: EnergyWork,
+        s: EnergySwitch,
+        lanes: int,
+        q0: wp.array[float],
+        qd0: wp.array[float],
+        body_q0: wp.array[wp.transform],
+        joint_f: wp.array[float],
+        v_hat: wp.array[float],
+        dt: float,
+        first: bool,
+    ):
+        """:func:`drift_test` a lane a joint."""
+        thread = wp.tid()
+        t = thread // lanes
+        lane = thread - t * lanes
+        art = s.arts[t]
+        js = m.joint_start[art]
+        joints = m.joint_start[art + 1] - js
+        idle = lane >= joints
+        j = js + wp.min(lane, joints - 1)
+        flag = int(0)
+        if not idle:
+            flag = blocked(m, j, joint_f)
+        on = int(0)
+        if lane_any(flag != 0, lanes):
+            on = 0
+        elif not first and s.latched[t] != 0:
+            on = 1
+        else:
+            levels = s.levels[t]
+            depth = m.depth[j]
+            if idle:
+                depth = -1
+            pl = m.parent_lane[j]
+            root = m.joint_child[js]
+            origin = wp.transform_point(body_q0[root], m.body_com[root])
+            g = tree_gravity(m, root)
+            free = floating(m, js)
+            c = m.joint_child[j]
+            p = m.joint_parent[j]
+            pose0 = relative(body_q0[c], origin)
+            parent_pose = wp.transform_identity()
+            if p >= 0:
+                parent_pose = relative(body_q0[p], origin)
+            jv = wp.spatial_vector()
+            ja = wp.spatial_vector()
+            if not idle:
+                d0 = m.joint_qd_start[j]
+                jv = columns(m, j, joint_base(m, j, parent_pose, origin), q0, qd0, w.S0)
+                ja = joint_acceleration(w.S0, d0, m.joint_qd_start[j + 1] - d0, qd0, v_hat, dt)
+            A = ja
+            if pl < 0 and free:
+                A = root_acceleration(jv, ja, g)
+            V = from_parent(jv, jv, pl, depth, levels, lanes)
+            A = from_parent(A, ja, pl, depth, levels, lanes)
+            u = wp.vec3(0.0)
+            frame_acc = wp.vec3(0.0)
+            if free:
+                u, frame_acc = frame_rates(lane_value(V, 0, lanes), relative(body_q0[root], origin))
+            Vp = lane_value(V, wp.max(pl, 0), lanes)
+            Ap = lane_value(A, wp.max(pl, 0), lanes)
+            own = coriolis(V, A, Vp, Ap, pl >= 0, u, frame_acc)
+            k = from_parent(own, own, pl, depth, levels, lanes)
+            terms = drift_terms(m, c, pose0, V, A, k, u, frame_acc)
+            drift = float(0.0)
+            energy = float(0.0)
+            for source in range(joints):
+                drift += lane_read(terms[0], source, lanes)
+                energy += lane_read(terms[1], source, lanes)
+            on = over_budget(drift, energy, dt)
+        if lane == 0:
+            s.latched[t] = on
+            if on != 0:
+                s.on[wp.atomic_add(s.on_count, 0, 1)] = t
+
+    def midpoint_step_lanes(
+        m: EnergyTrees,
+        w: EnergyWork,
+        s: EnergySwitch,
+        lanes: int,
+        units: int,
+        q0: wp.array[float],
+        qd0: wp.array[float],
+        body_q0: wp.array[wp.transform],
+        body_f: wp.array[wp.spatial_vector],
+        v_hat: wp.array[float],
+        dt: float,
+        q1: wp.array[float],
+        qd1: wp.array[float],
+        body_q1: wp.array[wp.transform],
+        body_qd1: wp.array[wp.spatial_vector],
+        cache_valid: wp.array[int],
+    ):
+        """:func:`midpoint_step` a lane a joint, its whole step only (``units`` is the serial one's): every value that
+        passes between joints by the lane group's reads, a joint's columns, factor and coordinates in its lane. A tree
+        whose fixed point stalls goes on the retry list, which the serial kernel steps in halves from ``dt / 2``."""
+        thread = wp.tid()
+        i = thread // lanes
+        lane = thread - i * lanes
+        if i >= s.on_count[0]:
+            return
+        t = s.on[i]
+        art = s.arts[t]
+        js = m.joint_start[art]
+        joints = m.joint_start[art + 1] - js
+        idle = lane >= joints
+        j = js + wp.min(lane, joints - 1)
+        d0 = m.joint_qd_start[j]
+        n = m.joint_qd_start[j + 1] - d0
+        levels = s.levels[t]
+        families = s.families[t]
+        depth = m.depth[j]
+        children = m.children[j]
+        if idle:
+            depth = -1
+            children = wp.uint32(0)
+        pl = m.parent_lane[j]
+        parent = pl >= 0
+        root = m.joint_child[js]
+        origin = wp.transform_point(body_q0[root], m.body_com[root])
+        g = tree_gravity(m, root)
+        c = m.joint_child[j]
+        p = m.joint_parent[j]
+        com = m.body_com[c]
+        # The start pose's columns and inertia, the factor.
+        pose0 = relative(body_q0[c], origin)
+        parent_pose = wp.transform_identity()
+        if p >= 0:
+            parent_pose = relative(body_q0[p], origin)
+        inertia = body_inertia(m, c, pose0)
+        if not idle:
+            columns(m, j, joint_base(m, j, parent_pose, origin), q0, qd0, w.S0)
+        S0 = rows(w.S0, d0, n)
+        factor_lanes(inertia, S0, n, d0, parent, children, depth, levels, families, lanes, m.armature, w.U, w.Dinv)
+        # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f).
+        out = entries(qd1, d0, n)
+        vmid = entries(qd0, d0, n) + out - entries(v_hat, d0, n)
+        twist = joint_twist(wp.spatial_vector(), S0, vmid, n)
+        for level in range(1, levels + 1):
+            above = lane_value(twist, wp.max(pl, 0), lanes)
+            if depth == level:
+                twist = joint_twist(above, S0, vmid, n)
+        total = subtree_sum(
+            body_load(m, c, pose0, inertia, twist, body_f, g, dt), children, depth, levels, families, lanes
+        )
+        target = momentum(S0, total, n, d0, m.armature, vmid)
+        # The fixed point starts halfway between v_start = M0^-1 T and v_out.
+        dx, twist = solve_lanes(target, S0, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
+        scale = joint_sum(wp.cw_mul(target, dx), n, joints, lanes)
+        vmid = 0.5 * (dx + out)
+        previous = float(3.4e38)
+        it = int(0)
+        pose1 = pose0
+        while it < ITERATIONS:
+            twist, pose1 = end_poses_lanes(
+                m, j, pose0, pose1, S0, vmid, n, pl, depth, levels, lanes, q0, origin, dt, q1
+            )
+            Mb = wrench_shift(step_momentum(m, c, pose0, pose1, dt), wp.transform_point(pose0, com))
+            total = subtree_sum(Mb, children, depth, levels, families, lanes)
+            rhs = residual_of(target, S0, total, n, d0, m.armature, vmid)
+            dx, twist = solve_lanes(rhs, S0, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
+            residual = joint_sum(wp.cw_mul(dx, rhs), n, joints, lanes)
+            it += 1
+            if residual > previous:
+                # The residual stopped falling: the float32 floor, or a stall.
+                break
+            vmid = vmid + dx
+            previous = residual
+            if residual <= TOLERANCE * scale:
+                break
+        if lane == 0:
+            wp.atomic_add(w.iterations, 0, it)
+        if previous > TOLERANCE * scale:
+            # Stopped above the float32 floor (a stall): the tree goes on the retry list, which the serial schedule steps
+            # in halves, and its output is left to it.
+            xc = wp.transform_point(pose0, com)
+            moment = joint_sum(_vec6(m.body_mass[c] * wp.dot(xc, xc), 0.0, 0.0, 0.0, 0.0, 0.0), 1, joints, lanes)
+            if previous > TOLERANCE * scale + (ROUNDING / dt) * (ROUNDING / dt) * moment:
+                if lane == 0:
+                    w.retry[wp.atomic_add(w.retry_count, 0, 1)] = t
+                return
+        # The end: poses about the end's origin, each body's step momentum there, the exact end rates by the end factor.
+        twist, pose1 = end_poses_lanes(m, j, pose0, pose1, S0, vmid, n, pl, depth, levels, lanes, q0, origin, dt, q1)
+        shift = wp.transform_point(lane_value(pose1, 0, lanes), m.body_com[root])
+        if not idle:
+            body_q1[c] = wp.transform(wp.transform_get_translation(pose1) + origin, wp.transform_get_rotation(pose1))
+        moved = relative(pose1, shift)
+        Mb = wrench_shift(step_momentum(m, c, pose0, pose1, dt), wp.transform_point(moved, com))
+        parent_moved = lane_value(moved, wp.max(pl, 0), lanes)
+        if not idle:
+            columns(m, j, joint_base(m, j, parent_moved, origin + shift), q1, qd0, w.S1)
+        S1 = rows(w.S1, d0, n)
+        factor_lanes(
+            body_inertia(m, c, moved),
+            S1,
+            n,
+            d0,
+            parent,
+            children,
+            depth,
+            levels,
+            families,
+            lanes,
+            m.armature,
+            w.U,
+            w.Dinv,
+        )
+        total = subtree_sum(Mb, children, depth, levels, families, lanes)
+        rhs = momentum(S1, total, n, d0, m.armature, vmid)
+        x, twist = solve_lanes(rhs, S1, n, d0, pl, children, depth, levels, families, lanes, w.U, w.Dinv)
+        if not idle:
+            store(qd1, d0, n, x)
+            body_qd1[c] = wp.spatial_vector(
+                point_velocity(twist, wp.transform_point(moved, com)), wp.spatial_bottom(twist)
+            )
+        if lane == 0:
+            cache_valid[art] = 0
+
+    kernels = (drift_test, midpoint_step, drift_test_lanes, midpoint_step_lanes)
+    return key, {kernel.__name__: kernel for kernel in kernels}
+
+
+def schedule_kernels(counts: tuple[int, ...]) -> tuple[wp.Kernel, ...]:
+    """:func:`schedule_laws`' kernels (serial test and step, lane test and step), each a module of its own compiled
+    with this module's options (its fused multiply-adds among them): one built again under equal options is the one
+    built before."""
+    key, kernels = schedule_laws(counts)
+    options = dict(wp.get_module_options(__name__))
+    return tuple(python_kernel(kernel, f"{name}_{key}", module_options=options) for name, kernel in kernels.items())
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1483,7 +1538,7 @@ class VariationalStep:
         self.device = device
         arts = eligible_trees(model)
         self.count = int(arts.size)
-        self.schedules = self.steps = ()
+        self.schedules = self.steps = self.counts = ()
         if not self.count:
             return
         bodies, dofs, joint_count = (
@@ -1548,6 +1603,10 @@ class VariationalStep:
         width = 4
         while width < joints[laned].max(initial=0):
             width *= 2
+        # The kernels at the coordinate counts the trees' joints hold.
+        held = np.concatenate([np.arange(start[art], start[art + 1]) for art in arts])
+        self.counts = tuple(int(n) for n in np.unique(np.diff(model.joint_qd_start.numpy())[held]))
+        drift_test, midpoint_step, drift_test_lanes, midpoint_step_lanes = schedule_kernels(self.counts)
         kinds = [
             k
             for k in (

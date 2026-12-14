@@ -143,6 +143,19 @@ def _audit_calls():
     yield "audit.seeded_class", kernel(audit.seeded_class), seeded, {}
 
 
+def _energy_calls():
+    """The energy-keeping step's test and step kernels at the coordinate counts of a revolute chain's trees and a pile
+    ragdoll's (variational.py): ``(name, factory, args, kwargs)``."""
+    from newton._src.solvers.feather_pgs import variational  # noqa: PLC0415
+
+    def kernel(index):
+        return lambda counts: variational.schedule_kernels(counts)[index]
+
+    for counts in ((1,), (3, 6)):
+        for index, name in enumerate(variational.schedule_laws(counts)[1]):
+            yield f"variational.{name}", kernel(index), (counts,), {}
+
+
 def _readout_calls():
     """Opt-in sweep readouts of the suite's counted sweeps: ``(name, factory, args, kwargs)``.
 
@@ -422,6 +435,7 @@ def _factory_kernels():
         _emit_tier_calls(),
         _readout_calls(),
         _audit_calls(),
+        _energy_calls(),
     ):
         try:
             kernel = factory(*args, **kwargs)

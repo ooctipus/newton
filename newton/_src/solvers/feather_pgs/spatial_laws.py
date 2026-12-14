@@ -41,7 +41,8 @@ its center of mass moved to the origin; :func:`turn_moment` is a joint's
 turns' own gyroscopic step, energy-keeping (:func:`gyroscopic_impulse`).
 
 **Joints.** :func:`joint_transform` is a joint's transform for every joint
-type, :func:`axis_transform` its one-axis case and :func:`motion_axis` one
+type, :func:`coordinate_transform` its form from coordinates held in
+registers, :func:`axis_transform` its one-axis case and :func:`motion_axis` one
 column of the motion subspace about the origin.
 
 The arithmetic of each law is the form of the held-tree kernels, the solver's
@@ -453,6 +454,62 @@ def motion_axis(anchor: wp.transform, axis: wp.vec3, angular: bool) -> wp.spatia
     return twist_transform(anchor, wp.spatial_vector(axis, wp.vec3(0.0)))
 
 
+joint_coordinates = wp.types.vector(length=6, dtype=wp.float32)
+"""A joint's coordinates (up to six), held in registers."""
+
+
+@SPATIAL.law(cuda=False)
+def coordinate_transform(
+    joint_type: int,
+    joint_axis: wp.array[wp.vec3],
+    axis_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    q: joint_coordinates,
+) -> wp.transform:
+    """Return the transform ``X_j(q)`` of a joint its coordinates move (prismatic, revolute, D6; any other type: the
+    identity) from its coordinates ``q``: :func:`joint_transform`'s law, for callers that hold the coordinates.
+
+    The rotations of two- and three-axis D6 joints come from Newton's
+    articulation helpers, which have no CUDA form, so neither has this law;
+    :func:`axis_transform` is its one-axis case for native code.
+    """
+    if joint_type == JointType.PRISMATIC:
+        return axis_transform(False, joint_axis[axis_start], q[0])
+    if joint_type == JointType.REVOLUTE:
+        return axis_transform(True, joint_axis[axis_start], q[0])
+    if joint_type == JointType.D6:
+        position = wp.vec3(0.0)
+        rotation = wp.quat_identity()
+        if lin_axis_count > 0:
+            position += joint_axis[axis_start + 0] * q[0]
+        if lin_axis_count > 1:
+            position += joint_axis[axis_start + 1] * q[1]
+        if lin_axis_count > 2:
+            position += joint_axis[axis_start + 2] * q[2]
+        ia = axis_start + lin_axis_count
+        if ang_axis_count == 1:
+            rotation = wp.quat_from_axis_angle(joint_axis[ia], q[lin_axis_count])
+        if ang_axis_count == 2:
+            rotation, _ = compute_2d_rotational_dofs(
+                joint_axis[ia + 0], joint_axis[ia + 1], q[lin_axis_count], q[lin_axis_count + 1], 0.0, 0.0
+            )
+        if ang_axis_count == 3:
+            rotation, _ = compute_3d_rotational_dofs(
+                joint_axis[ia + 0],
+                joint_axis[ia + 1],
+                joint_axis[ia + 2],
+                q[lin_axis_count],
+                q[lin_axis_count + 1],
+                q[lin_axis_count + 2],
+                0.0,
+                0.0,
+                0.0,
+            )
+        return wp.transform(position, rotation)
+    return wp.transform_identity()
+
+
 @SPATIAL.law(cuda=False)
 def joint_transform(
     joint_type: int,
@@ -463,21 +520,20 @@ def joint_transform(
     joint_q: wp.array[float],
     q_start: int,
 ) -> wp.transform:
-    """Return a joint's transform ``X_j(q)`` for every joint type.
-
-    The rotations of two- and three-axis D6 joints come from Newton's
-    articulation helpers, which have no CUDA form, so neither has this law;
-    :func:`axis_transform` is its one-axis case for native code.
-    """
-    if joint_type == JointType.PRISMATIC:
-        return axis_transform(False, joint_axis[axis_start], joint_q[q_start])
-    if joint_type == JointType.REVOLUTE:
-        return axis_transform(True, joint_axis[axis_start], joint_q[q_start])
+    """Return a joint's transform ``X_j(q)`` for every joint type: a ball's and a free joint's from their quaternion
+    (and position), every other's by :func:`coordinate_transform` from its coordinates read from ``joint_q``."""
     if joint_type == JointType.BALL:
         rotation = wp.quat(joint_q[q_start + 0], joint_q[q_start + 1], joint_q[q_start + 2], joint_q[q_start + 3])
         return wp.transform(wp.vec3(0.0), rotation)
-    if joint_type == JointType.FIXED:
-        return wp.transform_identity()
+    if joint_type == JointType.FREE or joint_type == JointType.DISTANCE:
+        position = wp.vec3(joint_q[q_start + 0], joint_q[q_start + 1], joint_q[q_start + 2])
+        rotation = wp.quat(joint_q[q_start + 3], joint_q[q_start + 4], joint_q[q_start + 5], joint_q[q_start + 6])
+        return wp.transform(position, rotation)
+    q = joint_coordinates(0.0)
+    for a in range(6):
+        if a < lin_axis_count + ang_axis_count:
+            q[a] = joint_q[q_start + a]
+    return coordinate_transform(joint_type, joint_axis, axis_start, lin_axis_count, ang_axis_count, q)
     if joint_type == JointType.FREE or joint_type == JointType.DISTANCE:
         position = wp.vec3(joint_q[q_start + 0], joint_q[q_start + 1], joint_q[q_start + 2])
         rotation = wp.quat(joint_q[q_start + 3], joint_q[q_start + 4], joint_q[q_start + 5], joint_q[q_start + 6])

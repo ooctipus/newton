@@ -109,11 +109,18 @@ def test_spatial_twins_agree(test, device):
 
 class TestSpatialLawSource(unittest.TestCase):
     def test_every_law_but_the_matrix_pack_and_joint_laws_renders(self):
-        """Native code reaches every law but the five whose consumers are Warp only."""
+        """Native code reaches every law but the six whose consumers are Warp only."""
         names = {law_source.law_signature(law).name for law in CUDA_LAWS}
         self.assertEqual(
             set(spatial_laws.SPATIAL.laws) - names,
-            {"inertia_matrix", "joint_transform", "joint_motion", "gyroscopic_impulse", "turn_moment"},
+            {
+                "inertia_matrix",
+                "coordinate_transform",
+                "joint_transform",
+                "joint_motion",
+                "gyroscopic_impulse",
+                "turn_moment",
+            },
         )
         source = spatial_laws.SPATIAL.prelude().source
         self.assertIn("return wp::transform_multiply(parent, child);", source)
