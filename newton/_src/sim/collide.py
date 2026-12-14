@@ -2739,18 +2739,27 @@ class CollisionPipeline:
                 and generic_convex_pair_work_estimate >= split_pair_count_threshold
             )
             mesh_query_cache = None
+            # The cached mesh must be a fixed shape; variant shapes are appended after the routed rows.
+            mesh_rows = np.flatnonzero(mesh_mask) if has_meshes else np.zeros(0, dtype=np.int64)
             if (
                 mesh_query_cache_margin > 0.0
                 and device.is_cuda
-                and has_meshes
-                and variant_options is None
-                and np.count_nonzero(mesh_mask) == 1
+                and len(mesh_rows) == 1
+                and mesh_rows[0] < shape_count_routed
+                and (variant_options is None or not variant_options.row_mask[mesh_rows[0]])
             ):
                 mesh_query_cache = MeshQueryCache()
-                mesh_query_cache.mesh_shape = int(np.flatnonzero(mesh_mask)[0])
+                mesh_query_cache.mesh_shape = int(mesh_rows[0])
                 mesh_query_cache.margin = mesh_query_cache_margin
-                cached_shapes = np.flatnonzero(route_mask & ~mesh_mask & ~heightfield_mask)
-                slots = np.full(shape_count, -1, dtype=np.int32)
+                cached_mask = (
+                    route_mask & ~mesh_mask[:shape_count_routed] & ~heightfield_mask[:shape_count_routed]
+                )
+                if variant_options is not None:
+                    # Variant rows change geometry at runtime; they keep querying the mesh BVH.
+                    cached_mask &= ~variant_options.row_mask
+                cached_shapes = np.flatnonzero(cached_mask)
+                # Pairs may name appended variant rows; those stay uncached.
+                slots = np.full(max(shape_count, len(mesh_mask)), -1, dtype=np.int32)
                 slots[cached_shapes] = np.arange(len(cached_shapes))
                 mesh_query_cache.shape_slots = wp.array(slots, dtype=int, device=device)
                 mesh_query_cache.lower = wp.empty(len(cached_shapes), dtype=wp.vec3, device=device)
