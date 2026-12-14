@@ -3256,6 +3256,11 @@ class NarrowPhase:
             self.triangle_pairs = (
                 wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
             )
+            # Triangle pairs whose contacts need GJK/MPR, processed after the analytic sphere pairs.
+            self.deferred_triangle_pairs = (
+                wp.zeros(max_triangle_pairs, dtype=wp.int32, device=device) if has_meshes or has_heightfields else None
+            )
+            self.deferred_triangle_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
             self.shape_pairs_mesh_plane = (
                 wp.zeros(self.max_mesh_plane_pairs, dtype=wp.vec2i, device=device) if has_meshes else None
             )
@@ -4134,33 +4139,39 @@ class NarrowPhase:
                         record_tape=False,
                     )
 
-                # Mesh/heightfield-triangle contacts → same global reducer
-                wp.launch(
-                    kernel=mesh_triangle_contacts_to_reducer_kernel,
-                    dim=self.total_num_threads,
-                    inputs=[
-                        shape_types,
-                        shape_data,
-                        shape_transform,
-                        shape_source,
-                        shape_support_data,
-                        support_lut,
-                        support_vertex_offsets,
-                        support_neighbors,
-                        shape_interior_point,
-                        shape_gap,
-                        shape_heightfield_index,
-                        heightfield_data,
-                        heightfield_elevations,
-                        self.triangle_pairs,
-                        self.triangle_pairs_count,
-                        reducer_data,
-                        self.total_num_threads,
-                    ],
-                    device=device,
-                    block_dim=self.mesh_triangle_block_dim,
-                    record_tape=False,
-                )
+                # Mesh/heightfield-triangle contacts → same global reducer. Analytic sphere pairs
+                # run first; GJK/MPR pairs follow in a compacted second pass.
+                self.deferred_triangle_pair_count.zero_()
+                for pass_index in (1, 2):
+                    wp.launch(
+                        kernel=mesh_triangle_contacts_to_reducer_kernel,
+                        dim=self.total_num_threads,
+                        inputs=[
+                            shape_types,
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            shape_support_data,
+                            support_lut,
+                            support_vertex_offsets,
+                            support_neighbors,
+                            shape_interior_point,
+                            shape_gap,
+                            shape_heightfield_index,
+                            heightfield_data,
+                            heightfield_elevations,
+                            self.triangle_pairs,
+                            self.triangle_pairs_count,
+                            reducer_data,
+                            self.total_num_threads,
+                            self.deferred_triangle_pairs,
+                            self.deferred_triangle_pair_count,
+                            pass_index,
+                        ],
+                        device=device,
+                        block_dim=self.mesh_triangle_block_dim,
+                        record_tape=False,
+                    )
             else:
                 # Direct contact processing without reduction
                 wp.launch(

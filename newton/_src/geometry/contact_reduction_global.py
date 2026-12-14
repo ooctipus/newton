@@ -3172,6 +3172,9 @@ def mesh_triangle_contacts_to_reducer_kernel(
     triangle_pairs_count: wp.array[int],
     reducer_data: GlobalContactReducerData,
     total_num_threads: int,
+    deferred: wp.array[int],
+    deferred_count: wp.array[int],
+    pass_index: int,
 ):
     """Process mesh/heightfield-triangle contacts and store them in GlobalContactReducer.
 
@@ -3179,13 +3182,20 @@ def mesh_triangle_contacts_to_reducer_kernel(
     and computes contacts using exact sphere-triangle geometry or GJK/MPR, storing results
     in the GlobalContactReducer for subsequent reduction and export.
 
-    Uses grid stride loop over triangle pairs.
+    Uses grid stride loop over triangle pairs. ``pass_index`` 0 processes every pair. Pass 1
+    processes the analytic sphere pairs and appends the others to ``deferred``, which pass 2
+    processes, so that cheap pairs do not wait in warps with GJK/MPR lanes.
     """
     tid = wp.tid()
 
     num_triangle_pairs = triangle_pairs_count[0]
+    if pass_index == 2:
+        num_triangle_pairs = wp.min(deferred_count[0], deferred.shape[0])
 
-    for i in range(tid, num_triangle_pairs, total_num_threads):
+    for k in range(tid, num_triangle_pairs, total_num_threads):
+        i = k
+        if pass_index == 2:
+            i = deferred[k]
         if i >= triangle_pairs.shape[0]:
             break
 
@@ -3195,6 +3205,11 @@ def mesh_triangle_contacts_to_reducer_kernel(
         tri_idx = triple[2]
 
         type_a = shape_types[shape_a]
+        if pass_index == 1 and (shape_types[shape_b] != GeoType.SPHERE or type_a == GeoType.HFIELD):
+            slot = wp.atomic_add(deferred_count, 0, 1)
+            if slot < deferred.shape[0]:
+                deferred[slot] = i
+                continue
 
         if type_a == GeoType.HFIELD:
             # Heightfield triangle
