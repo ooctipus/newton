@@ -1028,13 +1028,10 @@ class TreeFactor:
         next step's geometry where the clock refreshes it)."""
         self.held.finish(state_in, self, state_out, dt)
 
-    def drift_test(self, state_in, control, dt: float, v_hat: wp.array, first: bool) -> None:
-        """The energy-keeping step's drift test of every eligible tree (:mod:`.variational`), after the predictor;
-        ``first``: the step call's first substep, where the switch decides afresh."""
+    def keep_energy(self, state_in, state_out, control, dt: float, v_hat: wp.array, first: bool) -> None:
+        """The energy-keeping step (:mod:`.variational`), after the finish: every eligible tree's drift test, then the
+        step of the trees it turned on; ``first``: the step call's first substep, where the switch decides afresh."""
         self.variational.test(state_in, control, dt, v_hat, first)
-
-    def keep_energy(self, state_in, state_out, dt: float, v_hat: wp.array) -> None:
-        """The energy-keeping step of the trees the drift test turned on (:mod:`.variational`), after the finish."""
         self.variational.step(self, state_in, state_out, dt, v_hat)
 
     # ---------------------------------------------------------------------------------------------------------------

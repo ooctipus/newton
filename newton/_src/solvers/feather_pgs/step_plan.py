@@ -617,18 +617,8 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
     )
     build = () if colored is None else (colored, "build", *attrgetter(*built.split())(placement), ROWS_HELD)
 
-    # The energy-keeping step (variational.py): its drift test beside the rows from the prediction on, its step after
-    # the finish, where the model holds a tree it may take.
+    # The energy-keeping step (variational.py) after the finish, where the model holds a tree it may take.
     variational = articulated and factor.variational.count > 0
-    beside_test = factor.variational.beside
-    drift_test = (
-        ((STEP, "beside", beside_test, factor, "drift_test", STATE_IN, CONTROL, DT, v_hat, FIRST),)
-        if variational
-        else ()
-    )
-    keep_energy = (
-        ((beside_test, "join"), (factor, "keep_energy", STATE_IN, STATE_OUT, DT, v_hat)) if variational else ()
-    )
 
     # Each row a stage: (group, name, predicate, *calls), a group its NVTX name (or none) and its predicate.
     call, dynamics = (None, True), (None, articulated)
@@ -673,9 +663,6 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (s3, "join_turn_forces", turning, (factor.turn_beside, "join")),
         (s3, "predict", True, (factor, "predict", STATE_IN, CONTROL, DT)),
         (s3, "damp_spin", options.angular_damping != 0.0, (factor, "damp_spin", DT, v_hat)),
-        # The energy-keeping step's drift test reads the input state and v_hat alone: it runs beside the rows and the
-        # sweeps, joined before the step after the finish.
-        (s3, "drift_test", variational, *drift_test),
         (s3, "free_body_bases", regions, (STEP, "beside", bases, sweep.regions, "bases", v_hat, CONTACTS)),
         (dynamics, "snapshots", "snapshots" in diagnostics, *snapshots),
         (dynamics, "wait_for_collision", not particles, (STEP, "wait_for_collision", device)),
@@ -749,8 +736,9 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         (dynamics, "audit_step", "audit" in diagnostics, (solver._audit, "launch")),
         # Stage 7: the finish (qdd, integration, publication), the carry the next step reads, the leave.
         (s7, "finish", True, (factor, "finish", STATE_IN, STATE_OUT, DT)),
-        # The trees the drift test turned on take the energy-keeping step on the published state (variational.py).
-        (s7, "keep_energy", variational, *keep_energy),
+        # Each eligible tree's drift test, and the trees it turned on take the energy-keeping step on the published
+        # state (variational.py).
+        (s7, "keep_energy", variational, (factor, "keep_energy", STATE_IN, STATE_OUT, CONTROL, DT, v_hat, FIRST)),
         (s7, "publish_prescribed", factor.prescribes, (factor, "publish_prescribed", STATE_OUT)),
         # Each tree's quiet substeps, once a step: from the published velocities and the last substep's contact forces.
         (s7, "rest_test", rest is not None, (rest, "test", STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT)),
