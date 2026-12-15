@@ -460,6 +460,41 @@ class TestVariational(unittest.TestCase):
                 for on in calls:
                     self.assertEqual(on, sorted(on))
 
+    def test_kept_factor_is_the_formed_one(self):
+        """A tree on at the call's substep before starts its step from the end factor its last step stored at this
+        pose: one call of the spinning ragdoll steps as with every start factor formed, to the step's own rounding
+        (the two part no farther than 4x the formed step parts from itself under a 1e-7 relative nudge of its start
+        rates)."""
+        test = variational.VariationalStep.test
+
+        def formed(step, *args):
+            test(step, *args)
+            kept.append(int(step.work.kept.numpy().max()))
+            step.work.kept.zero_()
+
+        for device in _devices():
+            with self.subTest(device=device):
+                runs = []
+                for patch, nudge in ((test, 0.0), (formed, 0.0), (formed, 1.0e-7)):
+                    model = _ragdoll(device)
+                    state = _spinning(model, 102.0)
+                    if nudge:
+                        qd = state.joint_qd.numpy()
+                        qd *= 1.0 + nudge * np.random.default_rng(7).uniform(-1.0, 1.0, size=qd.shape)
+                        state.joint_qd.assign(qd)
+                        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=8)
+                    kept, out = [], model.state()
+                    with mock.patch.object(variational.VariationalStep, "test", patch):
+                        solver.step(state, out, model.control(), None, 1.0 / 60.0)
+                    if patch is formed:
+                        self.assertEqual(kept, [0] + [1] * 7)
+                    runs.append(out.joint_qd.numpy())
+                kept_part = np.abs(runs[0] - runs[1]).max()
+                nudge_part = np.abs(runs[2] - runs[1]).max()
+                self.assertGreater(nudge_part, 0.0)
+                self.assertLessEqual(kept_part, 4.0 * nudge_part)
+
     def test_kernels_follow_the_trees_counts(self):
         """The test and the step are built at the coordinate counts the eligible trees' joints hold (their light laws
         to the widest): a pile ragdoll's at 3 (its balls) and 6 (its free root), a revolute chain's at 1."""
@@ -480,9 +515,9 @@ class TestVariational(unittest.TestCase):
 
     def test_lane_schedule_is_the_serial_one(self):
         """On CUDA a tree up to a warp's joints takes the lane schedule (a lane a joint), the serial schedule's
-        arithmetic: with fused multiply-adds off the two step the spinning pile ragdoll, the seven-link arm, a 32-link
-        chain and the arm's stalled substep (the lane tree retried by the serial kernel) bit for bit, their switches
-        equal in every substep."""
+        arithmetic: with fused multiply-adds off the two step the spinning pile ragdoll, eight ragdolls (several trees a
+        warp, some resting, the spinning ones' factors kept), the seven-link arm, a 32-link chain and the arm's stalled
+        substep (the lane tree retried by the serial kernel) bit for bit, their switches equal in every substep."""
         if not wp.is_cuda_available():
             self.skipTest("the lane schedule runs on CUDA")
         test = variational.VariationalStep.test
@@ -495,11 +530,17 @@ class TestVariational(unittest.TestCase):
             model = _ragdoll(device)
             return model, _spinning(model, 102.0)
 
+        def ragdolls(device):
+            # Several trees a warp, the resting ones off and the spinning ones on (kept after a call's first substep).
+            model = _ragdoll(device, 8)
+            return model, _spinning(model, np.array((100.0, 0.0, 101.0, 102.0, 0.0, 103.0, 0.0, 104.0)))
+
         fused = wp.get_module_options(variational).get("fuse_fp", True)
         wp.set_module_options({"fuse_fp": False}, variational)
         try:
             scenes = (
                 ("ragdoll", ragdoll, 20, 8, 1.0 / 60.0),
+                ("ragdolls", ragdolls, 20, 8, 1.0 / 60.0),
                 ("arm", _arm, 20, 8, 1.0 / 60.0),
                 ("chain", lambda d: _arm(d, 32, 1.0), 20, 8, 1.0 / 60.0),
                 ("stall", _stalled, 1, 1, 1.0 / 240.0),

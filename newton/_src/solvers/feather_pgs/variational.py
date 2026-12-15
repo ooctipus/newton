@@ -28,7 +28,8 @@ crossing loses little, the explicit step's error going as the square of its turn
 **The step** (PhoenX's ``_midpoint_momentum_step``): the target momentum is the published post-row momentum at the
 start pose with the predictor's explicit products taken out, ``T = M(q0) (v + v_out - v_hat) + h J^T (G + f)``;
 the fixed point ``J(q0)^T p(q0, q1(v_mid)) = T`` (each body's secant linear and geodesic midpoint angular
-momentum) is solved by the tree's articulated-body factor at the start pose from halfway between ``M^-1 T`` and
+momentum) is solved by the tree's articulated-body factor at the start pose (a tree on at the call's substep before
+starts from the end factor its last step stored at this pose: one factor a pose) from halfway between ``M^-1 T`` and
 ``v_out``; it stops at PhoenX's tolerance or where the residual stops falling. A fixed point that stops above its
 float32 floor (:data:`ROUNDING`) stalled: no solution lies near its start, the step being too long for the tree's
 turning (a seven-link arm at ~0.6 rad a substep gains 10% in that one substep if it is taken). Such a step is retried
@@ -155,7 +156,8 @@ class EnergySwitch:
 @wp.struct
 class EnergyWork:
     """Each body's and coordinate's scratch (a tree's own entries; the lane schedule keeps only its columns and
-    factor here), the step's iterations, and the lane schedule's stalled trees (the retry list and its count)."""
+    factor here), the step's iterations, the lane schedule's stalled trees (the retry list and its count), and each
+    articulation's kept factor (1: its step starts from the factor stored at this pose)."""
 
     pose0: wp.array[wp.transform]
     pose1: wp.array[wp.transform]
@@ -180,6 +182,7 @@ class EnergyWork:
     iterations: wp.array[int]
     retry: wp.array[int]
     retry_count: wp.array[int]
+    kept: wp.array[int]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -400,24 +403,28 @@ def over_budget(drift: float, energy: float, dt: float) -> int:
 
 @wp.func
 def remembered(s: EnergySwitch, t: int, over: int, first: bool):
-    """A tree's switch and its call's memory from its drift now (``over``, :func:`over_budget`): on where it was on
-    earlier in the call or is past the budget now, and on a call's first substep where it was past the budget at some
-    substep of the last call; the memory restarts there and gathers the call's substeps after."""
+    """A tree's switch, its call's memory and whether its factor is kept, from its drift now (``over``,
+    :func:`over_budget`): on where it was on earlier in the call or is past the budget now, and on a call's first
+    substep where it was past the budget at some substep of the last call; the memory restarts there and gathers the
+    call's substeps after. A tree on at the call's substep before is on now, and its step stored its end factor at this
+    pose: kept, its step starts from it."""
     if first:
-        return over | s.over[t], over
-    return s.latched[t] | over, over | s.over[t]
+        return over | s.over[t], over, 0
+    return s.latched[t] | over, over | s.over[t], s.latched[t]
 
 
 @functools.cache
 def factor_law(count: int):
     """A joint's step of the articulated-body factor of ``M(q) + armature``, written once with its coordinate count
     ``count`` a constant (``n``, a joint law's count, is ``count`` here): from its articulated inertia ``A`` its
-    ``U = A S`` and ``D^-1`` (stored), and below a parent its projected inertia ``A - U D^-1 U^T`` (returned; a root
-    has none to pass, a fixed joint passes ``A``). ``D^-1`` is the Cholesky inverse of ``D = S^T U + armature``."""
+    ``U = A S`` and ``D^-1`` (stored), and below a parent its projected inertia ``A - U W^T``, ``W = U D^-1``
+    (returned; a root has none to pass, a fixed joint passes ``A``). ``D^-1`` is the Cholesky inverse of
+    ``D = S^T U + armature``, one reciprocal a pivot."""
 
     @wp.func(name=f"invert_{count}")
     def invert(matrix: _mat66) -> _mat66:
         factor = _mat66(0.0)
+        recip = _vec6(0.0)
         for row in range(count):
             for col in range(count):
                 if col <= row:
@@ -427,8 +434,9 @@ def factor_law(count: int):
                             value -= factor[row, inner] * factor[col, inner]
                     if row == col:
                         factor[row, col] = wp.sqrt(wp.max(value, 1.0e-20))
+                        recip[row] = 1.0 / factor[row, col]
                     else:
-                        factor[row, col] = value / factor[col, col]
+                        factor[row, col] = value * recip[col]
         inverse = _mat66(0.0)
         for column in range(count):
             forward = _vec6(0.0)
@@ -440,14 +448,14 @@ def factor_law(count: int):
                 for col in range(count):
                     if col < row:
                         value -= factor[row, col] * forward[col]
-                forward[row] = value / factor[row, row]
+                forward[row] = value * recip[row]
             for reverse in range(count):
                 row = count - 1 - reverse
                 value = forward[row]
                 for col in range(count):
                     if col > row:
                         value -= factor[col, row] * solution[col]
-                solution[row] = value / factor[row, row]
+                solution[row] = value * recip[row]
             for row in range(count):
                 inverse[row, column] = solution[row]
         return inverse
@@ -478,8 +486,10 @@ def factor_law(count: int):
                 Dinv[d0 + a, b] = Di[a, b]
         if parent:
             for a in range(count):
+                W = wp.spatial_vector()
                 for b in range(count):
-                    A = A - Di[a, b] * wp.outer(Ui[a], Ui[b])
+                    W = W + Di[a, b] * Ui[b]
+                A = A - wp.outer(Ui[a], W)
         return A
 
     return factor_step
@@ -931,10 +941,10 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
             actuated = actuated | blocked(m, j, joint_f)
         on = int(0)
         over = int(0)
+        kept = int(0)
         if actuated == 0 and not first and s.over[t] != 0:
-            # Past the budget at a substep of this call already: on to the call's end, and its memory set.
-            on = 1
-            over = 1
+            # Past the budget at a substep of this call already: on to the call's end, no measurement.
+            on, over, kept = remembered(s, t, 1, first)
         elif actuated == 0:
             root = m.joint_child[js]
             origin = wp.transform_point(body_q0[root], m.body_com[root])
@@ -979,9 +989,10 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
                 terms = drift_terms(m, c, w.pose0[c], w.Tw[c], w.Ab[c], k, u, frame_acc)
                 drift += terms[0]
                 energy += terms[1]
-            on, over = remembered(s, t, over_budget(drift, energy, dt), first)
+            on, over, kept = remembered(s, t, over_budget(drift, energy, dt), first)
         s.over[t] = over
         s.latched[t] = on
+        w.kept[art] = kept
         if on != 0:
             s.on[wp.atomic_add(s.on_count, 0, 1)] = t
 
@@ -1016,7 +1027,7 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         root = m.joint_child[js]
         origin = wp.transform_point(body_q0[root], m.body_com[root])
         g = tree_gravity(m, root)
-        # The start pose's columns and inertias, the factor.
+        # The start pose's columns and inertias, the factor (kept: the last substep's end factor, at this pose).
         for j in range(js, je):
             c = m.joint_child[j]
             w.pose0[c] = relative(body_q0[c], origin)
@@ -1024,7 +1035,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
             c = m.joint_child[j]
             w.inertia[c] = body_inertia(m, c, w.pose0[c])
             columns(m, j, joint_base(m, j, parent_of(w.pose0, m.joint_parent[j]), origin), q0, qd0, w.S0)
-        factor(m, w, js, je, w.S0)
+        if w.kept[art] == 0:
+            factor(m, w, js, je, w.S0)
         # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f): the post-row momentum less the products.
         for j in range(js, je):
             for d in range(m.joint_qd_start[j], m.joint_qd_start[j + 1]):
@@ -1283,10 +1295,10 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
             flag = blocked(m, j, joint_f)
         on = int(0)
         over = int(0)
+        kept = int(0)
         actuated = lane_any(flag != 0, lanes)
         if not actuated and not first and s.over[t] != 0:
-            on = 1
-            over = 1
+            on, over, kept = remembered(s, t, 1, first)
         elif not actuated:
             levels = s.levels[t]
             depth = m.depth[j]
@@ -1328,10 +1340,11 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
             for source in range(joints):
                 drift += lane_read(terms[0], source, lanes)
                 energy += lane_read(terms[1], source, lanes)
-            on, over = remembered(s, t, over_budget(drift, energy, dt), first)
+            on, over, kept = remembered(s, t, over_budget(drift, energy, dt), first)
         if lane == 0:
             s.over[t] = over
             s.latched[t] = on
+            w.kept[art] = kept
             if on != 0:
                 s.on[wp.atomic_add(s.on_count, 0, 1)] = t
 
@@ -1384,7 +1397,7 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         c = m.joint_child[j]
         p = m.joint_parent[j]
         com = m.body_com[c]
-        # The start pose's columns and inertia, the factor.
+        # The start pose's columns and inertia, the factor (kept: the last substep's end factor, at this pose).
         pose0 = relative(body_q0[c], origin)
         parent_pose = wp.transform_identity()
         if p >= 0:
@@ -1393,7 +1406,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         if not idle:
             columns(m, j, joint_base(m, j, parent_pose, origin), q0, qd0, w.S0)
         S0 = rows(w.S0, d0, n)
-        factor_lanes(inertia, S0, n, d0, parent, children, depth, levels, families, lanes, m.armature, w.U, w.Dinv)
+        if w.kept[art] == 0:
+            factor_lanes(inertia, S0, n, d0, parent, children, depth, levels, families, lanes, m.armature, w.U, w.Dinv)
         # The target T = M0 (v + v_out - v_hat) + h J0^T (G + f).
         out = entries(qd1, d0, n)
         vmid = entries(qd0, d0, n) + out - entries(v_hat, d0, n)
@@ -1619,6 +1633,7 @@ class VariationalStep:
         w.reduced, w.target, w.vmid, w.rhs, w.dx, w.vs = (z(dofs, wp.float32) for _ in range(6))
         w.qs = z(max(1, int(model.joint_coord_count)), wp.float32)
         w.iterations = z(1, wp.int32)
+        w.kept = z(max(1, int(model.articulation_count)), wp.int32)
         self.trees, self.work = m, w
         # A tree up to a warp's joints takes the lane schedule on CUDA, four trees a warp at least; the others, and
         # every tree on the CPU, the serial one.

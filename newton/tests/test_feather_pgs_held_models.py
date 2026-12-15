@@ -167,18 +167,26 @@ class TestHeldModels(unittest.TestCase):
 
     def test_substeps_without_contacts_hold_no_rows(self):
         """Step a seven-link chain without contacts at eight substeps a frame, which hold the contact rows between
-        collisions: with no contacts there is nothing to hold, and the frame equals eight frames of one substep."""
+        collisions: with no contacts there is nothing to hold, and the frame steps as eight frames of one substep, to
+        the step's own rounding (the two part no farther than 4x the eight-substep run parts from itself under a 1e-7
+        relative nudge of its start rates; a tree on through a call keeps its energy step's factor, a one-substep call
+        forms it)."""
         for device in _devices():
             with self.subTest(device=device):
                 builder = newton.ModelBuilder()
                 _chain(builder, 7, 0.0)
                 model = builder.finalize(device=device)
-                held, alone = (SolverFeatherPGS(model, pgs_iterations=4, substeps=n) for n in (8, 1))
+                held, alone, nudged = (SolverFeatherPGS(model, pgs_iterations=4, substeps=n) for n in (8, 1, 8))
                 states = []
-                for solver, frames, dt in ((held, 4, 1.0 / 60.0), (alone, 32, 1.0 / 480.0)):
+                for solver, frames, dt, nudge in (
+                    (held, 4, 1.0 / 60.0, 0.0),
+                    (alone, 32, 1.0 / 480.0, 0.0),
+                    (nudged, 4, 1.0 / 60.0, 1.0e-7),
+                ):
                     state, out, control = model.state(), model.state(), model.control()
                     qd = state.joint_qd.numpy()
                     qd[:] = 3.0
+                    qd *= 1.0 + nudge * np.random.default_rng(7).uniform(-1.0, 1.0, size=qd.shape)
                     state.joint_qd.assign(qd)
                     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
                     for _ in range(frames):
@@ -187,8 +195,10 @@ class TestHeldModels(unittest.TestCase):
                         state, out = out, state
                     states.append(state)
                 self.assertTrue(np.isfinite(states[0].joint_qd.numpy()).all())
-                np.testing.assert_allclose(states[0].joint_q.numpy(), states[1].joint_q.numpy(), atol=1e-4)
-                np.testing.assert_allclose(states[0].joint_qd.numpy(), states[1].joint_qd.numpy(), atol=1e-3)
+                for name in ("joint_q", "joint_qd"):
+                    run, one, spread = (getattr(s, name).numpy() for s in states)
+                    self.assertGreater(np.abs(spread - run).max(), 0.0)
+                    self.assertLessEqual(np.abs(one - run).max(), 4.0 * np.abs(spread - run).max())
 
     def test_particles_fall_beside_the_tree(self):
         """Integrate particles beside the held tree, which keeps its own trajectory."""
