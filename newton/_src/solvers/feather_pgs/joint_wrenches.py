@@ -22,7 +22,7 @@ import warp as wp
 
 from ...sim import JointType
 from ...sim.articulation import eval_fk
-from .contact_input import ContactInput, contact_frame
+from .contact_input import ContactInput, formed_contact_frame
 from .contact_laws import CONTACT_SPIN_ROW, contact_row_frame
 from .friction_patches import PatchRowLaw
 from .spatial_laws import weight_fraction
@@ -64,7 +64,7 @@ def contact_row_wrenches(
     acc: wp.array[wp.spatial_vector],
 ):
     """Each contact's rows' wrenches on its two bodies, as the one writer formed the rows (:func:`.contact_input.
-    contact_frame`, :func:`.contact_laws.contact_row_frame`): ``+lambda`` along a row's direction on body a, its
+    formed_contact_frame`, :func:`.contact_laws.contact_row_frame`): ``+lambda`` along a row's direction on body a, its
     opposite on body b; the spin row a torque about the normal."""
     c = wp.tid()
     if c >= data.count[0]:
@@ -72,7 +72,8 @@ def contact_row_wrenches(
     slot = data.slot[c]
     if slot < 0 or data.path[c] < 0:
         return
-    frame = contact_frame(data, law, c)
+    # The step's input poses (``data``): its own front end, not the one admission kept at a substep's.
+    frame = formed_contact_frame(data, law.patches, c)
     line = data.first[data.world[c]]
     for row in range(wp.min(data.slots_needed[c], 4)):
         impulse = impulses[line, slot + row] * inv_dt

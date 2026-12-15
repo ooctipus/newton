@@ -23,9 +23,14 @@ D6 ragdolls follows the pile of ball-jointed ones.
 
 Joint reaction wrenches (Newton's ``BODY_PARENT_F`` observable): a hinge carries a hanging bob's weight, a released
 level rod's pivot a quarter of its weight, and a fixed platform its own weight and that of a box resting on it.
+
+A contact's front end, formed once a substep by admission (``row_slots``) and kept for every later reader
+(``contact_input.contact_frame``): on a pile of figures, free boxes and a compliant ball, the kept front end is the
+one formed at the writer's poses, bit for bit with fused multiply-adds off, on substeps that form and that hold rows.
 """
 
 import itertools
+import sys
 import unittest
 from unittest import mock
 
@@ -33,8 +38,13 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.feather_pgs import row_slots, sweep, sweep_routes
+from newton._src.solvers.feather_pgs import row_slots, sweep, sweep_routes, walk_rows
+from newton._src.solvers.feather_pgs.contact_input import ContactInput, contact_frame, formed_contact_frame
+from newton._src.solvers.feather_pgs.contact_input import bind as bind_contact_input
+from newton._src.solvers.feather_pgs.contact_laws import contact_geometry
+from newton._src.solvers.feather_pgs.friction_patches import PatchRowLaw, patch_row_law
 from newton._src.solvers.feather_pgs.row_metadata import fixed_quad, record_views, record_words, split_word
+from newton._src.solvers.feather_pgs.rows import RowLaws
 from newton.tests import feather_pgs_scenes as scenes
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -981,6 +991,167 @@ class TestFeatherPGSJointWrenches(unittest.TestCase):
     pass
 
 
+@wp.kernel(enable_backward=False)
+def _front_ends(
+    data: ContactInput,
+    law: PatchRowLaw,
+    kept: wp.array2d[wp.float32],
+    formed: wp.array2d[wp.float32],
+    bodies: wp.array[wp.vec4i],
+    turned: wp.array[wp.int32],
+):
+    """Each contact's kept front end and the one formed at the bound poses, as words, and whether its rows act along
+    its region's normal where its own differs."""
+    c = wp.tid()
+    if c >= data.count[0]:
+        return
+    a = contact_frame(data, law, c)
+    b = formed_contact_frame(data, law.patches, c)
+    for k in range(3):
+        kept[c, k] = a.normal[k]
+        kept[c, 3 + k] = a.point[k]
+        kept[c, 6 + k] = a.tangent0[k]
+        kept[c, 9 + k] = a.tangent1[k]
+        kept[c, 12 + k] = a.friction_point[k]
+        formed[c, k] = b.normal[k]
+        formed[c, 3 + k] = b.point[k]
+        formed[c, 6 + k] = b.tangent0[k]
+        formed[c, 9 + k] = b.tangent1[k]
+        formed[c, 12 + k] = b.friction_point[k]
+    kept[c, 15] = a.phi
+    kept[c, 16] = a.rounding
+    formed[c, 15] = b.phi
+    formed[c, 16] = b.rounding
+    bodies[c] = wp.vec4i(a.body_a, a.body_b, b.body_a, b.body_b)
+    _a, _b, own, _point, _phi, _rounding = contact_geometry(
+        c,
+        data.shape0,
+        data.shape1,
+        data.point0,
+        data.point1,
+        data.normal,
+        data.margin0,
+        data.margin1,
+        data.shape_body,
+        data.body_q,
+        data.point_share[c],
+    )
+    turned[c] = wp.where(own[0] != b.normal[0] or own[1] != b.normal[1] or own[2] != b.normal[2], 1, 0)
+
+
+def test_kept_front_end_is_the_formed_one(test, device):
+    """Two layers of figures on ball joints (a tree each), free boxes dropped onto them and a ball whose contacts are
+    compliant, a collision pass a step of eight substeps (its later substeps hold rows, step_plan.row_life): before every launch of the one writer, every contact with rows
+    reads the front end admission kept (``contact_frame``) bit for bit as it would form it at the writer's poses
+    (``formed_contact_frame``), with fused multiply-adds off where both are formed; on substeps that form rows and that
+    hold them, on dense and free-body rows, some acting along a region's normal other than their own."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_G))
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
+    for figure in range(4):
+        offset = np.array([0.35 * (figure % 2), 0.1 * figure, 1.4 * (figure // 2)])
+        cfg = newton.ModelBuilder.ShapeConfig(mu=_MU, collision_group=-(figure + 1))
+        bodies = []
+        for _name, centre, half in _FIGURE:
+            bodies.append(builder.add_link(xform=wp.transform(wp.vec3(*np.add(centre, offset)), wp.quat_identity())))
+            builder.add_shape_box(bodies[-1], hx=half[0], hy=half[1], hz=half[2], cfg=cfg)
+        for limb, pivot in _PIVOTS:
+            builder.add_joint_ball(
+                bodies[0],
+                bodies[limb],
+                parent_xform=wp.transform(wp.vec3(*np.subtract(pivot, _FIGURE[0][1])), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*np.subtract(pivot, _FIGURE[limb][1])), wp.quat_identity()),
+            )
+    tilt = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.4)
+    for k in range(4):
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.15 * k - 0.1, 0.25, 3.2 + 0.3 * k), tilt))
+        builder.add_shape_box(box, hx=_HALF, hy=_HALF, hz=_HALF, cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
+    # A stack of free boxes, each set down turned on the one below: the regions of a free pair rock with their surfaces.
+    for k in range(3):
+        turn = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.5, 0.0)), 0.2 * k)
+        box = builder.add_body(xform=wp.transform(wp.vec3(2.0 + 0.04 * k, 0.0, _HALF + 0.3 * k), turn))
+        builder.add_shape_box(box, hx=_HALF, hy=_HALF, hz=_HALF, cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
+    # A free ridge of two boxes on one body, each side 0.02 rad off level, and a plank across it: the plank's contacts
+    # on both sides form one region, whose members act along its carrier's normal.
+    ridge = builder.add_body(xform=wp.transform(wp.vec3(3.0, 0.0, 0.06), wp.quat_identity()))
+    for side in (-1.0, 1.0):
+        slope = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -0.02 * side)
+        builder.add_shape_box(ridge, xform=wp.transform(wp.vec3(0.19 * side, 0.0, 0.0), slope), hx=0.2, hy=0.2, hz=0.05)
+    plank = builder.add_body(xform=wp.transform(wp.vec3(3.0, 0.0, 0.2), wp.quat_identity()))
+    builder.add_shape_box(plank, hx=0.35, hy=0.15, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
+    ball = builder.add_body(xform=wp.transform(wp.vec3(0.6, -0.3, 0.3), wp.quat_identity()))
+    soft = builder.add_shape_sphere(ball, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(mu=_MU))
+    model = builder.finalize(device=device, skip_validation_joints=True)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    capacity = contacts.rigid_contact_shape0.shape[0]
+    for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
+        setattr(contacts, name, wp.zeros(capacity, dtype=float, device=device))
+    kept = wp.zeros((capacity, 17), dtype=wp.float32, device=device)
+    formed = wp.zeros_like(kept)
+    ids = wp.zeros(capacity, dtype=wp.vec4i, device=device)
+    turned = wp.zeros(capacity, dtype=wp.int32, device=device)
+    seen = {"forming": 0, "held": 0, "free": 0, "dense": 0, "turned": 0}
+    write_walked = RowLaws.write_walked
+
+    def checked(self, solver, state_in, contacts, dt, part=walk_rows.WRITE_ROWS, rows_held=0):
+        if part == walk_rows.WRITE_TOPOLOGY:
+            # The topology part writes no contact row: it may run before the substep's admission.
+            write_walked(self, solver, state_in, contacts, dt, part, rows_held)
+            return
+        data = bind_contact_input(solver, state_in, solver.factor, contacts, dt)
+        wp.launch(
+            _front_ends,
+            dim=capacity,
+            inputs=[data, patch_row_law(solver)],
+            outputs=[kept, formed, ids, turned],
+            device=device,
+        )
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        rowed = solver.placement.contact_path.numpy()[:count] >= 0
+        if rowed.any():
+            words = kept.numpy()[:count][rowed].view(np.uint32)
+            np.testing.assert_array_equal(words, formed.numpy()[:count][rowed].view(np.uint32))
+            pairs = ids.numpy()[:count][rowed]
+            np.testing.assert_array_equal(pairs[:, :2], pairs[:, 2:])
+            seen["held" if rows_held else "forming"] += 1
+            paths = solver.placement.contact_path.numpy()[:count][rowed]
+            seen["free"] += int((paths == 1).sum())
+            seen["dense"] += int((paths == 0).sum())
+            seen["turned"] += int(turned.numpy()[:count][rowed].sum())
+        write_walked(self, solver, state_in, contacts, dt, part, rows_held)
+
+    fused = {
+        module: wp.get_module_options(module).get("fuse_fp", True) for module in (row_slots, sys.modules[__name__])
+    }
+    for module in fused:
+        wp.set_module_options({"fuse_fp": False}, module)
+    try:
+        with mock.patch.object(RowLaws, "write_walked", checked):
+            solver = newton.solvers.SolverFeatherPGS(
+                model, dense_max_constraints=1024, substeps=8, contact_compliance=True
+            )
+            state_in, state_out, control = model.state(), model.state(), model.control()
+            for _ in range(120):
+                pipeline.collide(state_in, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                shapes = np.stack((contacts.rigid_contact_shape0.numpy(), contacts.rigid_contact_shape1.numpy()))
+                stiffness = np.where((shapes[:, :count] == soft).any(axis=0), 3000.0, 0.0)
+                contacts.rigid_contact_stiffness.assign(np.pad(stiffness, (0, capacity - count)).astype(np.float32))
+                contacts.rigid_contact_damping.fill_(20.0)
+                solver.step(state_in, state_out, control, contacts, _DT)
+                state_in, state_out = state_out, state_in
+    finally:
+        for module, option in fused.items():
+            wp.set_module_options({"fuse_fp": option}, module)
+    test.assertTrue(np.isfinite(state_in.body_q.numpy()).all())
+    for kind, checks in seen.items():
+        test.assertGreater(checks, 0, kind)
+
+
+class TestFeatherPGSContactFrontEnd(unittest.TestCase):
+    pass
+
+
 class TestFeatherPGSConveyorSurface(unittest.TestCase):
     pass
 
@@ -1013,6 +1184,12 @@ for _fn in (
         _fn,
         devices=[device for device in devices if wp.get_device(device).is_cuda],
     )
+add_function_test(
+    TestFeatherPGSContactFrontEnd,
+    "test_kept_front_end_is_the_formed_one",
+    test_kept_front_end_is_the_formed_one,
+    devices=devices,
+)
 for _fn in (
     test_hinge_carries_a_hanging_load,
     test_hinge_wrench_of_a_released_rod,

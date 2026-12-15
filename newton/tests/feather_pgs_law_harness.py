@@ -30,7 +30,7 @@ from newton._src.solvers.feather_pgs import (
     row_laws,
     spatial_laws,
 )
-from newton._src.solvers.feather_pgs.contact_input import ContactInput
+from newton._src.solvers.feather_pgs.contact_input import ContactInput, formed_contact_frame, keep_contact_frame
 from newton._src.solvers.feather_pgs.device_preludes import cuda_native, dual_native, reserved_count
 from newton._src.solvers.feather_pgs.factor.walk import (
     WALK_FRAME,
@@ -769,9 +769,43 @@ def bind_struct(struct_type, values, device):
         # No world holds a collision pass's rows: a scene's writers write every row's kind.
         bound["writes"] = wp.zeros((2, bound["first"].shape[0]), dtype=wp.int32, device=device)
     instance = field_group.upload(struct_type, device, **bound)
+    if struct_type is ContactInput and "shape0" in bound:
+        front_end_fields(instance, bound["shape0"].shape[0], device)
     return instance, {
         arguments[name]: value for name, value in bound.items() if isinstance(value, wp.array) and name in arguments
     }
+
+
+FRONT_END = (("point_gap", wp.vec4), ("direction_rounding", wp.vec4), ("bodies", wp.vec2i))
+"""The :data:`ContactInput` fields of each contact's front end as admission keeps it (:func:`.contact_input.
+keep_contact_frame`), which a scene's values do not name."""
+
+
+def front_end_fields(data, contacts: int, device) -> None:
+    """Give ``data`` (a :data:`ContactInput`) the front-end fields admission writes (:data:`FRONT_END`), sized to its
+    ``contacts`` records where it holds none or fewer, and the point share it forms each front end's point from where a
+    scene names none: the collision's default, 0.5 (``Contacts.rigid_contact_point_share``)."""
+    for name, dtype in FRONT_END:
+        held = getattr(data, name)
+        if held is None or held.shape[0] < contacts:
+            setattr(data, name, wp.zeros(contacts, dtype=dtype, device=device))
+    if data.point_share is None or data.point_share.shape[0] < contacts:
+        data.point_share = wp.full(contacts, 0.5, dtype=wp.float32, device=device)
+
+
+@wp.kernel(enable_backward=False)
+def _keep_front_ends(data: ContactInput, patches: FrictionPatches):
+    c = wp.tid()
+    keep_contact_frame(data, c, formed_contact_frame(data, patches, c))
+
+
+def keep_front_ends(data, patches: FrictionPatches, device) -> None:
+    """Admission's store of every contact record's front end (:func:`.contact_input.keep_contact_frame` of
+    :func:`.contact_input.formed_contact_frame`), for a reader of :func:`.contact_input.contact_frame` launched without
+    admission: ``data``'s front-end fields supplied where it has none."""
+    contacts = data.shape0.shape[0]
+    front_end_fields(data, contacts, device)
+    wp.launch(_keep_front_ends, dim=contacts, inputs=[data, patches], device=device)
 
 
 def contact_input(values, device):
@@ -1586,6 +1620,8 @@ def allocate_contacts(operands, device) -> None:
     worlds = values["world_slot_counter"].shape[0]
     # A thread a contact slot (past the count a thread returns): no read-back, so a graph capture holds it.
     slots = values["data"].slot.shape[0]
+    # Admission keeps each contact's front end (row_slots._admit_contact).
+    front_end_fields(values["data"], slots, device)
     values = {
         **values,
         "world_contact_first": wp.full(worlds, 2**31 - 1, dtype=wp.int32, device=device),

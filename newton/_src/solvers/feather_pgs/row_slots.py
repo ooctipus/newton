@@ -14,13 +14,17 @@ from ...core import union_find
 from ...core.execution import fill_lanes
 from ...sim import BodyFlags
 from .contact_filters import contact_normal_gap_limit
-from .contact_input import ContactInput, contact_free_bodies, contact_push_out
+from .contact_input import (
+    ContactInput,
+    contact_free_bodies,
+    contact_push_out,
+    formed_contact_frame,
+    keep_contact_frame,
+)
 from .contact_laws import (
     contact_authored,
     contact_endpoints,
     contact_materials,
-    contact_point,
-    contact_points,
     contact_responds,
     contact_tracked,
     jacobian_entry,
@@ -39,7 +43,7 @@ from .device_preludes import (
     lane_sum,
     lane_sync,
 )
-from .friction_patches import FrictionPatches, patch_spin_rows, region_normal
+from .friction_patches import FrictionPatches, patch_spin_rows
 from .row_laws import (
     authored_contact_law,
     contact_capped_beta,
@@ -115,7 +119,9 @@ def _admit_contact(
 ):
     """Return whether a contact gets rows, whether its rows keep zero impulse at the predictor, and its articulations,
     world and gap: ``(admitted, separates, art_a, art_b, world, phi)``. A contact its collision pass admitted
-    (``kept``: a later step of the pass, :func:`admit_world_contacts`) stays admitted whatever its gap.
+    (``kept``: a later step of the pass, :func:`admit_world_contacts`) stays admitted whatever its gap. It forms the
+    contact's front end (:func:`.contact_input.formed_contact_frame`) at the substep's poses, which every later reader
+    of the substep takes, and keeps it for them (:func:`.contact_input.keep_contact_frame`).
 
     A side on an asleep tree (its shape's tree ``shape_sleep_index`` and ``tree_asleep``, the rest law's, empty where
     no pipeline filters by it: :meth:`.sleep.Sleep.sides`) is a static side, no articulation: it takes no impulse and
@@ -126,8 +132,8 @@ def _admit_contact(
     endpoint has no world (-1): its body pair never takes rows. Nor does a contact on a tracking volume
     (:func:`.contact_laws.contact_tracked`): it is made and reported, and exerts nothing.
     Its normal row separates where its residual at the predictor (the body ``twists`` it publishes; none: never) does
-    (:func:`.row_laws.separates`), read in the row's own frame (:func:`.contact_input.contact_frame`): at its point and
-    along its direction, its region's normal (``patches``); its friction and spin rows, bounded by a finite
+    (:func:`.row_laws.separates`), read in the row's own frame, that front end: at its point and along its direction,
+    its region's normal (``patches``); its friction and spin rows, bounded by a finite
     non-negative coefficient of its ring's load, keep zero with it. The residual's bias is the row's law: an authored material's rhs
     (:func:`.row_laws.authored_contact_law`, no restitution) where a shape authors one, else the hard law's.
     """
@@ -143,22 +149,14 @@ def _admit_contact(
             art_b = -1
     responds_a = contact_responds(art_a, body_a, data.response_dofs, body_has_response_dofs, body_flags)
     responds_b = contact_responds(art_b, body_b, data.response_dofs, body_has_response_dofs, body_flags)
-    phi = float(0.0)
+    frame = formed_contact_frame(data, patches, c)
+    keep_contact_frame(data, c, frame)
+    phi = frame.phi
     if not (responds_a or responds_b) or contact_tracked(data.shape0[c], data.shape1[c], data.tracking):
         world = -1
     admitted = world >= 0
     separating = False
     if admitted:
-        normal, translation_a, offset_a, _translation_b, _offset_b, separation, phi = contact_points(
-            data.normal[c],
-            data.point0[c],
-            data.point1[c],
-            data.margin0[c],
-            data.margin1[c],
-            body_a,
-            body_b,
-            data.body_q,
-        )
         a_non_free = art_a >= 0 and is_free_rigid[art_a] == 0
         b_non_free = art_b >= 0 and is_free_rigid[art_b] == 0
         normal_gap_limit = contact_normal_gap_limit(
@@ -173,10 +171,10 @@ def _admit_contact(
         if admitted and twists.shape[0] > 0:
             # The free bodies' law where neither side has coordinates of a tree that is not a free body.
             free = contact_free_bodies(art_a, art_b, data.response_dofs, is_free_rigid)
-            # The normal row's own frame (.contact_input.contact_frame): its point, B's share of the separation from
-            # A's surface point (contact_point), and its direction, its region's normal where it is a region's member.
-            point = contact_point(translation_a, offset_a, separation, data.point_share[c])
-            direction = region_normal(patches, c, normal, data.normal)
+            # The normal row's own frame: its point, B's share of the separation from A's surface point
+            # (.contact_laws.contact_point), and its direction, its region's normal where it is a region's member.
+            point = frame.point
+            direction = frame.normal
             lever_a = point
             lever_b = point
             if art_a >= 0:
@@ -291,6 +289,9 @@ def _admit_world_contact(
         if data.path[c] < 0 or (acts.shape[0] == 0 and data.acts.shape[0] == 0):
             if data.acts.shape[0] > 0:
                 data.acts[c] = 0
+            # Its rows' readers take its front end at the substep's poses (_admit_contact).
+            if data.path[c] >= 0:
+                keep_contact_frame(data, c, formed_contact_frame(data, friction_patches, c))
             return data.world[c]
     admitted, separating, art_a, art_b, world, phi = _admit_contact(
         c,

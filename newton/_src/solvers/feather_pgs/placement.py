@@ -743,6 +743,9 @@ class Placement:
                 "contact_acts",
             )
         ]
+        # Each contact's front end as admission formed it this substep (contact_input.contact_frame).
+        contact_fields += [ContactField(name, wp.vec4) for name in ("contact_point_gap", "contact_direction_rounding")]
+        contact_fields.append(ContactField("contact_bodies", wp.vec2i))
         # The row order's records (row_slots.RowOrder).
         contact_fields += [ContactField(name, wp.vec4i) for name in ("contact_rows_frame", "contact_rows_before")]
         contact_fields.append(ContactField("contact_pair_sides", wp.vec2i))

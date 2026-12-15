@@ -6,10 +6,10 @@
 Declared once as fields (:mod:`.field_group`); :data:`ContactInput` is their
 Warp struct and :func:`bind` fills it from the solver's live storage.
 
-Every producer reads a contact through the same front end, :func:`contact_frame`, once a contact: a contact's
-geometry, tangent basis and friction location under the friction row law (:data:`.friction_patches.PatchRowLaw`, whose
-point form is the patch law with beta 0 and a disabled view). Its rows' records come from
-:func:`.row_build.write_contact_row`, given that frame.
+Every producer reads a contact through the same front end, :func:`contact_frame`, formed once a substep by admission,
+which every reader takes: a contact's geometry, tangent basis and friction location under the friction row law
+(:data:`.friction_patches.PatchRowLaw`, whose point form is the patch law with beta 0 and a disabled view). Its rows'
+records come from :func:`.row_build.write_contact_row`, given that frame.
 """
 
 import warp as wp
@@ -17,7 +17,7 @@ import warp as wp
 from . import field_group, row_records
 from .contact_laws import contact_geometry, contact_tangent_basis
 from .field_group import Field, FieldGroup
-from .friction_patches import PatchRowLaw, patch_friction_location, region_normal
+from .friction_patches import FrictionPatches, PatchRowLaw, patch_friction_location, region_normal
 from .row_laws import CONTACT_PUSH_OUT
 
 CONTACT_INPUT = (
@@ -44,6 +44,12 @@ CONTACT_INPUT = (
     Field("art1", wp.int32, ("contact",), attr="contact_art_b", owner="placement"),
     Field("path", wp.int32, ("contact",), attr="contact_path", owner="placement"),
     Field("slots_needed", wp.int32, ("contact",), attr="contact_slots_needed", owner="placement"),
+    # Each contact's front end as admission formed it this substep (row_slots.admit_world_contacts, at the poses every
+    # later reader of the substep takes; contact_frame): its row point and gap, its rows' direction and the gap's
+    # rounding, its bodies.
+    Field("point_gap", wp.vec4, ("contact",), attr="contact_point_gap", owner="placement"),
+    Field("direction_rounding", wp.vec4, ("contact",), attr="contact_direction_rounding", owner="placement"),
+    Field("bodies", wp.vec2i, ("contact",), attr="contact_bodies", owner="placement"),
     # Whether the contact's rows may act at the predictor (1) or keep zero impulse there (0, or no rows): its normal's
     # verdict by the one unilateral law (row_laws.separates).
     Field("acts", wp.int32, ("contact",), attr="contact_acts", owner="placement"),
@@ -187,10 +193,11 @@ def contact_front_end(
 
 
 @wp.func
-def contact_frame(data: ContactInput, law: PatchRowLaw, c: int) -> ContactFrame:
-    """Return contact ``c``'s front end (:class:`ContactFrame`, :func:`contact_front_end`) from the collision
-    pipeline's arrays, with its region's friction location and normal (:func:`.friction_patches.region_normal`): its
-    gap and point are its own, its rows act along its region's normal."""
+def formed_contact_frame(data: ContactInput, patches: FrictionPatches, c: int) -> ContactFrame:
+    """Return contact ``c``'s front end (:class:`ContactFrame`, :func:`contact_front_end`) formed from the collision
+    pipeline's arrays at ``data``'s poses, with its region's friction location and normal
+    (:func:`.friction_patches.region_normal`): its gap and point are its own, its rows act along its region's normal.
+    Admission keeps it for the substep's readers (:func:`contact_frame`); a reader at other poses forms its own."""
     frame = contact_front_end(
         c,
         data.shape0,
@@ -202,16 +209,48 @@ def contact_frame(data: ContactInput, law: PatchRowLaw, c: int) -> ContactFrame:
         data.margin1,
         data.shape_body,
         data.body_q,
-        patch_friction_location(law.patches, c),
+        patch_friction_location(patches, c),
         data.point_share[c],
     )
-    normal = region_normal(law.patches, c, frame.normal, data.normal)
+    normal = region_normal(patches, c, frame.normal, data.normal)
     # A carrier's region normal is its own: only a member whose normal differs takes the region's frame.
     if normal[0] != frame.normal[0] or normal[1] != frame.normal[1] or normal[2] != frame.normal[2]:
         tangent0, tangent1 = contact_tangent_basis(normal)
         frame.normal = normal
         frame.tangent0 = tangent0
         frame.tangent1 = tangent1
+    return frame
+
+
+@wp.func
+def keep_contact_frame(data: ContactInput, c: int, frame: ContactFrame):
+    """Keep contact ``c``'s front end for the substep's readers (:func:`contact_frame`): all of it but its tangents,
+    which follow its normal, and its friction location, which its region's record holds."""
+    data.point_gap[c] = wp.vec4(frame.point[0], frame.point[1], frame.point[2], frame.phi)
+    data.direction_rounding[c] = wp.vec4(frame.normal[0], frame.normal[1], frame.normal[2], frame.rounding)
+    data.bodies[c] = wp.vec2i(frame.body_a, frame.body_b)
+
+
+@wp.func
+def contact_frame(data: ContactInput, law: PatchRowLaw, c: int) -> ContactFrame:
+    """Return contact ``c``'s front end (:class:`ContactFrame`) as admission formed it this substep
+    (:func:`formed_contact_frame`, :func:`keep_contact_frame`, at the poses every later reader of the substep takes):
+    its bodies, point, gap, its rows' direction and the gap's rounding kept, its tangent basis from that direction, its
+    friction location its region's record, read live."""
+    point_gap = data.point_gap[c]
+    direction_rounding = data.direction_rounding[c]
+    bodies = data.bodies[c]
+    frame = ContactFrame()
+    frame.body_a = bodies[0]
+    frame.body_b = bodies[1]
+    frame.normal = wp.vec3(direction_rounding[0], direction_rounding[1], direction_rounding[2])
+    frame.point = wp.vec3(point_gap[0], point_gap[1], point_gap[2])
+    frame.phi = point_gap[3]
+    frame.rounding = direction_rounding[3]
+    tangent0, tangent1 = contact_tangent_basis(frame.normal)
+    frame.tangent0 = tangent0
+    frame.tangent1 = tangent1
+    frame.friction_point = patch_friction_location(law.patches, c)
     return frame
 
 

@@ -25,7 +25,7 @@ from newton._src.solvers.feather_pgs.warm_start import (
     prepare_world_impulses,
 )
 from newton.tests import feather_pgs_scenes
-from newton.tests.feather_pgs_law_harness import row_lines
+from newton.tests.feather_pgs_law_harness import keep_front_ends, row_lines
 from newton.tests.feather_pgs_scenes import model_pipeline
 
 
@@ -218,6 +218,26 @@ def gather_rows(
     if held is not None:
         impulses = wp.array([held], dtype=wp.float32, device=device)
     material["slots_needed"] = slots_needed if slots_needed is not None else [1] * n
+    # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
+    data = field_group.upload(
+        ContactInput,
+        device,
+        art0=[-1] * n,
+        art1=[-1] * n,
+        shape0=[-1] * n,
+        shape1=[-1] * n,
+        point0=wp.zeros(n, dtype=wp.vec3, device=device),
+        point1=wp.zeros(n, dtype=wp.vec3, device=device),
+        normal=wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
+        margin0=[0.0] * n,
+        margin1=[0.0] * n,
+        point_share=[0.0] * n,
+        dt=GATHER_DT,
+        speculative_scale=1.0,
+        **material,
+    )
+    # The gather reads each contact's front end as admission keeps it.
+    keep_front_ends(data, patches, device)
     wp.launch(
         gather_carried_contacts,
         dim=n,
@@ -238,24 +258,7 @@ def gather_rows(
             wp.array([1], dtype=wp.int32, device=device),  # world 0 acts: its contacts' slots hold their normal rows
             wp.array([int(held is not None)], dtype=wp.int32, device=device),
             step_clock(dt_scale, device),
-            # No side responds (articulation -1): the gather seeds rows alone, no body's carried wrench.
-            field_group.upload(
-                ContactInput,
-                device,
-                art0=[-1] * n,
-                art1=[-1] * n,
-                shape0=[-1] * n,
-                shape1=[-1] * n,
-                point0=wp.zeros(n, dtype=wp.vec3, device=device),
-                point1=wp.zeros(n, dtype=wp.vec3, device=device),
-                normal=wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
-                margin0=[0.0] * n,
-                margin1=[0.0] * n,
-                point_share=[0.0] * n,
-                dt=GATHER_DT,
-                speculative_scale=1.0,
-                **material,
-            ),
+            data,
             law,
             WalkTrees(),
             wp.zeros(1, dtype=wp.int32, device=device),

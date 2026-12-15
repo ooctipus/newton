@@ -2274,7 +2274,7 @@ def free_body_contact_rows(split: bool = False) -> wp.Function:
     (:func:`.response_builds_rows.record_writers`).
 
     Contact ``c``'s rows ``first, first + lanes, ...`` where the allocation routed it to the free bodies (``path`` 1):
-    the contact's front end formed once by each of its lanes (:func:`.contact_input.contact_frame`), then each row's
+    the contact's front end read once by each of its lanes (:func:`.contact_input.contact_frame`), then each row's
     records by the contact law and the row as its own unit
     (:func:`contact_row_unit`), walked by the one unit walker into the free bodies' rows (:func:`free_body_row`; the
     spin row a torque), with its diagonal ``|z|^2 + cfm``, its incident velocity and its rhs by the row law
