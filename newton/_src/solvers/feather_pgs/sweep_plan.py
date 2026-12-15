@@ -1683,10 +1683,11 @@ class Sweep:
                 self.placement.dense_first,
             )
 
-    def carry(self, contacts) -> None:
+    def carry(self, contacts, early: bool = False) -> None:
         """Write the warm start's carry, one record by contact identity which the next step's gather reads: each
         contact's normal and its normal row's impulse (:func:`.warm_start.carry_contacts`), over every row the contact
-        stream ever used. Without contacts the record carries nothing."""
+        stream ever used; on a substep before its step's last (``early``) only where a later substep of the step can
+        read it. Without contacts the record carries nothing."""
         placement = self.placement
         carry = bind_carry(placement)
         pool = placement.contact_pool
@@ -1699,7 +1700,14 @@ class Sweep:
         pool.launch(
             carry_contacts,
             pool.launch_rows(),
-            inputs=[bind_contact_routes(placement, contacts), placement.dense_first, placement.row_type],
+            inputs=[
+                bind_contact_routes(placement, contacts),
+                placement.dense_first,
+                placement.row_type,
+                placement.world_held,
+                placement.world_gated_rows,
+                int(early),
+            ],
             outputs=[placement.impulses, carry],
             extent=pool.ready_rows if used is None else used,
             max_blocks=placement.contact_capacity_blocks,

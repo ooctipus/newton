@@ -558,8 +558,8 @@ class SolverFeatherPGS(SolverBase):
         # The sweep: its owners build the class's choice.
         self.sweep = Sweep(model, options, self.forest, self.laws, self.placement, self.factor, classes, pins)
         self.sweep.place_diagonal(classes.diagonal)
-        self.placement.dense_internal_max_rows = self.placement.internal_rows_per_world(model)
-        self.placement.dense_internal_rows_at_once = self.placement.internal_rows_per_world(model, at_once=True)
+        self.placement.dense_internal_max_rows = int(self.placement.internal_rows_per_world(model).max())
+        self.placement.dense_internal_rows_at_once = self.placement.topology_bound
         diagonal = classes.diagonal
         self.placement.fused_diagonal_limit_dof_mask = (
             wp.array(diagonal.fused_mask, dtype=wp.int32, device=model.device)

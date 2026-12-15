@@ -3,7 +3,8 @@
 
 """The sweep's warm start: the impulses' initialization, the carry a step keeps by contact identity
 (:data:`ContactCarry`, written by :func:`carry_contacts`), and the next step's one gather of it
-(:func:`gather_carried_contacts`).
+(:func:`gather_carried_contacts`), which reads the carry only where a world does not hold its contacts' slots: after
+a collision pass, or by a world that re-reserves its rows within one.
 
 It runs wherever the steps' contacts carry identity (the collision pipeline matches each contact to one of its last
 pass: ``contact_matching="latest"`` or ``"sticky"``), and a carried contact starts from the share of its last normal
@@ -126,14 +127,28 @@ def carry_contacts(
     routes: ContactRoutes,
     first: wp.array[int],
     row_type: wp.array2d[int],
+    world_held: wp.array[int],
+    world_gated_rows: wp.array[int],
+    early: int,
     impulses: wp.array2d[float],
     carry: ContactCarry,
 ):
     """Write the carry: each contact's normal and the impulse of its normal row, read at its slot of its world's line
-    (one row index for both classes); zero past the contacts, over every row the stream used."""
+    (one row index for both classes); zero past the contacts, over every row the stream used.
+
+    The carry is read where a world does not hold its contacts' slots (:func:`gather_carried_contacts`): after a
+    collision pass, or on a later substep of the step where the world stopped holding them, which only its rows that
+    come and go within a step can make it do (``world_gated_rows``: its joint limits' under a finite activation gap,
+    :func:`.placement._bound_topology`). On a substep before its step's last (``early``) a contact whose world holds
+    its slots (``world_held``) and holds no such row is read by no one before the step's last substep carries it
+    again: it is skipped."""
     c = wp.tid()
     impulse = float(0.0)
     if c < routes.count[0]:
+        if early != 0:
+            world = routes.world[c]
+            if world >= 0 and world_held[world] != 0 and world_gated_rows[world] == 0:
+                return
         carry.normal[c] = routes.normal[c]
         slot = routes.slot[c]
         if slot >= 0:

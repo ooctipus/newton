@@ -6,6 +6,7 @@
 import dataclasses
 import inspect
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -17,6 +18,7 @@ from newton._src.solvers.feather_pgs.factor.kernels import Clock
 from newton._src.solvers.feather_pgs.factor.walk import WalkTrees
 from newton._src.solvers.feather_pgs.friction_patches import FrictionPatches, FrictionRecord, PatchRowLaw
 from newton._src.solvers.feather_pgs.row_laws import ROW_CONTACT, ROW_FRICTION
+from newton._src.solvers.feather_pgs.sweep_plan import Sweep
 from newton._src.solvers.feather_pgs.warm_start import (
     ContactCarry,
     carry_contacts,
@@ -27,6 +29,7 @@ from newton._src.solvers.feather_pgs.warm_start import (
 from newton.tests import feather_pgs_scenes
 from newton.tests.feather_pgs_law_harness import keep_front_ends, row_lines
 from newton.tests.feather_pgs_scenes import model_pipeline
+from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
 def _set_body_height(solver, model, state, body, z):
@@ -173,6 +176,9 @@ def carry_of(prev_impulses, prev_types, prev_slots, device="cpu", normal=(0.0, 0
             ),
             row_lines(device),
             wp.array([prev_types], dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
+            0,
         ],
         outputs=[wp.array([prev_impulses], dtype=wp.float32, device=device).reshape((1, rows)), carry],
         device=device,
@@ -852,6 +858,147 @@ class TestFeatherPGSSeedPass(unittest.TestCase):
         run[4].joint_target_q.assign(targets)
         self.assertTrue(run[0].factor.eliminates)
         self._assert_row_order(run[0], _seed_alone(*run, steps=60))
+
+
+_UNWRITTEN = -12345.0
+"""A carried impulse no carry writes (a normal impulse is never negative): marks the contacts an early carry skips."""
+
+
+def _watched_carries(rule: bool, log: list):
+    """Patch :meth:`.sweep_plan.Sweep.carry` to log each early carry (a substep before its step's last): the substep's
+    held worlds, its pass word (the frame is the last substep's), each contact's world and whether the carry wrote it.
+    ``rule`` False carries every contact there, as before the carry skipped any. The carry the step keeps is the one it
+    would keep unwatched: the watch restores what the carry did not write."""
+    carry = Sweep.carry
+
+    def watched(self, contacts, early=False):
+        if not early:
+            carry(self, contacts)
+            return
+        placement = self.placement
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        kept = placement.carry_impulse.numpy().copy()
+        placement.carry_impulse.fill_(_UNWRITTEN)
+        carry(self, contacts, rule)
+        impulse = placement.carry_impulse.numpy().copy()
+        skipped = impulse == _UNWRITTEN
+        impulse[skipped] = kept[skipped]
+        placement.carry_impulse.assign(impulse)
+        log.append(
+            (
+                placement.world_held.numpy().copy(),
+                int(placement.pass_words.numpy()[0]),
+                placement.contact_world.numpy()[:count].copy(),
+                ~skipped[:count],
+            )
+        )
+
+    return mock.patch.object(Sweep, "carry", watched)
+
+
+def _carried_run(model, steps: int, rule: bool, **options):
+    """Step ``model`` (its pipeline's contacts carry identity) ``steps`` steps of eight substeps under the watched
+    carry, the solver's ``options`` added; return the last state's poses and velocities, the carry and the early carries' log."""
+    log = []
+    with _watched_carries(rule, log):
+        solver = newton.solvers.SolverFeatherPGS(model, dense_max_constraints=1024, substeps=8, **options)
+        pipeline = model._collision_pipeline
+        contacts = pipeline.contacts()
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        for _ in range(steps):
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, 1.0 / 200.0)
+            state_in, state_out = state_out, state_in
+    carried = solver.placement.carry_impulse.numpy().copy()
+    return state_in.body_q.numpy(), state_in.body_qd.numpy(), carried, log, solver
+
+
+def _limited_arms(device):
+    """Two worlds, each a box resting on the ground with an arm hinged at its top edge, set level: world 0's hinge
+    limited to 0.3 rad, whose row the falling arm takes and leaves within the steps' substeps under a finite activation
+    gap; world 1's free, its arm falling to the ground."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    for limited in (True, False):
+        builder.begin_world()
+        base = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+        root = builder.add_joint_free(child=base)
+        arm = builder.add_link(xform=wp.transform(wp.vec3(0.35, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(arm, hx=0.15, hy=0.03, hz=0.03)
+        limits = {"limit_lower": -0.3, "limit_upper": 0.3} if limited else {}
+        hinge = builder.add_joint_revolute(
+            parent=base,
+            child=arm,
+            axis=newton.Axis.Y,
+            parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.1), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+            **limits,
+        )
+        builder.add_articulation([root, hinge])
+        builder.end_world()
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    model_pipeline(model, "sticky")
+    return model
+
+
+def test_held_pile_carries_once_a_step(test, device):
+    """Figures on ball joints (no limit takes a row: the world's topology rows are fixed) dropped onto the floor,
+    eight substeps a collision pass: on a substep before the step's last where the world holds its contacts' slots,
+    the carry writes no contact (no later substep of the step reads it: a held world's gather reads its rows in
+    place); the steps follow, bit for bit, the steps whose every substep carries every contact."""
+    from newton.tests.test_feather_pgs_scene_features import _figure_pile  # noqa: PLC0415
+
+    model, _ = _figure_pile(device, rows=1024, grid=(2, 1, 2), matching="sticky")
+    runs = {rule: _carried_run(model, 120, rule) for rule in (True, False)}
+    solver = runs[True][4]
+    test.assertFalse(solver.placement.world_gated_rows.numpy().any(), "no limit takes a row")
+    held = 0
+    for world_held, _, world, written in runs[True][3]:
+        holds = world_held[np.maximum(world, 0)] != 0
+        test.assertFalse(written[holds].any(), "an early carry writes no held world's contact")
+        held += int(holds.any())
+    test.assertGreater(held, 0, "the world holds its contacts' slots on early substeps")
+    for _, _, _, written in runs[False][3]:
+        test.assertTrue(written.all(), "the watch sees every contact the carry writes")
+    for got, expected in zip(runs[True][:3], runs[False][:3], strict=True):
+        np.testing.assert_array_equal(got, expected)
+
+
+def test_limit_row_within_a_step_keeps_its_carry(test, device):
+    """A hinge whose limit row comes and goes within a step's substeps (a finite activation gap; collision once a
+    step): its world stops
+    holding its contacts' slots on a later substep and reads the carry there, so every early carry writes its contacts;
+    the world beside it, without a limit, holds, and its early carries write none. The steps equal, bit for bit, the
+    steps whose every substep carries every contact."""
+    model = _limited_arms(device)
+    runs = {
+        rule: _carried_run(model, 120, rule, enable_joint_limits=True, joint_limit_activation_gap=0.05)
+        for rule in (True, False)
+    }
+    solver = runs[True][4]
+    limits = solver.placement.world_gated_rows.numpy()
+    test.assertGreater(int(limits[0]), 0, "world 0's limit row comes and goes")
+    test.assertEqual(int(limits[1]), 0, "world 1 holds no limit")
+    rereserved = skipped = 0
+    for world_held, kept_frame, world, written in runs[True][3]:
+        test.assertTrue(written[world == 0].all(), "every early carry writes the limited world's contacts")
+        free = (world == 1) & (world_held[1] != 0)
+        test.assertFalse(written[free].any(), "an early carry writes none of the held free world's contacts")
+        skipped += int(free.any())
+        rereserved += int(kept_frame != 0 and world_held[0] == 0 and (world == 0).any())
+    test.assertGreater(rereserved, 0, "the limited world re-reserves within a step's frame")
+    test.assertGreater(skipped, 0, "the free world's early carries skip its contacts")
+    for got, expected in zip(runs[True][:3], runs[False][:3], strict=True):
+        np.testing.assert_array_equal(got, expected)
+
+
+class TestFeatherPGSCarryWhereRead(unittest.TestCase):
+    pass
+
+
+for _fn in (test_held_pile_carries_once_a_step, test_limit_row_within_a_step_keeps_its_carry):
+    add_function_test(TestFeatherPGSCarryWhereRead, _fn.__name__, _fn, devices=get_test_devices())
 
 
 if __name__ == "__main__":

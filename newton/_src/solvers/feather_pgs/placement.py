@@ -22,6 +22,8 @@ The row pass and the sweeps read its fields.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import warp as wp
 
@@ -621,8 +623,16 @@ class Placement:
         self.row_pitch = spec.capacities.row_pitch
         # The most topology rows (mimics, links, joint limits) a world can hold in one step: the model's exact bound;
         # and the kinds a world can hold, the only ones the sweeps visit before a world's contacts.
-        self.topology_bound = self.internal_rows_per_world(model, at_once=True)
-        self.topology_kinds = tuple(k for k in TOPOLOGY_KINDS if self.internal_rows_per_world(model, kinds=(k,)))
+        self.topology_bound = int(self.internal_rows_per_world(model, at_once=True).max())
+        self.topology_kinds = tuple(k for k in TOPOLOGY_KINDS if self.internal_rows_per_world(model, kinds=(k,)).any())
+        # Each world's topology rows that come and go within a step: its joint limits' where a finite activation gap
+        # gates them (row_laws.joint_limit_side; its mimics' and links' are the step's). A world that holds any can stop
+        # holding its contacts' slots on a later substep of a step (_bound_topology); one that holds none, once it
+        # holds, holds to the step's end (Sweep.carry).
+        gated = math.isfinite(self.options.joint_limit_activation_gap)
+        self.world_gated_rows = wp.array(
+            self.internal_rows_per_world(model, kinds=(ROW_JOINT_LIMIT,)) * gated, dtype=wp.int32, device=model.device
+        )
         # The axis sides that hold no limit row, their dofs (lower, upper), which no model change may give one
         # (check_limits).
         self.unlimited_sides = ()
@@ -676,15 +686,17 @@ class Placement:
         rows = ~np.isin(self.forest.response_dof_count[art], list(self.classes.fused_sizes))
         return art[rows], dof[rows]
 
-    def internal_rows_per_world(self, model, at_once: bool = False, kinds: tuple[int, ...] = TOPOLOGY_KINDS) -> int:
-        """The most topology rows of ``kinds`` (limit, mimic and link rows) any world can hold, from the topology; a
+    def internal_rows_per_world(
+        self, model, at_once: bool = False, kinds: tuple[int, ...] = TOPOLOGY_KINDS
+    ) -> np.ndarray:
+        """The most topology rows of ``kinds`` (limit, mimic and link rows) each world can hold, from the topology; a
         side of an axis (:meth:`limit_axes`) holds a limit row where its bound limits (inside
         :data:`.row_laws.NO_LIMIT`); ``at_once``: the most it can hold in one step, where a coordinate's two position
         limits are one row unless both sides lie within the activation gap at once (``upper - lower <= 2 gap``,
         :func:`.row_laws.joint_limit_side`)."""
-        if not model.articulation_count or not model.joint_count or self.forest.art_to_world is None:
-            return 0
         per_world = np.zeros(max(int(self.forest.world_count), 1), dtype=np.int64)
+        if not model.articulation_count or not model.joint_count or self.forest.art_to_world is None:
+            return per_world
         if ROW_MIMIC in kinds and self.laws.mimic_count > 0 and self.laws.mimic_world_np is not None:
             valid_worlds = self.laws.mimic_world_np[self.laws.mimic_valid_np != 0]
             in_range = valid_worlds[(valid_worlds >= 0) & (valid_worlds < per_world.shape[0])]
@@ -704,7 +716,7 @@ class Placement:
             world = self.forest.art_to_world.numpy().astype(np.int32, copy=False)[art]
             in_range = (world >= 0) & (world < per_world.size)
             np.add.at(per_world, world[in_range], rows[in_range])
-        return int(np.max(per_world))
+        return per_world
 
     def check_limits(self, model) -> None:
         """Refuse a model change that gives a limit to an axis side built without one (Newton's "no limit",

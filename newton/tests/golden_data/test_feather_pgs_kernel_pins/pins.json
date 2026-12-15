@@ -405,7 +405,7 @@
   "walk_rows.walked_rows_kernel(8, True, True, (((-1, 0, 1, 0, 3, 0), (0, 6, 7, 8, 9, 10, 11)), ((-1,), (0, 6))), 1, device_arch='120', entries=20)": "bb3664ade40f5c56fa9d5afd1a475698099cdd00c92e759971957373a4bae86b",
   "walk_rows.walked_rows_kernel(8, True, True, (((-1, 0, 1, 0, 3, 0), (0, 6, 7, 8, 9, 10, 11)), ((-1,), (0, 6))), device_arch='120', entries=20)": "811a4973bcf9d9def4d74c58e61fe47bd6133312ec2baa71e49d85b5ddea7dbe",
   "walk_rows.write_free_body_rows('120')": "3f06ae35dadb62a6aee6add4a8df22d4f82610c1624864e97f14a4e78b9e93ff",
-  "warm_start.carry_contacts": "36d9376ad8ff991a5dd8d78f5cf2391bc436bcc9fc029d76ce6132eea4ac27ae",
+  "warm_start.carry_contacts": "ab634126e1617035d000b779250c6cf7c9e506fec1832b48547e182131f9b19b",
   "warm_start.forget_carried_contacts": "b5f1b662d29016bfb5e58b9e9dca88dba7a3a3f65e975c07b5c6375322687311",
   "warm_start.gather_carried_contacts": "f79335a0dbe9902df230b14fc882e91d630d25d2ae6ff6c37b45de023f670cdf",
   "warm_start.prepare_world_impulses": "77cd6c583448316aacfac629770d24ae434445b4ddd93f3b3ecb5ab36b1d30ff",

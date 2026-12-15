@@ -766,7 +766,8 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
         # Each tree's quiet substeps, once a step: from the published velocities and the last substep's contact forces.
         (s7, "rest_test", rest is not None, (rest, "test", STATE_IN, STATE_OUT, CONTROL, CONTACTS, DT)),
         (call, "integrate_particles", particles, (solver, "integrate_particles", model, STATE_IN, STATE_OUT, DT)),
-        # The carry: the patches' history, then under the warm start the contacts' normals and normal impulses.
+        # The carry: the patches' history, then under the warm start the contacts' normals and normal impulses (on a
+        # substep before the step's last, only where a later substep of the step reads them: Sweep.carry).
         (s7p, "carry_patches", True, (sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT)),
         (s7w, "carry", warm, (sweep, "carry", CONTACTS)),
         (
@@ -775,7 +776,7 @@ def _stages(spec: StepSpec, route: RouteRow, solver) -> tuple[Stage, ...]:
             several,
             (STEP, "beside", carries, sweep, "finish_patches", STATE_IN, STATE_OUT, CONTACTS, DT, True),
         ),
-        (s7w, "carry_beside", warm and several, (STEP, "beside", carries, sweep, "carry", CONTACTS)),
+        (s7w, "carry_beside", warm and several, (STEP, "beside", carries, sweep, "carry", CONTACTS, True)),
         (dynamics, "watermarks", "row_watermark" in diagnostics, (placement, "record_watermarks", CONTACTS)),
         # The forest's boundary: a pure forest is the caller's, so it enters and leaves nothing.
         (call, "count", True, (STEP, "count", solver)),
