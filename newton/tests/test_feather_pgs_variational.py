@@ -391,9 +391,51 @@ class TestVariational(unittest.TestCase):
                 for swapped, copied in zip(*runs, strict=True):
                     np.testing.assert_array_equal(swapped, copied)
 
+    def test_tumbling_trees_stay_on(self):
+        """Fast-tumbling ragdolls (no gravity, 1 s) stay on from the substep their switch first turns on, and every one
+        keeps its linear momentum within 0.1% and its angular within 1% (the median one on CUDA). Their signed drift
+        crosses zero twice a tumble: a switch decided afresh on a call's first substep left one explicit substep where
+        a crossing fell there, losing up to 2.4% of the ragdoll's linear momentum and 45% of its angular in it. On the
+        CPU three spins where it fell; on CUDA, where a device's rounding picks its own, 96 spins at 100-124 rad/s."""
+        test = variational.VariationalStep.test
+
+        def recorded(step, *args):
+            test(step, *args)
+            on = np.zeros(model.articulation_count, dtype=int)
+            for s in step.schedules:
+                on[s.switch.arts.numpy()] = s.switch.latched.numpy()
+            switches.append(on)
+
+        for device in _devices():
+            spins = np.array((106.25, 107.5, 122.75)) if device == "cpu" else 100.0 + 0.25 * np.arange(96)
+            with self.subTest(device=device):
+                model = _ragdoll(device, len(spins))
+                state = _spinning(model, spins)
+                solver = SolverFeatherPGS(model, pgs_iterations=2, substeps=8)
+                ragdolls = [range(6 * r, 6 * r + 6) for r in range(len(spins))]
+                start = [_momentum(model, state, bodies) for bodies in ragdolls]
+                switches = []
+                out, control = model.state(), model.control()
+                with mock.patch.object(variational.VariationalStep, "test", recorded):
+                    for _ in range(60):
+                        solver.step(state, out, control, None, 1.0 / 60.0)
+                        state, out = out, state
+                self.assertTrue(np.isfinite(state.body_qd.numpy()).all())
+                for on in np.asarray(switches).T:
+                    self.assertTrue(on.any())
+                    self.assertTrue(on[np.argmax(on) :].all())
+                linear, angular = [], []
+                for bodies, (linear0, angular0) in zip(ragdolls, start, strict=True):
+                    linear1, angular1 = _momentum(model, state, bodies)
+                    linear.append(np.abs(linear1 - linear0).max() / np.linalg.norm(linear0))
+                    angular.append(np.abs(angular1 - angular0).max() / np.linalg.norm(angular0))
+                self.assertLess(max(linear), 1.0e-3)
+                self.assertLess(max(angular) if device == "cpu" else np.median(angular), 1.0e-2)
+
     def test_switch_memory_is_the_call(self):
-        """The switch's memory is the step call: inside a call a tree that turned on stays on to the call's last
-        substep (the spinning ragdoll, whose drift crosses zero); each call decides afresh on its first substep."""
+        """The switch's memory is the last call: inside a call a tree that turned on stays on to the call's last
+        substep (the spinning ragdoll, whose drift crosses zero); a tree turns off only on a call's first substep,
+        after a call that measured its drift under the budget at every substep."""
         test = variational.VariationalStep.test
 
         def recorded(step, state_in, control, dt, v_hat, first):

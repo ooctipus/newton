@@ -18,8 +18,12 @@ relative twists and accelerations, the Coriolis rate ``k_c = k_p + A_c x JV_c + 
 origin. A tree turns on where ``h^2 |d| / 2`` passes 1% of its kinetic energy a second; a tree at rest stays off. An
 actuated tree stays explicit, since the budget leaves out the actuators' power: one its model declares actuated is not
 held (below); one with drive gains or joint forces in this substep's control skips the test. The switch's memory is
-the step call: a tree that turns on stays on to the end of the call's substeps and is decided again at the next call's
-first (a drift crossing zero inside a call leaves no explicit substep).
+the last call: every substep the test measures every tree no actuation blocks; a tree that turns on stays on to the end
+of the call's substeps, and turns off only on a call's first substep after a call that measured its drift under the
+budget at every substep. A tumbling tree's signed drift crosses zero twice a tumble: decided afresh on a call's first
+substep, a crossing there leaves one explicit substep, which at ~110 rad/s loses a few percent of the tree's linear
+momentum and up to half its angular. A slow tree let go near a crossing loses little, the explicit step's error going
+as the square of its turn a substep.
 
 **The step** (PhoenX's ``_midpoint_momentum_step``): the target momentum is the published post-row momentum at the
 start pose with the predictor's explicit products taken out, ``T = M(q0) (v + v_out - v_hat) + h J^T (G + f)``;
@@ -136,12 +140,14 @@ class EnergyTrees:
 @wp.struct
 class EnergySwitch:
     """One schedule's trees: each one's articulation, its deepest level and most children (the lane schedule's
-    rounds), its switch (on in this step call), and the on list."""
+    rounds), its switch (on at this substep), its memory (its drift past the budget at some substep of the call so
+    far), and the on list."""
 
     arts: wp.array[int]
     levels: wp.array[int]
     families: wp.array[int]
     latched: wp.array[int]
+    over: wp.array[int]
     on: wp.array[int]
     on_count: wp.array[int]
 
@@ -390,6 +396,16 @@ def over_budget(drift: float, energy: float, dt: float) -> int:
     if energy > 0.0 and 0.5 * dt * dt * wp.abs(drift) > ENERGY_RATE * dt * energy:
         return 1
     return 0
+
+
+@wp.func
+def remembered(s: EnergySwitch, t: int, over: int, first: bool):
+    """A tree's switch and its call's memory from its drift now (``over``, :func:`over_budget`): on where it was on
+    earlier in the call or is past the budget now, and on a call's first substep where it was past the budget at some
+    substep of the last call; the memory restarts there and gathers the call's substeps after."""
+    if first:
+        return over | s.over[t], over
+    return s.latched[t] | over, over | s.over[t]
 
 
 @functools.cache
@@ -902,8 +918,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         dt: float,
         first: bool,
     ):
-        """Each tree's drift test (the module docstring) on the call's first substep and while it is off, a thread a
-        tree; a tree that is on joins the on list, an actuated one stays off."""
+        """Each tree's drift test (the module docstring) every substep, a thread a tree, and its switch
+        (:func:`remembered`); a tree that is on joins the on list, an actuated one stays off and forgets."""
         t = wp.tid()
         art = s.arts[t]
         js = m.joint_start[art]
@@ -912,9 +928,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         for j in range(js, je):
             actuated = actuated | blocked(m, j, joint_f)
         on = int(0)
-        if actuated == 0 and not first and s.latched[t] != 0:
-            on = 1
-        elif actuated == 0:
+        over = int(0)
+        if actuated == 0:
             root = m.joint_child[js]
             origin = wp.transform_point(body_q0[root], m.body_com[root])
             g = tree_gravity(m, root)
@@ -958,7 +973,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
                 terms = drift_terms(m, c, w.pose0[c], w.Tw[c], w.Ab[c], k, u, frame_acc)
                 drift += terms[0]
                 energy += terms[1]
-            on = over_budget(drift, energy, dt)
+            on, over = remembered(s, t, over_budget(drift, energy, dt), first)
+        s.over[t] = over
         s.latched[t] = on
         if on != 0:
             s.on[wp.atomic_add(s.on_count, 0, 1)] = t
@@ -1260,11 +1276,8 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
         if not idle:
             flag = blocked(m, j, joint_f)
         on = int(0)
-        if lane_any(flag != 0, lanes):
-            on = 0
-        elif not first and s.latched[t] != 0:
-            on = 1
-        else:
+        over = int(0)
+        if not lane_any(flag != 0, lanes):
             levels = s.levels[t]
             depth = m.depth[j]
             if idle:
@@ -1305,8 +1318,9 @@ def schedule_laws(counts: tuple[int, ...]) -> tuple:
             for source in range(joints):
                 drift += lane_read(terms[0], source, lanes)
                 energy += lane_read(terms[1], source, lanes)
-            on = over_budget(drift, energy, dt)
+            on, over = remembered(s, t, over_budget(drift, energy, dt), first)
         if lane == 0:
+            s.over[t] = over
             s.latched[t] = on
             if on != 0:
                 s.on[wp.atomic_add(s.on_count, 0, 1)] = t
@@ -1624,6 +1638,7 @@ class VariationalStep:
             s.levels = wp.array(levels[chosen], dtype=int, device=device)
             s.families = wp.array(families[chosen], dtype=int, device=device)
             s.latched, s.on = z(int(chosen.sum()), wp.int32), z(int(chosen.sum()), wp.int32)
+            s.over = z(int(chosen.sum()), wp.int32)
             s.on_count = self.on_counts[k : k + 1]
             schedules.append(Schedule(test, step, s, int(chosen.sum()), lanes, block, UNITS))
         self.schedules = tuple(schedules)
