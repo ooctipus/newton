@@ -515,8 +515,9 @@ def walked_rows_kernel(
     (``world_held``, :data:`.placement.CONTACT_PASS`) and has no closure, the rest part holds each contact row whose
     bodies' predicted turn over the hold is within ``row_turn`` (``contact_row_turn``, :func:`held_row`): it keeps its
     entries, diagonal and friction record and re-forms its rhs alone, as the free bodies' writer does
-    (:func:`free_body_contact_rows`); every other row walks as on a substep that forms them. A lane group none of whose
-    rows walks skips the walk (:func:`group_any`).
+    (:func:`free_body_contact_rows`); every other row walks as on a substep that forms them. A warp of the lane group
+    none of whose rows walks skips the walk (:func:`group_any` over the warp): the walk's store, record and Gram are a
+    warp's (:data:`_STAGED`), so no warp waits for another's walk.
 
     ``side``: whether the model's records can have a side (:attr:`.tree_factor.TreeFactor.walk_side`); ``tables``: the
     walking classes' path tables (:func:`.factor.walk.walk_prelude`), each tree's path read from constant memory by its
@@ -659,9 +660,9 @@ def walked_rows_kernel(
         if wp.static(stage > 0):
             forms = metric.shape[2] > 1
             base = records.base[line]
-            # The world's rows in turns of its lanes, every lane at every turn (the group stores the turn's rows
+            # The world's rows in turns of its lanes, every lane at every turn (each warp stores its rows of the turn
             # together); a lane past the rows reads the last one and walks none. A row that holds does its work
-            # before the turn's walk.
+            # before the turn's walk, which a warp none of whose rows walks skips.
             for turn in range(first, end, lanes):
                 slot = turn + lane
                 source = support.units[line, wp.min(slot, end - 1)]
@@ -678,7 +679,7 @@ def walked_rows_kernel(
                     row = source & ((1 << UNIT_SHIFT) - 1)
                     if slot - (row & 3) >= base:
                         row = -1
-                if not holding or group_any(active, lanes):
+                if not holding or group_any(active, wp.min(lanes, 32)):
                     gram = walk(sink, unit, active, lanes, line, slot, row, data.slots_needed, arrivals)
                     if gram[1, 2] != 0.0:
                         store_contact_record(rows, metric, line, slot - (row & 3), int(gram[1, 2]), gram)

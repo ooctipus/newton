@@ -510,6 +510,42 @@ class TestHeldDenseRows(unittest.TestCase):
                 for k in range(1, 8):
                     np.testing.assert_array_equal(entries[k][~spinning], entries[0][~spinning])
 
+    def test_a_warp_walks_its_turned_rows_alone(self):
+        """Twelve hinged pairs on the ground in one world, the seventh spun about the vertical at 40 rad/s, one step of
+        eight substeps of 1/480 s, its rows living the pass, with fused multiply-adds off in the one writer: on the
+        GPU the world's rows take turns of more than a warp's lanes, so in a held turn the warp of the spun pair's
+        rows walks them while a warp of resting rows holds its rows and walks none. The spun pair's rows are rows
+        formed every substep bit for bit; the resting pairs' rows hold their first substep's."""
+        from newton._src.solvers.feather_pgs import walk_rows  # noqa: PLC0415
+
+        spins = tuple(40.0 if k == 6 else 0.0 for k in range(12))
+        fused = wp.get_module_options(walk_rows).get("fuse_fp", True)
+        wp.set_module_options({"fuse_fp": False}, walk_rows)
+        try:
+            devices = ["cpu"] + (["cuda:0"] if wp.get_cuda_device_count() > 0 else [])
+            for device in devices:
+                with self.subTest(device=device):
+                    found = {
+                        name: self._spun_pairs(device, spins, substeps, life)
+                        for name, life, substeps in (("first", 1, 1), ("fresh", 1, 8), ("held", None, 8))
+                    }
+                    held = found["held"]
+                    self.assertEqual(held["holds"], [0, 2, 3, 4, 5, 6, 7, 8])
+                    self._check_spun(found, spun=6)
+                    if wp.get_device(device).is_cuda:
+                        placement = held["solver"].placement
+                        lanes = walk_rows.writer_lanes(
+                            placement.dense_internal_max_rows, placement.dense_max_constraints, device, 1
+                        )
+                        warps = np.arange(held["pair"].size) // 32
+                        spun = set(warps[held["pair"] == 6])
+                        turns = {warp * 32 // lanes for warp in spun}
+                        resting = [warp for warp in set(warps) - spun if warp * 32 // lanes in turns]
+                        self.assertGreater(lanes, 32, "a turn spans warps")
+                        self.assertTrue(resting, "a warp of the spun pair's turn holds only resting rows")
+        finally:
+            wp.set_module_options({"fuse_fp": fused}, walk_rows)
+
     def test_held_box_lands_on_a_line_without_records(self):
         """A free 1 kg box dropped from 0.5 m (2.9 m/s at the ground), one collision pass a 1/60 s step of four
         substeps, the warm start carrying its contacts' impulses, its rows held (a row life of 2 and 4) on a line
